@@ -49,6 +49,9 @@ void SBOverlayPollAndSync(FFHUDSettings *ioSettings,
 /// Returns YES while user is dragging the icon/menu or has the menu open (used for 60 FPS scheduling).
 BOOL SBOverlayIsInteracting(void);
 
+/// Sets screen orientation override mode (Auto / LandscapeLeft / LandscapeRight / Portrait).
+void SBOverlaySetOrientationMode(SBOrientationMode mode);
+
 /// Shows or hides the direct diagnostic test badge on `overlayWin`.
 void SBOverlaySetTestOverlay(BOOL enabled);
 

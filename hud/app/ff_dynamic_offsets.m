@@ -69,7 +69,7 @@ void FFPopulateBaselineOffsets(FFGameOffsets *o) {
     o->playerIsVisibleFlagOffset = 0xb78;
     o->playerIsLocalFlagOffset = 0x498; // verified from Player::IsLocalPlayer()
     o->playerFollowCamOffset = 0x710;
-    o->playerAimRotationOffset = 0x5c8;
+    o->playerAimRotationOffset = 0x68c; // verified from Player::SetAimRotation (STR S11..S8, [X19, #0x68c..#0x698])
     o->playerCurrentAimRotOffset = 0x1c94;
     o->playerIsFiringOffset = 0x5ec;
     o->playerLastFireTimeOffset = 0x19ec;
@@ -703,7 +703,7 @@ static NSString *FFCachePathForUUID(const uint8_t uuid[16]) {
     NSMutableString *hex = [NSMutableString stringWithCapacity:32];
     for (int i = 0; i < 16; ++i) [hex appendFormat:@"%02x", uuid[i]];
     NSString *docs = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents"];
-    return [docs stringByAppendingPathComponent:[NSString stringWithFormat:@"ff_offsets_v6_%@.plist", hex]];
+    return [docs stringByAppendingPathComponent:[NSString stringWithFormat:@"ff_offsets_v7_%@.plist", hex]];
 }
 
 static BOOL FFLoadCachedOffsets(const uint8_t uuid[16], FFGameOffsets *outOffsets) {
@@ -1093,6 +1093,8 @@ BOOL FFResolveDynamicOffsets(const FFTargetProcessInfo *procInfo,
             if (f != UINT32_MAX) outOffsets->followCamFOVOffset = f;
         }
         if (playerTid != UINT32_MAX) {
+            uint32_t fNextFire = FFFindFieldOffsetInType(&ctx, playerTid, "NextFireActionFromAuxButton", NULL);
+            if (fNextFire != UINT32_MAX) outOffsets->playerAimRotationOffset = (fNextFire + 4U) & ~3U;
             uint32_t fCurAim = FFFindFieldOffsetInType(&ctx, playerTid, "m_CurrentAimRotation", NULL);
             if (fCurAim != UINT32_MAX) outOffsets->playerCurrentAimRotOffset = fCurAim;
             uint32_t fFireT = FFFindFieldOffsetInType(&ctx, playerTid, "LastFireBtnDownTime", NULL);

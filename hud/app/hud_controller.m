@@ -400,7 +400,7 @@ static void AstraRunGameTickAsync(void) {
             }
 
             if (settingsSnap.espEnabled || settingsSnap.showAimFov) {
-                CGFloat renderScale = (portraitSz.width > 500.0) ? 1.5 : 2.0;
+                CGFloat renderScale = (portraitSz.width > 500.0) ? 1.25 : 1.5;
                 if (HUDRendererPrepareBuffer(&gRenderBuf, portraitSz, renderScale)) {
                     BOOL hasDrawable = NO;
                     HUDRendererRenderScene(&gRenderBuf, &scene, &settingsSnap, effOri, &hasDrawable);
@@ -411,14 +411,22 @@ static void AstraRunGameTickAsync(void) {
                             atomic_store(&gLastFrameBlank, false);
                             didDraw = YES;
                             static BOOL sLoggedFirstDraw = NO;
-                            if (!sLoggedFirstDraw && scene.playerCount > 0) {
+                            if (!sLoggedFirstDraw && scene.totalEnemyCount > 0) {
                                 sLoggedFirstDraw = YES;
                                 AstraEmitLog([NSString stringWithFormat:@"[Draw] Đã gửi frame PNG (%lu bytes, enemies=%d, ori=%ld)",
-                                              (unsigned long)png.length, (int)scene.playerCount, (long)effOri]);
+                                              (unsigned long)png.length, (int)scene.totalEnemyCount, (long)effOri]);
                                 AstraEmitLog(SBOverlayReadbackDiagnostics());
                             }
                         }
                     }
+                }
+            }
+            if (scene.aimLocked) {
+                static BOOL sLoggedAimLock = NO;
+                if (!sLoggedAimLock) {
+                    sLoggedAimLock = YES;
+                    AstraEmitLog([NSString stringWithFormat:@"[Aim] Đã khóa mục tiêu qua RAM (bone=%d, mode=%d)",
+                                  (int)settingsSnap.aimBone, (int)settingsSnap.aimTrigger]);
                 }
             }
         } else {
@@ -562,9 +570,9 @@ static void AstraProcessOneTick(void) {
         return;
     }
 
-    // Dispatch game attach / scene scan onto gGameQueue so UI dragging NEVER drops below 60 FPS!
-    uint64_t gameDiv = inMatch ? 2 : (attached ? 6 : 60); // 30Hz in-match, 10Hz lobby, ~1s when game not started
-    if ((gLoopCounter % gameDiv) == 1 || !gGameQueue) {
+    // Full 60Hz (every 16ms tick) in-match for ultra-smooth ESP tracking & tight Aimbot!
+    uint64_t gameDiv = inMatch ? 1 : (attached ? 6 : 60);
+    if ((gLoopCounter % gameDiv) == 0 || !gGameQueue) {
         if (!gGameQueue) {
             gGameQueue = dispatch_queue_create("com.astra.hud.game", DISPATCH_QUEUE_SERIAL);
         }
@@ -707,6 +715,17 @@ void AstraHUDUpdateConfig(AstraHUDConfig config) {
     }
     dispatch_async(gWorkQueue, ^{
         gSettings = AstraToFFSettings(config);
+    });
+}
+
+void AstraHUDSetOrientationMode(NSInteger mode) {
+    SBOrientationMode clamped = (mode >= 0 && mode <= 3) ? (SBOrientationMode)mode : SBOrientationAuto;
+    if (!gWorkQueue) {
+        SBOverlaySetOrientationMode(clamped);
+        return;
+    }
+    dispatch_async(gWorkQueue, ^{
+        SBOverlaySetOrientationMode(clamped);
     });
 }
 

@@ -14,6 +14,10 @@ typedef struct {
     size_t bytesPerRow;
     size_t byteCount;
     void * _Nullable pixels;
+    uint8_t * _Nullable pngRawBuf;
+    size_t pngRawCap;
+    uint8_t * _Nullable pngZBuf;
+    size_t pngZCap;
     CGContextRef _Nullable cgContext;
     CGColorSpaceRef _Nullable colorSpace;
 } HUDRenderTargetBuffer;

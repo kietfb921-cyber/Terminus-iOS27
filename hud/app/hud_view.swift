@@ -38,6 +38,12 @@ final class AstraHUDModel: ObservableObject {
     @Published var aimFovRadius: Double = 110.0
     @Published var aimBone: Int32 = 0
     @Published var aimTrigger: Int32 = 3
+    @Published var orientationMode: Int = 0
+
+    func pushConfigLive() {
+        AstraHUDUpdateConfig(makeConfig())
+        AstraHUDSetOrientationMode(orientationMode)
+    }
 
     func makeConfig() -> AstraHUDConfig {
         AstraHUDConfig(
@@ -198,6 +204,7 @@ final class AstraHUDModel: ObservableObject {
 struct HUDView: View {
     @StateObject private var model = AstraHUDModel()
     @State private var pulse = false
+    @State private var showSettings = false
 
     private var accentGrad: LinearGradient {
         LinearGradient(
@@ -237,6 +244,9 @@ struct HUDView: View {
                 pulse = true
             }
         }
+        .sheet(isPresented: $showSettings) {
+            AstraSettingsSheet(model: model)
+        }
     }
 
     private var controlHeaderCard: some View {
@@ -268,11 +278,22 @@ struct HUDView: View {
                             .overlay(Capsule().stroke(Color.cyan.opacity(0.5), lineWidth: 0.8))
                             .foregroundColor(Color(red: 0.45, green: 0.92, blue: 1.0))
                     }
-                    Text("Tùy chỉnh ESP & Cam Xa trong Menu Nổi")
+                    Text("Chế độ siêu mượt 60Hz • Chỉnh tính năng trong Cài Đặt")
                         .font(.system(size: 12, weight: .medium))
                         .foregroundColor(.white.opacity(0.62))
                 }
                 Spacer()
+                Button {
+                    showSettings = true
+                } label: {
+                    Image(systemName: "slider.horizontal.3")
+                        .font(.system(size: 17, weight: .semibold))
+                        .foregroundColor(Color(red: 0.45, green: 0.94, blue: 1.0))
+                        .frame(width: 40, height: 40)
+                        .background(Circle().fill(Color.cyan.opacity(0.16)))
+                        .overlay(Circle().stroke(Color.cyan.opacity(0.45), lineWidth: 1))
+                }
+                .buttonStyle(.plain)
             }
 
             Button {
@@ -317,9 +338,22 @@ struct HUDView: View {
 
             HStack(spacing: 10) {
                 Button {
+                    showSettings = true
+                } label: {
+                    Label("Cài Đặt", systemImage: "gearshape.fill")
+                        .font(.system(size: 13, weight: .semibold))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 10)
+                        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.cyan.opacity(0.20)))
+                        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Color.cyan.opacity(0.45), lineWidth: 0.8))
+                        .foregroundColor(Color(red: 0.45, green: 0.94, blue: 1.0))
+                }
+                .buttonStyle(.plain)
+
+                Button {
                     model.shutdownSafely()
                 } label: {
-                    Label("Tắt Menu & Dừng", systemImage: "power")
+                    Label("Tắt & Dừng", systemImage: "power")
                         .font(.system(size: 13, weight: .semibold))
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 10)
@@ -327,6 +361,7 @@ struct HUDView: View {
                         .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Color.orange.opacity(0.42), lineWidth: 0.8))
                         .foregroundColor(.orange)
                 }
+                .buttonStyle(.plain)
 
                 Button {
                     model.respring()
@@ -339,6 +374,7 @@ struct HUDView: View {
                         .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Color.red.opacity(0.38), lineWidth: 0.8))
                         .foregroundColor(.red)
                 }
+                .buttonStyle(.plain)
             }
 
             Button {
@@ -501,12 +537,12 @@ struct HUDView: View {
     private var primaryButtonTitle: String {
         let pct = Int((model.progress * 100).rounded())
         switch model.phase {
-        case .idle, .failed: return "Khởi Chạy Menu Nổi"
+        case .idle, .failed: return "Khởi Chạy ESP Overlay"
         case .initializing: return "Đang khởi tạo KRW... \(pct)%"
-        case .preparingSB: return "Đang gắn Icon Nổi... \(pct)%"
-        case .running: return model.floatingVisible ? "Menu Nổi Đang Bật • Nhấn Để Ẩn" : "Đang Tạm Ẩn • Nhấn Để Hiện"
-        case .paused: return "Hiện Lại Menu Nổi"
-        @unknown default: return "Khởi Chạy Menu Nổi"
+        case .preparingSB: return "Đang gắn Overlay... \(pct)%"
+        case .running: return model.floatingVisible ? "ESP Overlay Đang Bật • Nhấn Để Ẩn" : "Đang Tạm Ẩn • Nhấn Để Hiện"
+        case .paused: return "Hiện Lại ESP Overlay"
+        @unknown default: return "Khởi Chạy ESP Overlay"
         }
     }
 
@@ -541,5 +577,186 @@ struct HUDView: View {
         case .failed: return .red
         default: return .gray
         }
+    }
+}
+
+struct AstraSettingsSheet: View {
+    @ObservedObject var model: AstraHUDModel
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationView {
+            ZStack {
+                Color(red: 0.04, green: 0.05, blue: 0.09).ignoresSafeArea()
+                ScrollView {
+                    VStack(spacing: 14) {
+                        espSection
+                        aimbotSection
+                        wideCamSection
+                        orientationSection
+                    }
+                    .padding(16)
+                }
+            }
+            .navigationTitle("Cài Đặt Astra HUD")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button("Xong") {
+                        model.pushConfigLive()
+                        dismiss()
+                    }
+                    .font(.system(size: 15, weight: .bold))
+                    .foregroundColor(.cyan)
+                }
+            }
+        }
+        .preferredColorScheme(.dark)
+        .onChange(of: model.espEnabled) { _ in model.pushConfigLive() }
+        .onChange(of: model.showBots) { _ in model.pushConfigLive() }
+        .onChange(of: model.showLine) { _ in model.pushConfigLive() }
+        .onChange(of: model.showBox) { _ in model.pushConfigLive() }
+        .onChange(of: model.showHP) { _ in model.pushConfigLive() }
+        .onChange(of: model.showName) { _ in model.pushConfigLive() }
+        .onChange(of: model.showDistance) { _ in model.pushConfigLive() }
+        .onChange(of: model.showSkeleton) { _ in model.pushConfigLive() }
+        .onChange(of: model.aimEnabled) { _ in model.pushConfigLive() }
+        .onChange(of: model.showAimFov) { _ in model.pushConfigLive() }
+        .onChange(of: model.aimFovRadius) { _ in model.pushConfigLive() }
+        .onChange(of: model.aimBone) { _ in model.pushConfigLive() }
+        .onChange(of: model.aimTrigger) { _ in model.pushConfigLive() }
+        .onChange(of: model.wideCamEnabled) { _ in model.pushConfigLive() }
+        .onChange(of: model.wideCamFOV) { _ in model.pushConfigLive() }
+        .onChange(of: model.orientationMode) { _ in model.pushConfigLive() }
+    }
+
+    private var espSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            sectionTitle("ESP HIỂN THỊ", icon: "eye.fill", color: .cyan)
+            toggleRow("Bật ESP", isOn: $model.espEnabled)
+            toggleRow("Hiện Bot (Tắt = Chỉ Địch Thật)", isOn: $model.showBots)
+            toggleRow("Đường Kẻ (Line)", isOn: $model.showLine)
+            toggleRow("Khung 2D (Box)", isOn: $model.showBox)
+            toggleRow("Thanh Máu (HP)", isOn: $model.showHP)
+            toggleRow("Tên Player", isOn: $model.showName)
+            toggleRow("Khoảng Cách", isOn: $model.showDistance)
+            toggleRow("Xương (Skeleton)", isOn: $model.showSkeleton)
+        }
+        .padding(14)
+        .background(cardBg)
+    }
+
+    private var aimbotSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            sectionTitle("AIMBOT (KHÓA TÂM RAM)", icon: "scope", color: Color(red: 1.0, green: 0.35, blue: 0.42))
+            toggleRow("Bật Aimbot", isOn: $model.aimEnabled)
+            toggleRow("Hiện Vòng FOV", isOn: $model.showAimFov)
+
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text("Bán Kính Vòng FOV")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundColor(.white.opacity(0.86))
+                    Spacer()
+                    Text("\(Int(model.aimFovRadius.rounded())) px")
+                        .font(.system(size: 13, weight: .bold, design: .monospaced))
+                        .foregroundColor(.cyan)
+                }
+                Slider(value: $model.aimFovRadius, in: 40...260, step: 1)
+                    .tint(.cyan)
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Vị Trí Ngắm")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundColor(.white.opacity(0.65))
+                Picker("Vị Trí Ngắm", selection: $model.aimBone) {
+                    Text("Đầu").tag(Int32(0))
+                    Text("Cổ").tag(Int32(1))
+                    Text("Bụng").tag(Int32(2))
+                }
+                .pickerStyle(.segmented)
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Chế Độ Kích Hoạt Aim")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundColor(.white.opacity(0.65))
+                Picker("Chế Độ Aim", selection: $model.aimTrigger) {
+                    Text("Luôn").tag(Int32(0))
+                    Text("Bắn").tag(Int32(1))
+                    Text("Ngắm").tag(Int32(2))
+                    Text("Bắn+Ngắm").tag(Int32(3))
+                }
+                .pickerStyle(.segmented)
+            }
+        }
+        .padding(14)
+        .background(cardBg)
+    }
+
+    private var wideCamSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            sectionTitle("CAM XA (FOV)", icon: "camera.metering.wide", color: .mint)
+            toggleRow("Bật Cam Xa", isOn: $model.wideCamEnabled)
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text("Tầm Nhìn Camera")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundColor(.white.opacity(0.86))
+                    Spacer()
+                    Text("\(Int(model.wideCamFOV.rounded()))°")
+                        .font(.system(size: 13, weight: .bold, design: .monospaced))
+                        .foregroundColor(.cyan)
+                }
+                Slider(value: $model.wideCamFOV, in: 50...115, step: 1)
+                    .tint(.cyan)
+            }
+        }
+        .padding(14)
+        .background(cardBg)
+    }
+
+    private var orientationSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            sectionTitle("HƯỚNG MÀN HÌNH", icon: "rotate.right", color: .indigo)
+            Picker("Hướng Màn Hình", selection: $model.orientationMode) {
+                Text("Tự Động").tag(0)
+                Text("Ngang Trái").tag(1)
+                Text("Ngang Phải").tag(2)
+            }
+            .pickerStyle(.segmented)
+        }
+        .padding(14)
+        .background(cardBg)
+    }
+
+    private func sectionTitle(_ title: String, icon: String, color: Color) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: icon)
+                .font(.system(size: 13, weight: .bold))
+                .foregroundColor(color)
+            Text(title)
+                .font(.system(size: 12, weight: .bold, design: .rounded))
+                .foregroundColor(.white.opacity(0.82))
+        }
+    }
+
+    private func toggleRow(_ label: String, isOn: Binding<Bool>) -> some View {
+        Toggle(isOn: isOn) {
+            Text(label)
+                .font(.system(size: 14, weight: .medium))
+                .foregroundColor(.white)
+        }
+        .tint(Color(red: 0.16, green: 0.86, blue: 0.56))
+    }
+
+    private var cardBg: some View {
+        RoundedRectangle(cornerRadius: 16, style: .continuous)
+            .fill(Color.white.opacity(0.06))
+            .overlay(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .stroke(Color.white.opacity(0.11), lineWidth: 1)
+            )
     }
 }

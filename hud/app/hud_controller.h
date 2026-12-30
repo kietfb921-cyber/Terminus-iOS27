@@ -47,8 +47,11 @@ void AstraHUDLaunch(AstraHUDConfig initialConfig,
                     AstraConfigSyncCallback onConfigSync,
                     AstraLogCallback onLog);
 
-/// Updates active settings from SwiftUI into the HUD engine & SpringBoard menu.
+/// Updates active settings from SwiftUI into the HUD engine immediately.
 void AstraHUDUpdateConfig(AstraHUDConfig config);
+
+/// Updates screen orientation mode (0 = Auto, 1 = LandscapeLeft, 2 = LandscapeRight, 3 = Portrait).
+void AstraHUDSetOrientationMode(NSInteger mode);
 
 /// Shows or hides the SpringBoard floating icon & ESP overlay cleanly without restarting.
 void AstraHUDSetFloatingVisible(BOOL visible);

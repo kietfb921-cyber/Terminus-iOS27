@@ -736,12 +736,46 @@ static FFQuat FFLookRotationQuat(FFVec3 forward) {
     return q;
 }
 
+static NSString *FFReadCachedPlayerNick(uint64_t playerPtr, pid_t gamePID, const FFGameOffsets *off) {
+    typedef struct {
+        uint64_t ptr;
+        char name[64];
+        BOOL hasName;
+    } FFNickCacheEntry;
+    static pid_t sNickPID = -1;
+    static FFNickCacheEntry sNickCache[96];
+    static int sNickNext = 0;
+
+    if (gamePID != sNickPID) {
+        sNickPID = gamePID;
+        memset(sNickCache, 0, sizeof(sNickCache));
+        sNickNext = 0;
+    }
+    for (int i = 0; i < 96; ++i) {
+        if (sNickCache[i].ptr == playerPtr) {
+            return sNickCache[i].hasName ? [NSString stringWithUTF8String:sNickCache[i].name] : nil;
+        }
+    }
+    NSString *nick = FFProcReadIL2CPPString(FFProcReadU64(playerPtr + off->playerNickNameOffset), 32);
+    FFNickCacheEntry *slot = &sNickCache[sNickNext % 96];
+    sNickNext++;
+    slot->ptr = playerPtr;
+    if (nick.length > 0) {
+        strlcpy(slot->name, nick.UTF8String ?: "", sizeof(slot->name));
+        slot->hasName = YES;
+    } else {
+        slot->name[0] = '\0';
+        slot->hasName = NO;
+    }
+    return nick;
+}
+
 static BOOL FFWriteAimQuatIfValid(uint64_t addr, FFQuat q) {
     if (!FFIsUserPtr(addr)) return NO;
     FFQuat cur = {0};
     if (!FFProcMemRead(addr, &cur, sizeof(cur))) return NO;
     float normSq = cur.x * cur.x + cur.y * cur.y + cur.z * cur.z + cur.w * cur.w;
-    if (!isfinite(normSq) || normSq < 0.75f || normSq > 1.25f) return NO;
+    if (!isfinite(normSq) || normSq < 0.70f || normSq > 1.30f) return NO;
     return FFProcMemWrite(addr, &q, sizeof(q));
 }
 
@@ -952,7 +986,7 @@ BOOL FFSceneReadFrame(const FFTargetProcessInfo *procInfo,
         BOOL sameTeam = (localTeam > 0 && team == localTeam);
         if (sameTeam) continue;
 
-        NSString *nick = FFProcReadIL2CPPString(FFProcReadU64(p + off->playerNickNameOffset), 32);
+        NSString *nick = FFReadCachedPlayerNick(p, procInfo->pid, off);
         uint64_t pKlass = FFProcReadU64(p);
         BOOL isBot = NO;
         if (FFIsUserPtr(localPlayerKlass) && FFIsUserPtr(pKlass) && pKlass != localPlayerKlass) {
@@ -1141,13 +1175,11 @@ BOOL FFSceneReadFrame(const FFTargetProcessInfo *procInfo,
             FFQuat targetQ = FFLookRotationQuat(aimDir);
             BOOL wrote = NO;
             if (off->playerAimRotationOffset) {
+                // Primary Player::SetAimRotation quaternion (+0x68c)
                 wrote |= FFWriteAimQuatIfValid(localPlayer + off->playerAimRotationOffset, targetQ);
             }
             if (off->playerCurrentAimRotOffset) {
                 wrote |= FFWriteAimQuatIfValid(localPlayer + off->playerCurrentAimRotOffset, targetQ);
-            }
-            if (FFIsUserPtr(followCam) && off->followCamRotationOffset) {
-                wrote |= FFWriteAimQuatIfValid(followCam + off->followCamRotationOffset, targetQ);
             }
             outScene->aimLocked = wrote;
         }
