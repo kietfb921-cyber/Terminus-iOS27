@@ -1086,7 +1086,7 @@ BOOL SBOverlayStart(FFHUDSettings *ioSettings,
         }
         int rc = rc_run_custom_session(^BOOL(const RCSpringBoardSessionOps *ops, NSError **blkErr) {
             return SBRunSetupInSpringBoard(ops, snapshotSettings, progress, logger, blkErr);
-        }, &rcErr);
+        }, logger, &rcErr);
         if (!useSocket) {
             RCBulkSessionEnd(NULL);
         }

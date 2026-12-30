@@ -190,12 +190,12 @@ static uint64_t rc_callable_address(uint64_t value)
 #define RC_EA_PORT        0x00
 #define RC_EA_FLAVOR      0x08
 #define RC_EA_BEHAVIOR    0x0c
-#define RC_EXC_GUARD_TYPE       12
-#define RC_EXC_BAD_ACCESS_TYPE  1
-#define RC_FAKE_LR        0x401
-#define RC_EXC_BEHAVIOR   (EXCEPTION_STATE | MACH_EXCEPTION_CODES)
-#define RC_INSTALL_MASK   (EXC_MASK_GUARD | EXC_MASK_BAD_ACCESS)
-#define RC_LOCK_RELEASE  0x40000000     // lck_mtx: NEEDS_WAKEUP, owner 0
+#define RC_EXC_GUARD_TYPE           12
+#define RC_EXC_BAD_ACCESS_TYPE      1
+#define RC_FAKE_LR                  0x401
+#define RC_EXC_BEHAVIOR             (EXCEPTION_STATE | MACH_EXCEPTION_CODES)
+#define RC_INSTALL_MASK             (EXC_MASK_GUARD | EXC_MASK_BAD_ACCESS | EXC_MASK_BAD_INSTRUCTION | EXC_MASK_ARITHMETIC | EXC_MASK_BREAKPOINT)
+#define RC_LOCK_RELEASE             0x40000000     // lck_mtx: NEEDS_WAKEUP, owner 0
 
 // pthread private API used to build suspended threads.
 extern int pthread_create_suspended_np(pthread_t * __restrict,
@@ -1232,7 +1232,13 @@ static uint64_t rc_session_call_core(rc_session *s, uint64_t fn,
     rc_reply(&exc, &st);
 
     rc_exception_message exc2;
-    if (!rc_wait_exception(s->exPort, &exc2, timeoutMs)) return 0;
+    if (!rc_wait_exception(s->exPort, &exc2, timeoutMs)) {
+        s->lastCallFaulted = YES;
+        s->lastFaultExc = 0xffffffffU;
+        s->lastFaultPC = st.__pc;
+        s->lastFaultAddr = st.__lr;
+        return 0;
+    }
     s->pending = exc2;
     s->havePending = YES;
     uint64_t ret = exc2.threadState.__x[0];
@@ -1923,8 +1929,49 @@ static BOOL RCLegacyOpsPhasePause(void *raw, NSString *label, NSError **error) {
     return YES;
 }
 
-int rc_run_custom_session(RCSpringBoardSessionBlock setupBlock, NSError **error)
+static uint64_t rc_find_ro_shared_cache_lr(void)
 {
+    static const char *const kSyms[] = {
+        "kCFRunLoopDefaultMode",
+        "kCFAllocatorDefault",
+        "NSFoundationVersionNumber",
+    };
+    for (size_t i = 0; i < sizeof(kSyms) / sizeof(kSyms[0]); ++i) {
+        void *sym = dlsym(RTLD_DEFAULT, kSyms[i]);
+        if (!sym) continue;
+        uint64_t addr = (uint64_t)(uintptr_t)sym;
+        if ((addr & 3ULL) != 0) continue;
+        vm_address_t rAddr = (vm_address_t)addr;
+        vm_size_t rSize = 0;
+        vm_region_basic_info_data_64_t info = {0};
+        mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+        mach_port_t obj = MACH_PORT_NULL;
+        kern_return_t kr = vm_region_64(mach_task_self(), &rAddr, &rSize,
+                                        VM_REGION_BASIC_INFO_64,
+                                        (vm_region_info_t)&info,
+                                        &count, &obj);
+        if (MACH_PORT_VALID(obj)) mach_port_deallocate(mach_task_self(), obj);
+        if (kr != KERN_SUCCESS) continue;
+        if ((vm_address_t)addr < rAddr || (vm_address_t)addr + 8 > rAddr + rSize) continue;
+        if ((info.protection & (VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE)) != VM_PROT_READ) continue;
+        uint32_t word = 0;
+        memcpy(&word, sym, sizeof(word));
+        if (word == 0xaa1d03fdU) continue;
+        return addr;
+    }
+    return 0;
+}
+
+int rc_run_custom_session(RCSpringBoardSessionBlock setupBlock,
+                          void (^logger)(NSString *line),
+                          NSError **error)
+{
+    #define RC_UI_LOG(fmt, ...) do { \
+        NSString *_rcLine = [NSString stringWithFormat:fmt, ##__VA_ARGS__]; \
+        NSLog(@"%@", _rcLine); \
+        if (logger) logger(_rcLine); \
+    } while (0)
+
     if (!setupBlock) return -1;
     jbinfo_initialize_boot_constants();
     if (!rc_compat_init()) {
@@ -1946,8 +1993,8 @@ int rc_run_custom_session(RCSpringBoardSessionBlock setupBlock, NSError **error)
     int n = task ? rc_task_threads2(task, threads, 16) : 0;
     uint64_t thread = n > 0 ? threads[0] : 0;
     uint64_t tro = thread ? rc_tro_of(thread) : 0;
-    NSLog(@"[rc] custom: proc=%#llx task=%#llx pid=%u/%d threads=%d tro=%#llx",
-          proc, task, pid, livePid, n, tro);
+    RC_UI_LOG(@"[RC] SpringBoard pid=%u/%d threads=%d thread=%#llx tro=%#llx",
+              pid, livePid, n, thread, tro);
     if (n < 1 || !tro || pid != (uint32_t)livePid ||
         RCDemoPIDForName("SpringBoard") != livePid) {
         if (error) *error = [NSError errorWithDomain:@"ASTRA.RC" code:2
@@ -1963,49 +2010,118 @@ int rc_run_custom_session(RCSpringBoardSessionBlock setupBlock, NSError **error)
     }
 
     rc_session s;
-    if (!rc_session_start(&s, thread, tro, task)) {
+    memset(&s, 0, sizeof(s));
+    s.thread = thread;
+    s.tro = tro;
+    s.task = task;
+
+    if (!rc_target_disable_user_jop(thread)) {
+        RC_UI_LOG(@"[RC] Lỗi: rc_target_disable_user_jop thất bại");
         if (error) *error = [NSError errorWithDomain:@"ASTRA.RC" code:4
-                                            userInfo:@{NSLocalizedDescriptionKey: @"Legacy RemoteCall session start failed"}];
+                                            userInfo:@{NSLocalizedDescriptionKey: @"SpringBoard JOP disable failed"}];
+        return -1;
+    }
+    RC_UI_LOG(@"[RC] JOP disabled OK -> đang cài exception port...");
+
+    s.exPort = rc_create_exception_port();
+    if (!s.exPort || !rc_install_actions(thread, tro, s.exPort)) {
+        RC_UI_LOG(@"[RC] Lỗi: rc_install_actions thất bại (exPort=%#x)", s.exPort);
+        if (s.exPort) mach_port_destruct(mach_task_self(), s.exPort, 0, 0);
+        if (error) *error = [NSError errorWithDomain:@"ASTRA.RC" code:4
+                                            userInfo:@{NSLocalizedDescriptionKey: @"Legacy RemoteCall install_actions failed"}];
+        return -1;
+    }
+    RC_UI_LOG(@"[RC] Exception port đã gắn -> đang dừng main thread...");
+
+    if (!rc_inject_guard(thread, task)) {
+        RC_UI_LOG(@"[RC] Lỗi: rc_inject_guard thất bại");
+        if (!g_rcSessionUnsafe) rc_install_actions(thread, tro, MACH_PORT_NULL);
+        mach_port_destruct(mach_task_self(), s.exPort, 0, 0);
+        if (error) *error = [NSError errorWithDomain:@"ASTRA.RC" code:4
+                                            userInfo:@{NSLocalizedDescriptionKey: @"Legacy RemoteCall inject_guard failed"}];
         return -1;
     }
 
-    // Arm a readable non-executable NOP sentinel on a heap page so ARC epilogues
-    // (objc_autoreleaseReturnValue callerAcceptsOptimizedReturn) can inspect
-    // *(uint32_t *)LR without faulting on 0x401 while RET still traps at XN=1.
-    uint64_t mallocFn = (uint64_t)(uintptr_t)dlsym(RTLD_DEFAULT, "malloc");
-    uint64_t memsetFn = (uint64_t)(uintptr_t)dlsym(RTLD_DEFAULT, "memset");
-    uint64_t setjmpFn = (uint64_t)(uintptr_t)dlsym(RTLD_DEFAULT, "setjmp");
-    if (!setjmpFn) setjmpFn = (uint64_t)(uintptr_t)dlsym(RTLD_DEFAULT, "_setjmp");
+    rc_exception_message exc;
+    if (!rc_wait_exception(s.exPort, &exc, 250)) {
+        if (krw_uses_socket_carrier()) {
+            rc_kick_cpu_ast_if_needed(thread);
+        }
+        if (!rc_wait_exception(s.exPort, &exc, 10000)) {
+            RC_UI_LOG(@"[RC] Lỗi: SpringBoard main thread không phản hồi EXC_GUARD");
+            if (!g_rcSessionUnsafe) rc_install_actions(thread, tro, MACH_PORT_NULL);
+            mach_port_destruct(mach_task_self(), s.exPort, 0, 0);
+            if (error) *error = [NSError errorWithDomain:@"ASTRA.RC" code:4
+                                                userInfo:@{NSLocalizedDescriptionKey: @"SpringBoard did not trap EXC_GUARD"}];
+            return -1;
+        }
+    }
+    if (exc.exception != RC_EXC_GUARD_TYPE) {
+        RC_UI_LOG(@"[RC] Lỗi: unexpected init exception %u", exc.exception);
+        rc_reply(&exc, &exc.threadState);
+        if (!g_rcSessionUnsafe) rc_install_actions(thread, tro, MACH_PORT_NULL);
+        mach_port_destruct(mach_task_self(), s.exPort, 0, 0);
+        if (error) *error = [NSError errorWithDomain:@"ASTRA.RC" code:4
+                                            userInfo:@{NSLocalizedDescriptionKey: @"Unexpected initial exception from SpringBoard"}];
+        return -1;
+    }
+    s.original = exc.threadState;
+    s.haveOriginal = YES;
+    s.pending = exc;
+    s.havePending = YES;
+    RC_UI_LOG(@"[RC] Phiên đã giữ main thread (pc=%#llx)", s.original.__pc);
+
+    // Arm a readable non-executable LR sentinel so ARC epilogues
+    // (objc_autoreleaseReturnValue callerAcceptsOptimizedReturn) can read
+    // *(uint32_t *)LR without faulting while RET still traps cleanly.
+    // Strategy 1: verified VM_PROT_READ shared-cache constant address (zero heap alloc/setjmp).
+    // Strategy 2: fallback calloc(1, 0x4000) + memset zero page (zero setjmp).
     uint64_t difftimeFn = (uint64_t)(uintptr_t)dlsym(RTLD_DEFAULT, "difftime");
+    uint64_t callocFn   = (uint64_t)(uintptr_t)dlsym(RTLD_DEFAULT, "calloc");
+    uint64_t memsetFn   = (uint64_t)(uintptr_t)dlsym(RTLD_DEFAULT, "memset");
     BOOL safeLRReady = NO;
-    if (mallocFn && memsetFn && setjmpFn && difftimeFn) {
-        uint64_t mArg = 0x400;
-        uint64_t safePage = rc_session_call(&s, mallocFn, &mArg, 1, 8000);
+
+    uint64_t roCacheLR = rc_find_ro_shared_cache_lr();
+    if (roCacheLR && difftimeFn) {
+        RC_UI_LOG(@"[RC] Thử safeLR RO shared-cache=%#llx...", roCacheLR);
+        s.fakeLR = roCacheLR;
+        uint64_t dArgs[2] = {1, 0};
+        rc_session_call(&s, difftimeFn, dArgs, 2, 8000);
+        if (s.havePending && !s.lastCallFaulted) {
+            safeLRReady = YES;
+            RC_UI_LOG(@"[RC] Đã xác thực safeLR RO=%#llx!", s.fakeLR);
+        } else {
+            RC_UI_LOG(@"[RC] safeLR RO faulted (exc=%u pc=%#llx addr=%#llx) -> fallback calloc",
+                      s.lastFaultExc, s.lastFaultPC, s.lastFaultAddr);
+            s.fakeLR = 0;
+            s.lastCallFaulted = NO;
+        }
+    }
+
+    if (!safeLRReady && callocFn && memsetFn && difftimeFn && s.havePending) {
+        RC_UI_LOG(@"[RC] Thử safeLR calloc(16KB)...");
+        uint64_t cArgs[2] = {1, 0x4000};
+        uint64_t safePage = rc_session_call(&s, callocFn, cArgs, 2, 8000);
         if (s.havePending && !s.lastCallFaulted && safePage) {
-            rc_session_call(&s, memsetFn, (uint64_t[]){safePage, 0, 0x400}, 3, 8000);
-            uint64_t nops[10];
-            for (int ni = 0; ni < 10; ++ni) {
-                nops[ni] = 0xd503201fd503201fULL;
-            }
+            rc_session_call(&s, memsetFn, (uint64_t[]){safePage, 0, 0x4000}, 3, 8000);
             if (s.havePending && !s.lastCallFaulted) {
-                rc_session_call_data(&s, setjmpFn, &safePage, 1, nops, 10, 8000);
+                s.fakeLR = safePage + 0x10;
+                uint64_t dArgs[2] = {1, 0};
+                rc_session_call(&s, difftimeFn, dArgs, 2, 8000);
                 if (s.havePending && !s.lastCallFaulted) {
-                    s.fakeLR = safePage + 0x10;
-                    uint64_t dArgs[2] = {1, 0};
-                    rc_session_call(&s, difftimeFn, dArgs, 2, 8000);
-                    if (s.havePending && !s.lastCallFaulted) {
-                        safeLRReady = YES;
-                        NSLog(@"[rc] custom: armed RW non-exec safeLR=%#llx", s.fakeLR);
-                    }
+                    safeLRReady = YES;
+                    RC_UI_LOG(@"[RC] Đã xác thực safeLR calloc=%#llx!", s.fakeLR);
                 }
             }
         }
     }
 
     if (!safeLRReady) {
+        RC_UI_LOG(@"[RC] Lỗi safeLR (exc=%u pc=%#llx addr=%#llx) -> khôi phục an toàn",
+                  s.lastFaultExc, s.lastFaultPC, s.lastFaultAddr);
         if (error) {
             *error = [NSError errorWithDomain:@"ASTRA.RC" code:5
-                                     userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"safeLR sentinel init failed (exc=%u pc=0x%llx addr=0x%llx)",
+                                     userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"safeLR sentinel failed (exc=%u pc=0x%llx addr=0x%llx)",
                                          s.lastFaultExc, s.lastFaultPC, s.lastFaultAddr]}];
         }
         if (s.havePending) rc_session_stop(&s, 8000);
@@ -2041,4 +2157,5 @@ int rc_run_custom_session(RCSpringBoardSessionBlock setupBlock, NSError **error)
         mach_port_destruct(mach_task_self(), s.exPort, 0, 0);
     }
     return ok ? 0 : -1;
+    #undef RC_UI_LOG
 }

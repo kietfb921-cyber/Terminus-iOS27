@@ -11,6 +11,7 @@ int rc_run(void (^ _Nullable progress)(NSInteger stage));
 /// Runs a custom parked session inside SpringBoard (39-bit Legacy backend).
 /// Returns 0 on success, -1 on failure.
 int rc_run_custom_session(RCSpringBoardSessionBlock setupBlock,
+                          void (^ _Nullable logger)(NSString *line),
                           NSError * _Nullable * _Nullable error);
 
 /// Hides and detaches all injected overlay windows in SpringBoard.
