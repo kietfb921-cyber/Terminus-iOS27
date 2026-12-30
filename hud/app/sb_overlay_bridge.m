@@ -555,6 +555,7 @@ static BOOL SBRunSetupInSpringBoard(const RCSpringBoardSessionOps *ops,
     uint64_t ctFontCreateFn        = (uint64_t)(uintptr_t)dlsym(RTLD_DEFAULT, "CTFontCreateWithName");
     uint64_t cfRunLoopGetMainFn    = (uint64_t)(uintptr_t)dlsym(RTLD_DEFAULT, "CFRunLoopGetMain");
     uint64_t cfRunLoopAddTimerFn   = (uint64_t)(uintptr_t)dlsym(RTLD_DEFAULT, "CFRunLoopAddTimer");
+    uint64_t mlockFn               = (uint64_t)(uintptr_t)dlsym(RTLD_DEFAULT, "mlock");
     void *rlCommonModesSym         = dlsym(RTLD_DEFAULT, "kCFRunLoopCommonModes");
     uint64_t rlCommonModes         = rlCommonModesSym ? *(uint64_t *)rlCommonModesSym : 0;
 
@@ -592,6 +593,10 @@ static BOOL SBRunSetupInSpringBoard(const RCSpringBoardSessionOps *ops,
         uint64_t margs[3] = {gSB.ctrlVA, 0, kSBCtrlArenaSize};
         SB_CHECK(ops->callFn(ops->ctx, memsetFn, 3, margs, NULL, error));
     }
+    if (mlockFn) {
+        uint64_t largs[2] = {gSB.ctrlVA, kSBCtrlArenaSize};
+        ops->callFn(ops->ctx, mlockFn, 2, largs, NULL, NULL);
+    }
     gSB.bumpCursor = kSBCtrlBumpBase;
 
     uint64_t keepAlive = 0, tickOps = 0, eventQueue = 0;
@@ -613,6 +618,10 @@ static BOOL SBRunSetupInSpringBoard(const RCSpringBoardSessionOps *ops,
         if (memsetFn) {
             uint64_t margs[3] = {ptr, 0, (uint64_t)kSBFrameCapacity};
             SB_CHECK(ops->callFn(ops->ctx, memsetFn, 3, margs, NULL, error));
+        }
+        if (mlockFn) {
+            uint64_t largs[2] = {ptr, (uint64_t)kSBFrameCapacity};
+            ops->callFn(ops->ctx, mlockFn, 2, largs, NULL, NULL);
         }
         if (blankPNG.length > 0) {
             SB_CHECK(FFProcMemWriteForTarget(&gSB.target, ptr, blankPNG.bytes, blankPNG.length));
@@ -1057,10 +1066,10 @@ static BOOL SBRunSetupInSpringBoard(const RCSpringBoardSessionOps *ops,
     SB_LOG(@"[SB] 4/5 Đã dựng Menu kéo thả trên SpringBoard");
     if (ops->phasePause) SB_CHECK(ops->phasePause(ops->ctx, @"astra-phase-3", error));
 
-    // 10. Initialize shared control slots cleanly (overlayWin starts hidden=YES + non-hit-testable)
+    // 10. Initialize shared control slots cleanly (overlayWin stays attached & touch-passthrough with transparent 1x1 PNG)
     SB_PROG(0.92f, @"Đang gắn đồng bộ dữ liệu ESP & kéo thả 60Hz...");
     uint8_t bTrue = 1, bFalse = 0;
-    uint64_t zeroLen = 0;
+    uint64_t initBufLen = gSB.blankPngLen;
     const char *initStatusCStr = "Chờ mở Free Fire VN...";
     double initIconX = 44.0, initIconY = 120.0;
     double initMenuX = portW * 0.5, initMenuY = portH * 0.5;
@@ -1072,10 +1081,10 @@ static BOOL SBRunSetupInSpringBoard(const RCSpringBoardSessionOps *ops,
     gSB.lastAppliedRot = 0.0;
     gSB.lastEffOri = 1;
 
-    SB_CHECK(FFProcMemWriteForTarget(&gSB.target, gSB.ctrlVA + kSBCtrlActiveBufLen, &zeroLen, 8));
+    SB_CHECK(FFProcMemWriteForTarget(&gSB.target, gSB.ctrlVA + kSBCtrlActiveBufLen, &initBufLen, 8));
     SB_CHECK(FFProcMemWriteForTarget(&gSB.target, gSB.ctrlVA + kSBCtrlMenuHidden, &bTrue, 1));
     SB_CHECK(FFProcMemWriteForTarget(&gSB.target, gSB.ctrlVA + kSBCtrlIconHidden, &bFalse, 1));
-    SB_CHECK(FFProcMemWriteForTarget(&gSB.target, gSB.ctrlVA + kSBCtrlOverlayHidden, &bTrue, 1));
+    SB_CHECK(FFProcMemWriteForTarget(&gSB.target, gSB.ctrlVA + kSBCtrlOverlayHidden, &bFalse, 1));
     SB_CHECK(FFProcMemWriteForTarget(&gSB.target, gSB.ctrlVA + kSBCtrlTestHidden, &bTrue, 1));
     SB_CHECK(FFProcMemWriteForTarget(&gSB.target, gSB.ctrlVA + kSBCtrlIconTargetX, &initIconX, sizeof(double)));
     SB_CHECK(FFProcMemWriteForTarget(&gSB.target, gSB.ctrlVA + kSBCtrlIconTargetY, &initIconY, sizeof(double)));
@@ -1268,8 +1277,8 @@ static BOOL SBRunSetupInSpringBoard(const RCSpringBoardSessionOps *ops,
         }
     }
 
-    // 13. Reveal floating icon ONLY (keep overlayWin hidden until live ESP draws)
-    SB_CHECK(ops->sendMsg(ops->ctx, overlayWin, "setHidden:", 1, 1, 0, 0, 0, NULL, error));
+    // 13. Attach overlayWin (transparent 1x1 PNG, touch-passthrough) & floating icon immediately
+    SB_CHECK(ops->sendMsg(ops->ctx, overlayWin, "setHidden:", 1, 0, 0, 0, 0, NULL, error));
     SB_CHECK(ops->sendMsg(ops->ctx, iconWin, "setHidden:", 1, 0, 0, 0, 0, NULL, error));
     SB_PROG(1.00f, @"Hoàn tất! Đang hiển thị Icon nổi kéo thả.");
     SB_LOG(@"[SB] 5/5 Hoàn tất! Đang hiển thị Icon nổi trên SpringBoard.");
@@ -1398,13 +1407,13 @@ void SBOverlaySetActive(BOOL active) {
     gSB.active = active;
     uint8_t iconHide = active ? 0 : 1;
     uint8_t menuHide = active ? (gSB.menuOpen ? 0 : 1) : 1;
-    uint8_t ovHide = (active && gSB.testOverlayEnabled) ? 0 : 1;
+    uint8_t ovHide = active ? 0 : 1;
     uint8_t testHide = (active && gSB.testOverlayEnabled) ? 0 : 1;
     FFProcMemWriteForTarget(&gSB.target, gSB.ctrlVA + kSBCtrlIconHidden, &iconHide, 1);
     FFProcMemWriteForTarget(&gSB.target, gSB.ctrlVA + kSBCtrlMenuHidden, &menuHide, 1);
     FFProcMemWriteForTarget(&gSB.target, gSB.ctrlVA + kSBCtrlTestHidden, &testHide, 1);
+    FFProcMemWriteForTarget(&gSB.target, gSB.ctrlVA + kSBCtrlOverlayHidden, &ovHide, 1);
     if (!active) {
-        FFProcMemWriteForTarget(&gSB.target, gSB.ctrlVA + kSBCtrlOverlayHidden, &ovHide, 1);
         SBOverlayPushPNGFrame(nil);
     }
 }
@@ -1413,6 +1422,20 @@ void SBOverlayPushPNGFrame(NSData *pngData) {
     if (!gSB.started || !gSB.ctrlVA) return;
 
     if (!pngData || pngData.length == 0 || pngData.length > kSBFrameCapacity || !gSB.active) {
+        int slot = gSB.writeSlot & 1;
+        uint64_t dstVA = gSB.frameBytesVA[slot];
+        if (gSB.active && dstVA && gSB.blankPngLen > 0 &&
+            FFProcMemWriteForTarget(&gSB.target, dstVA, gSB.blankPngBytes, gSB.blankPngLen)) {
+            struct {
+                uint64_t ptr;
+                uint64_t len;
+            } bufMeta = {dstVA, (uint64_t)gSB.blankPngLen};
+            uint8_t ovHide = 0;
+            FFProcMemWriteForTarget(&gSB.target, gSB.ctrlVA + kSBCtrlActiveBufPtr, &bufMeta, sizeof(bufMeta));
+            FFProcMemWriteForTarget(&gSB.target, gSB.ctrlVA + kSBCtrlOverlayHidden, &ovHide, 1);
+            gSB.writeSlot = slot ^ 1;
+            return;
+        }
         uint8_t ovHide = gSB.testOverlayEnabled && gSB.active ? 0 : 1;
         uint64_t zeroLen = 0;
         FFProcMemWriteForTarget(&gSB.target, gSB.ctrlVA + kSBCtrlOverlayHidden, &ovHide, 1);
@@ -1424,7 +1447,14 @@ void SBOverlayPushPNGFrame(NSData *pngData) {
     uint64_t dstVA = gSB.frameBytesVA[slot];
     if (!dstVA) return;
 
-    if (FFProcMemWriteForTarget(&gSB.target, dstVA, pngData.bytes, pngData.length)) {
+    BOOL wrote = FFProcMemWriteForTarget(&gSB.target, dstVA, pngData.bytes, pngData.length);
+    if (!wrote) {
+        // Retry alternate slot in case one buffer's pages were evicted
+        slot ^= 1;
+        dstVA = gSB.frameBytesVA[slot];
+        wrote = dstVA && FFProcMemWriteForTarget(&gSB.target, dstVA, pngData.bytes, pngData.length);
+    }
+    if (wrote) {
         struct {
             uint64_t ptr;
             uint64_t len;

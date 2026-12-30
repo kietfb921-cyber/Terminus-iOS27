@@ -387,7 +387,7 @@ static void AstraRunGameTickAsync(void) {
             }
 
             if (settingsSnap.espEnabled) {
-                CGFloat renderScale = (portraitSz.width > 500.0) ? 1.25 : 1.5;
+                CGFloat renderScale = (portraitSz.width > 500.0) ? 1.0 : 1.25;
                 if (HUDRendererPrepareBuffer(&gRenderBuf, portraitSz, renderScale)) {
                     BOOL hasDrawable = NO;
                     HUDRendererRenderScene(&gRenderBuf, &scene, &settingsSnap, effOri, &hasDrawable);
@@ -397,6 +397,13 @@ static void AstraRunGameTickAsync(void) {
                             SBOverlayPushPNGFrame(png);
                             atomic_store(&gLastFrameBlank, false);
                             didDraw = YES;
+                            static BOOL sLoggedFirstDraw = NO;
+                            if (!sLoggedFirstDraw && scene.playerCount > 0) {
+                                sLoggedFirstDraw = YES;
+                                AstraEmitLog([NSString stringWithFormat:@"[Draw] Đã gửi frame PNG (%lu bytes, enemies=%d, ori=%ld)",
+                                              (unsigned long)png.length, (int)scene.playerCount, (long)effOri]);
+                                AstraEmitLog(SBOverlayReadbackDiagnostics());
+                            }
                         }
                     }
                 }
