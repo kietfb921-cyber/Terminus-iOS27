@@ -61,52 +61,6 @@ static atomic_bool gGameTickBusy = false;
 static BOOL gLoggedProcMissOnce = NO;
 static BOOL gLoggedModErrOnce = NO;
 
-static void AstraResetSceneDebug(BOOL resetLogState) {
-    atomic_store(&gMatchMissCount, 0);
-    atomic_store(&gLastRawPlayers, 0);
-    @synchronized(@"AstraSceneDbgLock") {
-        gLastSceneDbg[0] = '\0';
-        if (resetLogState) {
-            gLastLoggedDbg[0] = '\0';
-            gLastLoggedInMatch = -1;
-        }
-    }
-}
-
-static void AstraUpdateSceneDebug(const char *reason, int32_t rawPlayers, BOOL inMatchNow) {
-    char clean[48];
-    clean[0] = '\0';
-    if (reason && reason[0] != '\0') {
-        strlcpy(clean, reason, sizeof(clean));
-    }
-    atomic_store(&gLastRawPlayers, rawPlayers);
-    BOOL shouldLog = NO;
-    @synchronized(@"AstraSceneDbgLock") {
-        strlcpy(gLastSceneDbg, clean, sizeof(gLastSceneDbg));
-        int matchFlag = inMatchNow ? 1 : 0;
-        if (gLastLoggedInMatch != matchFlag || strcmp(gLastLoggedDbg, clean) != 0) {
-            gLastLoggedInMatch = matchFlag;
-            strlcpy(gLastLoggedDbg, clean, sizeof(gLastLoggedDbg));
-            shouldLog = YES;
-        }
-    }
-    if (shouldLog) {
-        NSString *rStr = (clean[0] != '\0') ? [NSString stringWithUTF8String:clean] : @"ok";
-        AstraEmitLog([NSString stringWithFormat:@"[Match] state=%@ raw=%d reason=%@",
-                      inMatchNow ? @"IN_MATCH" : @"LOBBY", (int)rawPlayers, rStr]);
-    }
-}
-
-static NSString *AstraCopySceneDebugString(void) {
-    char buf[48];
-    buf[0] = '\0';
-    @synchronized(@"AstraSceneDbgLock") {
-        strlcpy(buf, gLastSceneDbg, sizeof(buf));
-    }
-    if (buf[0] == '\0') return nil;
-    return [NSString stringWithUTF8String:buf];
-}
-
 static AstraStatusCallback gOnStatus = nil;
 static AstraConfigSyncCallback gOnConfigSync = nil;
 static AstraLogCallback gOnLog = nil;
@@ -153,6 +107,52 @@ static void AstraEmitLog(NSString *line) {
             cb(line);
         });
     }
+}
+
+static void AstraResetSceneDebug(BOOL resetLogState) {
+    atomic_store(&gMatchMissCount, 0);
+    atomic_store(&gLastRawPlayers, 0);
+    @synchronized(@"AstraSceneDbgLock") {
+        gLastSceneDbg[0] = '\0';
+        if (resetLogState) {
+            gLastLoggedDbg[0] = '\0';
+            gLastLoggedInMatch = -1;
+        }
+    }
+}
+
+static void AstraUpdateSceneDebug(const char *reason, int32_t rawPlayers, BOOL inMatchNow) {
+    char clean[48];
+    clean[0] = '\0';
+    if (reason && reason[0] != '\0') {
+        strlcpy(clean, reason, sizeof(clean));
+    }
+    atomic_store(&gLastRawPlayers, rawPlayers);
+    BOOL shouldLog = NO;
+    @synchronized(@"AstraSceneDbgLock") {
+        strlcpy(gLastSceneDbg, clean, sizeof(gLastSceneDbg));
+        int matchFlag = inMatchNow ? 1 : 0;
+        if (gLastLoggedInMatch != matchFlag || strcmp(gLastLoggedDbg, clean) != 0) {
+            gLastLoggedInMatch = matchFlag;
+            strlcpy(gLastLoggedDbg, clean, sizeof(gLastLoggedDbg));
+            shouldLog = YES;
+        }
+    }
+    if (shouldLog) {
+        NSString *rStr = (clean[0] != '\0') ? [NSString stringWithUTF8String:clean] : @"ok";
+        AstraEmitLog([NSString stringWithFormat:@"[Match] state=%@ raw=%d reason=%@",
+                      inMatchNow ? @"IN_MATCH" : @"LOBBY", (int)rawPlayers, rStr]);
+    }
+}
+
+static NSString *AstraCopySceneDebugString(void) {
+    char buf[48];
+    buf[0] = '\0';
+    @synchronized(@"AstraSceneDbgLock") {
+        strlcpy(buf, gLastSceneDbg, sizeof(buf));
+    }
+    if (buf[0] == '\0') return nil;
+    return [NSString stringWithUTF8String:buf];
 }
 
 static void AstraEmitStatus(AstraPhase phase,
