@@ -327,7 +327,6 @@ static dispatch_queue_t DemoWorkerQueue(void)
     return queue;
 }
 
-static BOOL gDemoEngineReady = NO;
 static BOOL gDemoEngineUnsafe = NO;
 
 static void DemoEmitLog(DemoLogBlock onLog, NSString *line)
@@ -337,16 +336,13 @@ static void DemoEmitLog(DemoLogBlock onLog, NSString *line)
     if (onLog) onLog(line);
 }
 
-static BOOL DemoEnsureWarmLocked(DemoStatusBlock onStatus,
-                                 DemoLogBlock onLog,
-                                 NSString **outError)
+static BOOL DemoOpenSessionLocked(DemoStatusBlock onStatus,
+                                  DemoLogBlock onLog,
+                                  NSString **outError)
 {
     if (gDemoEngineUnsafe) {
         if (outError) *outError = @"Phiên trước chưa đóng an toàn — hãy khởi động lại máy";
         return NO;
-    }
-    if (gDemoEngineReady) {
-        return YES;
     }
 
     if (onStatus) onStatus(DemoPhaseKASLR, @"Đang Khởi Tạo Kernel & KASLR...");
@@ -381,52 +377,32 @@ static BOOL DemoEnsureWarmLocked(DemoStatusBlock onStatus,
 
     KRWInfo info = krw_info();
     DemoEmitLog(onLog, [NSString stringWithFormat:
-        @"Sẵn sàng: slide=%#llx socket=%d",
+        @"Socket sẵn sàng: slide=%#llx socket=%d",
         info.kernelSlide, krw_uses_socket_carrier()]);
-    gDemoEngineReady = YES;
     return YES;
 }
 
-static void DemoTeardownLocked(DemoLogBlock onLog)
+static BOOL DemoCloseSessionLocked(DemoLogBlock onLog)
 {
-    if (!gDemoEngineReady) return;
     if (RCDemoCurrentTarget() == RCDemoTargetDuo &&
         krw_duo_worker_io_quarantined()) {
         gDemoEngineUnsafe = YES;
         DemoEmitLog(onLog, @"Giữ trạng thái worker an toàn — cần reboot để chạy lại");
-        return;
+        return NO;
     }
     if (RCDemoCurrentTarget() != RCDemoTargetDuo && rc_session_unsafe()) {
         gDemoEngineUnsafe = YES;
         DemoEmitLog(onLog, @"Mutex chưa an toàn — cần reboot để chạy lại");
-        return;
+        return NO;
     }
     int cleanup = krw_deinit();
-    gDemoEngineReady = NO;
     if (cleanup == KRWStatusOK) {
-        DemoEmitLog(onLog, @"Đã đóng & khôi phục socket an toàn");
-    } else {
-        DemoEmitLog(onLog, [NSString stringWithFormat:
-            @"KRW cleanup lỗi: %@", krw_last_error()]);
+        DemoEmitLog(onLog, @"Đã khôi phục & đóng socket an toàn");
+        return YES;
     }
-}
-
-void DemoWarmup(DemoStatusBlock onStatus, DemoLogBlock onLog)
-{
-    DemoStatusBlock statusCopy = [onStatus copy];
-    DemoLogBlock logCopy = [onLog copy];
-    dispatch_async(DemoWorkerQueue(), ^{
-        NSString *err = nil;
-        if (DemoEnsureWarmLocked(statusCopy, logCopy, &err)) {
-            if (statusCopy) {
-                statusCopy(DemoPhaseWarmReady,
-                           krw_uses_socket_carrier() ?
-                           @"Sẵn Sàng (Socket Nhanh)" : @"Sẵn Sàng");
-            }
-        } else if (statusCopy) {
-            statusCopy(DemoPhaseFailed, err ?: @"Khởi tạo thất bại");
-        }
-    });
+    DemoEmitLog(onLog, [NSString stringWithFormat:
+        @"KRW cleanup lỗi: %@", krw_last_error()]);
+    return NO;
 }
 
 void DemoShowOverlay(DemoStatusBlock onStatus,
@@ -438,7 +414,7 @@ void DemoShowOverlay(DemoStatusBlock onStatus,
     DemoDoneBlock doneCopy = [completion copy];
     dispatch_async(DemoWorkerQueue(), ^{
         NSString *err = nil;
-        if (!DemoEnsureWarmLocked(statusCopy, logCopy, &err)) {
+        if (!DemoOpenSessionLocked(statusCopy, logCopy, &err)) {
             if (statusCopy) statusCopy(DemoPhaseFailed, err ?: @"Khởi tạo thất bại");
             if (doneCopy) doneCopy(NO, err ?: @"Khởi tạo thất bại");
             return;
@@ -450,6 +426,7 @@ void DemoShowOverlay(DemoStatusBlock onStatus,
         if (sbPID <= 1) {
             NSString *msg = @"Không tìm thấy tiến trình SpringBoard";
             DemoEmitLog(logCopy, msg);
+            DemoCloseSessionLocked(logCopy);
             if (statusCopy) statusCopy(DemoPhaseFailed, msg);
             if (doneCopy) doneCopy(NO, msg);
             return;
@@ -457,6 +434,7 @@ void DemoShowOverlay(DemoStatusBlock onStatus,
 
         if (!duo && !krw_uses_socket_carrier() && !RCBulkSessionAdmit(&err)) {
             DemoEmitLog(logCopy, err ?: @"Bulk session bị khóa");
+            DemoCloseSessionLocked(logCopy);
             if (statusCopy) statusCopy(DemoPhaseFailed, err ?: @"Cần reboot máy");
             if (doneCopy) doneCopy(NO, err ?: @"Cần reboot máy");
             return;
@@ -483,15 +461,14 @@ void DemoShowOverlay(DemoStatusBlock onStatus,
         };
 
         BOOL ok = duo ? RunDuo(stageReporter) : RunLegacy(stageReporter);
-        if (ok) {
+        // Always restore and close the kernel socket BEFORE returning to UI so
+        // an idle or backgrounded app never holds an active socket carrier!
+        BOOL closed = DemoCloseSessionLocked(logCopy);
+        if (ok && closed) {
             DemoEmitLog(logCopy, @"Đã bật Overlay trên SpringBoard thành công!");
             if (statusCopy) statusCopy(DemoPhaseDone, @"Đã Bật Overlay!");
             if (doneCopy) doneCopy(YES, @"Đã bật Overlay thành công");
         } else {
-            if ((!duo && rc_session_unsafe()) ||
-                (duo && krw_duo_worker_io_quarantined())) {
-                gDemoEngineUnsafe = YES;
-            }
             DemoEmitLog(logCopy, @"Bật Overlay thất bại");
             if (statusCopy) statusCopy(DemoPhaseFailed, @"Bật Overlay Thất Bại");
             if (doneCopy) doneCopy(NO, @"Bật Overlay thất bại");
@@ -508,7 +485,7 @@ void DemoHideOverlay(DemoStatusBlock onStatus,
     DemoDoneBlock doneCopy = [completion copy];
     dispatch_async(DemoWorkerQueue(), ^{
         NSString *err = nil;
-        if (!DemoEnsureWarmLocked(statusCopy, logCopy, &err)) {
+        if (!DemoOpenSessionLocked(statusCopy, logCopy, &err)) {
             if (statusCopy) statusCopy(DemoPhaseFailed, err ?: @"Khởi tạo thất bại");
             if (doneCopy) doneCopy(NO, err ?: @"Khởi tạo thất bại");
             return;
@@ -517,6 +494,7 @@ void DemoHideOverlay(DemoStatusBlock onStatus,
         if (RCDemoCurrentTarget() == RCDemoTargetDuo) {
             NSString *msg = @"Tắt trực tiếp chỉ hỗ trợ layout 39-bit — hãy dùng Respring";
             DemoEmitLog(logCopy, msg);
+            DemoCloseSessionLocked(logCopy);
             if (statusCopy) statusCopy(DemoPhaseWarmReady, msg);
             if (doneCopy) doneCopy(NO, msg);
             return;
@@ -524,6 +502,7 @@ void DemoHideOverlay(DemoStatusBlock onStatus,
 
         if (!rc_compat_init()) {
             NSString *msg = @"Không khởi tạo được rc_compat";
+            DemoCloseSessionLocked(logCopy);
             if (statusCopy) statusCopy(DemoPhaseFailed, msg);
             if (doneCopy) doneCopy(NO, msg);
             return;
@@ -533,6 +512,7 @@ void DemoHideOverlay(DemoStatusBlock onStatus,
         const BOOL useSocket = krw_uses_socket_carrier();
         if (!useSocket && (!RCBulkSessionAdmit(&err) || !RCBulkSessionBegin(&err))) {
             DemoEmitLog(logCopy, err ?: @"Bulk session lỗi");
+            DemoCloseSessionLocked(logCopy);
             if (statusCopy) statusCopy(DemoPhaseFailed, err ?: @"Bulk session lỗi");
             if (doneCopy) doneCopy(NO, err ?: @"Bulk session lỗi");
             return;
@@ -544,8 +524,9 @@ void DemoHideOverlay(DemoStatusBlock onStatus,
             NSString *endErr = nil;
             RCBulkSessionEnd(&endErr);
         }
+        BOOL closed = DemoCloseSessionLocked(logCopy);
 
-        if (removed >= 0) {
+        if (removed >= 0 && closed) {
             NSString *msg = removed > 0 ?
                 [NSString stringWithFormat:@"Đã Tắt %d Overlay!", removed] :
                 @"Không Có Overlay Nào Đang Bật";
@@ -553,7 +534,6 @@ void DemoHideOverlay(DemoStatusBlock onStatus,
             if (statusCopy) statusCopy(DemoPhaseWarmReady, msg);
             if (doneCopy) doneCopy(YES, msg);
         } else {
-            if (rc_session_unsafe()) gDemoEngineUnsafe = YES;
             NSString *msg = @"Tắt Overlay Thất Bại";
             DemoEmitLog(logCopy, msg);
             if (statusCopy) statusCopy(DemoPhaseFailed, msg);
@@ -571,13 +551,14 @@ void DemoRespringSpringBoard(DemoStatusBlock onStatus,
     DemoDoneBlock doneCopy = [completion copy];
     dispatch_async(DemoWorkerQueue(), ^{
         NSString *err = nil;
-        if (!DemoEnsureWarmLocked(statusCopy, logCopy, &err)) {
+        if (!DemoOpenSessionLocked(statusCopy, logCopy, &err)) {
             if (statusCopy) statusCopy(DemoPhaseFailed, err ?: @"Khởi tạo thất bại");
             if (doneCopy) doneCopy(NO, err ?: @"Khởi tạo thất bại");
             return;
         }
         if (RCDemoCurrentTarget() == RCDemoTargetDuo || !rc_compat_init()) {
             NSString *msg = @"Respring nhanh chỉ hỗ trợ thiết bị 39-bit";
+            DemoCloseSessionLocked(logCopy);
             if (statusCopy) statusCopy(DemoPhaseFailed, msg);
             if (doneCopy) doneCopy(NO, msg);
             return;
@@ -585,34 +566,28 @@ void DemoRespringSpringBoard(DemoStatusBlock onStatus,
         if (statusCopy) statusCopy(DemoPhaseRespringing, @"Đang Respring SpringBoard...");
         const BOOL useSocket = krw_uses_socket_carrier();
         if (!useSocket && (!RCBulkSessionAdmit(&err) || !RCBulkSessionBegin(&err))) {
+            DemoCloseSessionLocked(logCopy);
             if (statusCopy) statusCopy(DemoPhaseFailed, err ?: @"Bulk session lỗi");
             if (doneCopy) doneCopy(NO, err ?: @"Bulk session lỗi");
             return;
         }
 
-        int rc = rc_respring(^{
+        __block BOOL cleaned = NO;
+        int rc = rc_respring(^BOOL(void) {
             if (!useSocket) RCBulkSessionEnd(NULL);
-            DemoTeardownLocked(logCopy);
+            cleaned = DemoCloseSessionLocked(logCopy);
+            return cleaned;
         });
 
         if (rc == 0) {
             if (doneCopy) doneCopy(YES, @"Đang Respring...");
         } else {
-            if (!useSocket) RCBulkSessionEnd(NULL);
-            if (rc_session_unsafe()) gDemoEngineUnsafe = YES;
+            if (!cleaned) {
+                if (!useSocket) RCBulkSessionEnd(NULL);
+                DemoCloseSessionLocked(logCopy);
+            }
             if (statusCopy) statusCopy(DemoPhaseFailed, @"Respring Thất Bại");
             if (doneCopy) doneCopy(NO, @"Respring thất bại");
-        }
-    });
-}
-
-void DemoStopForBackground(dispatch_block_t completion)
-{
-    dispatch_block_t done = [completion copy];
-    dispatch_async(DemoWorkerQueue(), ^{
-        DemoTeardownLocked(nil);
-        if (done) {
-            dispatch_async(dispatch_get_main_queue(), done);
         }
     });
 }

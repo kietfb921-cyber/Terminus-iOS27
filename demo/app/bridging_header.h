@@ -24,7 +24,6 @@ void RemoteCallRun(void (^phase)(DemoPhase phase));
 void KRWSelfTestRun(void (^completion)(BOOL passed));
 void RCGetPIDSelfTestRun(void (^completion)(BOOL passed));
 
-void DemoWarmup(DemoStatusBlock onStatus, DemoLogBlock onLog);
 void DemoShowOverlay(DemoStatusBlock onStatus,
                      DemoLogBlock onLog,
                      DemoDoneBlock completion);
@@ -34,4 +33,3 @@ void DemoHideOverlay(DemoStatusBlock onStatus,
 void DemoRespringSpringBoard(DemoStatusBlock onStatus,
                              DemoLogBlock onLog,
                              DemoDoneBlock completion);
-void DemoStopForBackground(dispatch_block_t completion);

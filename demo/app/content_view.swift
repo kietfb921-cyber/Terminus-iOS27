@@ -3,9 +3,8 @@ import UIKit
 
 struct ContentView: View {
     @State private var phase: DemoPhase = .idle
-    @State private var statusText: String = "Đang Chuẩn Bị..."
+    @State private var statusText: String = "Sẵn Sàng — Chọn Tác Vụ Bên Dưới"
     @State private var busy: Bool = false
-    @State private var engineReady: Bool = false
     @State private var autoGoHome: Bool = true
     @State private var logs: [String] = []
 
@@ -16,7 +15,7 @@ struct ContentView: View {
         case .failed:
             return .red
         case .idle:
-            return .secondary
+            return .blue
         default:
             return .orange
         }
@@ -24,9 +23,8 @@ struct ContentView: View {
 
     var body: some View {
         VStack(spacing: 16) {
-            // Status Card
             HStack(spacing: 10) {
-                if busy || (!engineReady && phase != .failed) {
+                if busy {
                     ProgressView()
                         .tint(statusColor)
                 } else {
@@ -44,7 +42,6 @@ struct ContentView: View {
             .background(Color(UIColor.secondarySystemBackground))
             .cornerRadius(12)
 
-            // Main Action Buttons
             VStack(spacing: 12) {
                 Button(action: showOverlay) {
                     HStack {
@@ -93,7 +90,6 @@ struct ContentView: View {
                 .font(.system(size: 14))
                 .padding(.horizontal, 4)
 
-            // Live Log Console
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 3) {
@@ -145,17 +141,7 @@ struct ContentView: View {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
                     showOverlay()
                 }
-                return
             }
-            warmupEngine()
-        }
-        .onReceive(NotificationCenter.default.publisher(
-            for: UIApplication.didEnterBackgroundNotification)) { _ in
-            handleEnterBackground()
-        }
-        .onReceive(NotificationCenter.default.publisher(
-            for: UIApplication.willEnterForegroundNotification)) { _ in
-            warmupEngine()
         }
     }
 
@@ -172,35 +158,30 @@ struct ContentView: View {
         DispatchQueue.main.async {
             phase = newPhase
             statusText = text
-            if newPhase == .warmReady || newPhase == .done {
-                engineReady = true
-            } else if newPhase == .failed {
-                engineReady = false
-            }
         }
     }
 
-    private func warmupEngine() {
-        guard !busy else { return }
-        UIApplication.shared.isIdleTimerDisabled = true
-        DemoWarmup({ p, s in
-            updateStatus(p, s ?? "")
-            if p == .warmReady || p == .failed {
-                DispatchQueue.main.async {
-                    if !busy {
-                        UIApplication.shared.isIdleTimerDisabled = false
-                    }
-                }
+    private func beginProtectedTask() -> () -> Void {
+        let app = UIApplication.shared
+        var bgTask: UIBackgroundTaskIdentifier = .invalid
+        let finish = {
+            if bgTask != .invalid {
+                let id = bgTask
+                bgTask = .invalid
+                app.endBackgroundTask(id)
             }
-        }, { line in
-            if let line = line { appendLog(line) }
-        })
+        }
+        bgTask = app.beginBackgroundTask {
+            DispatchQueue.main.async { finish() }
+        }
+        return finish
     }
 
     private func showOverlay() {
         guard !busy else { return }
         busy = true
         UIApplication.shared.isIdleTimerDisabled = true
+        let endBg = beginProtectedTask()
         DemoShowOverlay({ p, s in
             updateStatus(p, s ?? "")
         }, { line in
@@ -209,8 +190,9 @@ struct ContentView: View {
             DispatchQueue.main.async {
                 busy = false
                 UIApplication.shared.isIdleTimerDisabled = false
+                endBg()
                 if ok && autoGoHome {
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
                         UIApplication.shared.perform(NSSelectorFromString("suspend"))
                     }
                 }
@@ -222,6 +204,7 @@ struct ContentView: View {
         guard !busy else { return }
         busy = true
         UIApplication.shared.isIdleTimerDisabled = true
+        let endBg = beginProtectedTask()
         DemoHideOverlay({ p, s in
             updateStatus(p, s ?? "")
         }, { line in
@@ -230,6 +213,7 @@ struct ContentView: View {
             DispatchQueue.main.async {
                 busy = false
                 UIApplication.shared.isIdleTimerDisabled = false
+                endBg()
             }
         })
     }
@@ -238,6 +222,7 @@ struct ContentView: View {
         guard !busy else { return }
         busy = true
         UIApplication.shared.isIdleTimerDisabled = true
+        let endBg = beginProtectedTask()
         DemoRespringSpringBoard({ p, s in
             updateStatus(p, s ?? "")
         }, { line in
@@ -246,27 +231,8 @@ struct ContentView: View {
             DispatchQueue.main.async {
                 busy = false
                 UIApplication.shared.isIdleTimerDisabled = false
+                endBg()
             }
         })
-    }
-
-    private func handleEnterBackground() {
-        let app = UIApplication.shared
-        var bgTask: UIBackgroundTaskIdentifier = .invalid
-        let endTask = {
-            if bgTask != .invalid {
-                let finished = bgTask
-                bgTask = .invalid
-                app.endBackgroundTask(finished)
-            }
-        }
-        bgTask = app.beginBackgroundTask {
-            DispatchQueue.main.async { endTask() }
-        }
-        engineReady = false
-        statusText = "Đã Tạm Dừng Ở Nền"
-        DemoStopForBackground {
-            endTask()
-        }
     }
 }

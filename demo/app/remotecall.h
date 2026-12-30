@@ -13,7 +13,7 @@ int rc_hide_overlay(void (^ _Nullable progress)(NSInteger stage));
 
 /// Cleanly restores KRW state via `preReplyCleanup` before replying to
 /// SpringBoard with `_exit(0)` to trigger a fast respring.
-int rc_respring(void (^ _Nullable preReplyCleanup)(void));
+int rc_respring(BOOL (^ _Nullable preReplyCleanup)(void));
 
 BOOL rc_session_unsafe(void);
 

@@ -15,6 +15,8 @@ FOUNDATION_EXPORT int krw_kwrite64_exact(uint64_t kaddr, uint64_t value);
 /// is for fields such as AST bits that the kernel can consume immediately.
 FOUNDATION_EXPORT int krw_kwrite64_exact_noreadback(
     uint64_t kaddr, uint64_t value);
+FOUNDATION_EXPORT int krw_kwrite32_noreadback(
+    uint64_t kaddr, uint32_t value);
 FOUNDATION_EXPORT int krw_transport_quiesce(uint32_t timeout_ms);
 FOUNDATION_EXPORT BOOL krw_uses_socket_carrier(void);
 

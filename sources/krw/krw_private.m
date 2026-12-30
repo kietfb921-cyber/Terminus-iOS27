@@ -201,6 +201,38 @@ int krw_kwrite64_exact_noreadback(uint64_t address, uint64_t value) {
     }
 }
 
+int krw_kwrite32_noreadback(uint64_t address, uint32_t value) {
+    NSRecursiveLock *lock = KRWAPILock();
+    [lock lock];
+    @try {
+        KRWContext *context = KRWAPIContext();
+        if (!context.primitiveActive ||
+            ![context isStableSocketCarrierActive]) {
+            return KRWAPISetError(KRWStatusNotReady,
+                @"no-readback 32-bit write requires the active socket carrier");
+        }
+        if ((address & 3) != 0) {
+            return KRWAPISetError(KRWStatusInvalidArgument,
+                @"no-readback 32-bit write requires an aligned 4-byte address");
+        }
+        NSError *error = nil;
+        if (![context socketCarrierStoreChunkAtAddress:address
+                                                  input:&value
+                                                   size:sizeof(value)
+                                                  error:&error]) {
+            return KRWAPISetError(KRWStatusPrimitiveFailed,
+                [NSString stringWithFormat:
+                    @"socket 32-bit no-readback write %@ failed: %@",
+                    KRWHex64(address),
+                    error.localizedDescription ?: context.lastError]);
+        }
+        KRWAPIClearError();
+        return KRWStatusOK;
+    } @finally {
+        [lock unlock];
+    }
+}
+
 BOOL krw_uses_socket_carrier(void) {
     NSRecursiveLock *lock = KRWAPILock();
     [lock lock];
