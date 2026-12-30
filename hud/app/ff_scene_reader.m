@@ -350,27 +350,46 @@ BOOL FFSceneReadFrame(const FFTargetProcessInfo *procInfo,
     outScene->attached = YES;
     outScene->gamePID = procInfo->pid;
 
-    // 1. Read GameFacade static_fields -> CurrentMatchGame
+    // 1. Read GameFacade static_fields -> CurrentMatchGame (+0x8, or fallback CurrentGame +0x0)
     uint64_t facadeClass = FFProcReadU64(procInfo->unityFrameworkBase + off->gameFacadeTypeInfoRVA);
     if (!FFIsUserPtr(facadeClass)) return NO;
     uint64_t staticFields = FFProcReadU64(facadeClass + off->il2cppClassStaticFieldsOffset);
     if (!FFIsUserPtr(staticFields)) return NO;
     uint64_t matchGame = FFProcReadU64(staticFields + off->gameFacadeCurrentMatchGameOffset);
-    if (!FFIsUserPtr(matchGame)) return NO;
-    uint64_t matchObj = FFProcReadU64(matchGame + off->matchGameMatchOffset);
-    if (!FFIsUserPtr(matchObj)) return NO;
+    uint64_t matchObj = FFIsUserPtr(matchGame) ? FFProcReadU64(matchGame + off->matchGameMatchOffset) : 0;
+    if (!FFIsUserPtr(matchObj)) {
+        uint64_t altGame = FFProcReadU64(staticFields);
+        uint64_t altMatch = FFIsUserPtr(altGame) ? FFProcReadU64(altGame + off->matchGameMatchOffset) : 0;
+        uint64_t altCamCtrl = FFIsUserPtr(altGame) ? FFProcReadU64(altGame + off->matchGameCamControllerOffset) : 0;
+        if (FFIsUserPtr(altMatch) && FFIsUserPtr(altCamCtrl)) {
+            matchGame = altGame;
+            matchObj = altMatch;
+        }
+    }
+    if (!FFIsUserPtr(matchGame) || !FFIsUserPtr(matchObj)) return NO;
 
     outScene->inMatch = YES;
 
     // 2. Read Active Camera matrices & handle Wide-Cam FOV slider cleanly
     uint64_t localPlayer = FFProcReadU64(matchObj + off->matchLocalPlayerOffset);
     uint64_t followCam = 0;
-    uint64_t camCtrl = FFProcReadU64(matchGame + off->matchGameCamControllerOffset);
-    if (FFIsUserPtr(camCtrl) && off->camControllerFollowCamOffset) {
-        followCam = FFProcReadU64(camCtrl + off->camControllerFollowCamOffset);
-    }
-    if (!FFIsUserPtr(followCam) && FFIsUserPtr(localPlayer) && off->playerFollowCamOffset) {
+    if (FFIsUserPtr(localPlayer) && off->playerFollowCamOffset) {
         followCam = FFProcReadU64(localPlayer + off->playerFollowCamOffset);
+    }
+    if (!FFIsUserPtr(followCam) && off->camControllerFollowCamOffset) {
+        uint64_t camCtrl = FFProcReadU64(matchGame + off->matchGameCamControllerOffset);
+        if (FFIsUserPtr(camCtrl)) {
+            uint64_t cand = FFProcReadU64(camCtrl + off->camControllerFollowCamOffset);
+            if (FFIsUserPtr(cand)) {
+                uint64_t fk = FFProcReadU64(cand);
+                uint64_t fkn = FFIsUserPtr(fk) ? FFProcReadU64(fk + off->il2cppClassNameOffset) : 0;
+                char fname[32] = {0};
+                if (FFIsUserPtr(fkn) && FFProcMemRead(fkn, fname, sizeof(fname) - 1) &&
+                    strstr(fname, "FollowCamera") != NULL) {
+                    followCam = cand;
+                }
+            }
+        }
     }
 
     uint64_t nativeCam = FFFindActiveNativeCamera(procInfo, off, matchGame);
@@ -456,8 +475,7 @@ BOOL FFSceneReadFrame(const FFTargetProcessInfo *procInfo,
         if (off->playerIsLocalFlagOffset && FFProcReadU8(p + off->playerIsLocalFlagOffset)) continue;
 
         uint8_t isDead = FFProcReadU8(p + off->attackableIsDeadOffset);
-        uint8_t isReallyDead = FFProcReadU8(p + off->playerIsReallyDeadOffset);
-        if (isDead || isReallyDead) continue;
+        if (isDead) continue;
 
         int32_t team = FFProcReadS32(p + off->playerTeamIndexOffset);
         BOOL sameTeam = (localTeam > 0 && team == localTeam);

@@ -25,7 +25,7 @@ void FFPopulateBaselineOffsets(FFGameOffsets *o) {
     o->transformDataOffset = 0x38;
     o->transformIndexOffset = 0x40;
 
-    o->gameFacadeTypeInfoRVA = 0x0b9fb470ULL;
+    o->gameFacadeTypeInfoRVA = 0x0b9fb3c0ULL;
     o->il2cppClassStaticFieldsOffset = 0xb8;
     o->il2cppClassNameOffset = 0x10;
 
@@ -152,41 +152,65 @@ static BOOL FFParseMachORanges(uint64_t ufBase, FFMachORanges *r) {
 
 static uint64_t FFFindCStringInRange(uint64_t start, uint64_t end, const char *needle) {
     size_t nlen = strlen(needle) + 1; // include NUL
-    const size_t chunkSz = 65536;
-    uint8_t *buf = malloc(chunkSz + nlen);
+    if (nlen > 256 || start >= end) return 0;
+    const size_t pageSz = 0x4000;
+    uint8_t *buf = malloc(pageSz + 256);
     if (!buf) return 0;
     uint64_t result = 0;
-    for (uint64_t cur = start; cur < end; cur += chunkSz) {
-        size_t toRead = (size_t)MIN((uint64_t)(chunkSz + nlen), end - cur);
-        if (!FFProcMemRead(cur, buf, toRead)) continue;
-        for (size_t i = 0; i + nlen <= toRead; ++i) {
+    uint64_t prevPageEnd = 0;
+    size_t overlap = 0;
+
+    uint64_t page = start & ~((uint64_t)pageSz - 1ULL);
+    for (; page < end; page += pageSz) {
+        uint64_t sliceStart = MAX(start, page);
+        uint64_t sliceEnd = MIN(end, page + pageSz);
+        size_t toRead = (size_t)(sliceEnd - sliceStart);
+        if (toRead == 0) continue;
+
+        if (prevPageEnd != sliceStart) overlap = 0;
+        if (!FFProcMemRead(sliceStart, buf + overlap, toRead)) {
+            overlap = 0;
+            prevPageEnd = 0;
+            continue;
+        }
+        size_t total = overlap + toRead;
+        uint64_t baseAddr = sliceStart - overlap;
+        for (size_t i = 0; i + nlen <= total; ++i) {
             if (buf[i] == (uint8_t)needle[0] && memcmp(buf + i, needle, nlen) == 0) {
-                // Ensure it is at start of a C-string (preceded by NUL or start)
                 if (i == 0 || buf[i - 1] == 0) {
-                    result = cur + i;
+                    result = baseAddr + i;
                     break;
                 }
             }
         }
         if (result) break;
+        overlap = MIN((size_t)256, total);
+        if (overlap > 0) {
+            memmove(buf, buf + total - overlap, overlap);
+        }
+        prevPageEnd = sliceEnd;
     }
     free(buf);
     return result;
 }
 
 static uint64_t FFFindU64InRange(uint64_t start, uint64_t end, uint64_t val, uint64_t align) {
-    const size_t chunkSz = 65536;
-    uint8_t *buf = malloc(chunkSz);
+    const size_t pageSz = 0x4000;
+    uint8_t *buf = malloc(pageSz);
     if (!buf) return 0;
     uint64_t found = 0;
-    for (uint64_t cur = start; cur + 8 <= end; cur += chunkSz) {
-        size_t toRead = (size_t)MIN((uint64_t)chunkSz, end - cur);
-        if (!FFProcMemRead(cur, buf, toRead)) continue;
+    uint64_t page = start & ~((uint64_t)pageSz - 1ULL);
+    for (; page < end; page += pageSz) {
+        uint64_t sliceStart = MAX(start, page);
+        uint64_t sliceEnd = MIN(end, page + pageSz);
+        if (sliceEnd < sliceStart + 8) continue;
+        size_t toRead = (size_t)(sliceEnd - sliceStart);
+        if (!FFProcMemRead(sliceStart, buf, toRead)) continue;
         for (size_t i = 0; i + 8 <= toRead; i += (size_t)align) {
             uint64_t v = 0;
             memcpy(&v, buf + i, 8);
             if (v == val) {
-                found = cur + i;
+                found = sliceStart + i;
                 break;
             }
         }
@@ -243,23 +267,24 @@ static BOOL FFDecodeBL(uint64_t pc, uint32_t insn, uint64_t *outTarget) {
 /// Scans a Getter RVA for `ldr xN, [x19/x0, #imm]` or `ldrb wN, [x19/x0, #imm]` after any IFix prologue.
 static uint32_t FFExtractGetterFieldOffset(uint64_t fnAddr, BOOL isByte, BOOL expectPointer) {
     if (!fnAddr) return 0;
-    uint32_t insns[64] = {0};
-    if (!FFProcMemRead(fnAddr, insns, sizeof(insns))) return 0;
-    // Scan from the back or after IFix branch (typically offsets 0x40..0xf0, or 0x0..0x20 if no IFix).
-    for (int i = 0; i < 64; ++i) {
+    uint32_t insns[128] = {0};
+    if (!FFProcMemRead(fnAddr, insns, sizeof(insns))) {
+        if (!FFProcMemRead(fnAddr, insns, 64 * sizeof(uint32_t))) return 0;
+    }
+    for (int i = 0; i < 6; ++i) {
         uint32_t ins = insns[i];
         // Simple leaf getter without IFix: ldr x0, [x0, #imm]; ret
-        if (i < 4 && !isByte && expectPointer && (ins & 0xffc00000U) == 0xf9400000U && ((ins >> 5) & 0x1f) == 0 && (ins & 0x1f) == 0) {
+        if (!isByte && expectPointer && (ins & 0xffc00000U) == 0xf9400000U && ((ins >> 5) & 0x1f) == 0 && (ins & 0x1f) == 0) {
             uint32_t off = ((ins >> 10) & 0xfffU) * 8U;
             if (off >= 0x10 && off < 0x4000) return off;
         }
-        if (i < 4 && !isByte && !expectPointer && (ins & 0xffc00000U) == 0xb9400000U && ((ins >> 5) & 0x1f) == 0 && (ins & 0x1f) == 0) {
+        if (!isByte && !expectPointer && (ins & 0xffc00000U) == 0xb9400000U && ((ins >> 5) & 0x1f) == 0 && (ins & 0x1f) == 0) {
             uint32_t off = ((ins >> 10) & 0xfffU) * 4U;
             if (off >= 0x10 && off < 0x4000) return off;
         }
     }
     // Look after IFix guard (skip prologue insns 0..14) for [x19, #imm]
-    for (int i = 14; i < 64; ++i) {
+    for (int i = 14; i < 128; ++i) {
         uint32_t ins = insns[i];
         if (isByte) {
             if ((ins & 0xffc00000U) == 0x39400000U && ((ins >> 5) & 0x1f) == 19) {
@@ -287,18 +312,35 @@ static uint64_t FFFindICallNativeFn(const FFMachORanges *mr, const char *icallNa
     uint64_t tpage = strAddr & ~0xfffULL;
     // Unity engine C++ code sits inside __text (typically first 24MB of __text)
     uint64_t scanEnd = MIN(mr->textEnd, mr->textStart + 0x1800000ULL);
-    const size_t chunkSz = 65536;
-    uint32_t *buf = malloc(chunkSz + 32);
+    const size_t pageSz = 0x4000;
+    uint32_t *buf = malloc(pageSz + 32);
     if (!buf) return 0;
     uint64_t nativeFn = 0;
-    for (uint64_t cur = mr->textStart; cur < scanEnd; cur += chunkSz) {
-        size_t toRead = (size_t)MIN((uint64_t)(chunkSz + 32), scanEnd - cur);
-        if (!FFProcMemRead(cur, buf, toRead)) continue;
-        size_t count = toRead / 4;
-        for (size_t i = 0; i + 4 < count; ++i) {
+    uint64_t prevPageEnd = 0;
+    size_t overlapInsns = 0;
+
+    uint64_t page = mr->textStart & ~((uint64_t)pageSz - 1ULL);
+    for (; page < scanEnd; page += pageSz) {
+        uint64_t sliceStart = MAX(mr->textStart, page);
+        uint64_t sliceEnd = MIN(scanEnd, page + pageSz);
+        size_t toRead = (size_t)(sliceEnd - sliceStart);
+        if (toRead < 16) {
+            overlapInsns = 0;
+            prevPageEnd = 0;
+            continue;
+        }
+        if (prevPageEnd != sliceStart) overlapInsns = 0;
+        if (!FFProcMemRead(sliceStart, buf + overlapInsns, toRead)) {
+            overlapInsns = 0;
+            prevPageEnd = 0;
+            continue;
+        }
+        size_t count = overlapInsns + (toRead / 4);
+        uint64_t basePC = sliceStart - overlapInsns * 4ULL;
+        for (size_t i = 0; i + 4 <= count; ++i) {
             uint32_t i1 = buf[i];
             if ((i1 & 0x9f000000U) != 0x90000000U) continue;
-            uint64_t pc = cur + i * 4ULL;
+            uint64_t pc = basePC + i * 4ULL;
             uint64_t immlo = (i1 >> 29) & 3ULL, immhi = (i1 >> 5) & 0x7ffffULL;
             int64_t imm = (int64_t)(((immhi << 2) | immlo) << 12);
             if (imm & (1LL << 32)) imm -= (1LL << 33);
@@ -315,6 +357,11 @@ static uint64_t FFFindICallNativeFn(const FFMachORanges *mr, const char *icallNa
             }
         }
         if (nativeFn) break;
+        overlapInsns = count >= 8 ? 8 : count;
+        if (overlapInsns > 0) {
+            memmove(buf, buf + count - overlapInsns, overlapInsns * 4);
+        }
+        prevPageEnd = sliceEnd;
     }
     free(buf);
     return nativeFn;
@@ -658,19 +705,32 @@ BOOL FFResolveDynamicOffsets(const FFTargetProcessInfo *procInfo,
     if (camGetMainFn) {
         uint32_t insns[16] = {0};
         if (FFProcMemRead(camGetMainFn, insns, sizeof(insns))) {
-            uint64_t getCamMgrFn = 0;
-            for (int i = 0; i < 6; ++i) {
-                if (FFDecodeBL(camGetMainFn + i * 4ULL, insns[i], &getCamMgrFn)) {
-                    uint32_t mgrInsns[8] = {0};
-                    if (FFProcMemRead(getCamMgrFn, mgrInsns, sizeof(mgrInsns))) {
+            uint64_t hop1 = 0;
+            for (int i = 0; i < 8; ++i) {
+                if (FFDecodeBL(camGetMainFn + i * 4ULL, insns[i], &hop1)) {
+                    uint32_t h1Insns[12] = {0};
+                    if (FFProcMemRead(hop1, h1Insns, sizeof(h1Insns))) {
                         uint64_t mgrGlobal = 0;
-                        if (FFDecodeADRPLdr(getCamMgrFn, mgrInsns[0], mgrInsns[1], &mgrGlobal, NULL) &&
-                            mgrGlobal > mr.ufBase) {
+                        if (FFDecodeADRPLdr(hop1, h1Insns[0], h1Insns[1], &mgrGlobal, NULL) && mgrGlobal > mr.ufBase) {
                             outOffsets->cameraManagerRVA = mgrGlobal - mr.ufBase;
                             FFLog(logger, @"Dynamic CameraManager RVA = %#llx", outOffsets->cameraManagerRVA);
+                        } else {
+                            for (int j = 0; j < 8; ++j) {
+                                uint64_t getCamMgrFn = 0;
+                                if (FFDecodeBL(hop1 + j * 4ULL, h1Insns[j], &getCamMgrFn)) {
+                                    uint32_t mgrInsns[4] = {0};
+                                    if (FFProcMemRead(getCamMgrFn, mgrInsns, sizeof(mgrInsns)) &&
+                                        FFDecodeADRPLdr(getCamMgrFn, mgrInsns[0], mgrInsns[1], &mgrGlobal, NULL) &&
+                                        mgrGlobal > mr.ufBase) {
+                                        outOffsets->cameraManagerRVA = mgrGlobal - mr.ufBase;
+                                        FFLog(logger, @"Dynamic CameraManager RVA = %#llx", outOffsets->cameraManagerRVA);
+                                        break;
+                                    }
+                                }
+                            }
                         }
                     }
-                    break;
+                    if (outOffsets->cameraManagerRVA) break;
                 }
             }
         }
@@ -767,26 +827,48 @@ BOOL FFResolveDynamicOffsets(const FFTargetProcessInfo *procInfo,
             if (fOff != UINT32_MAX) outOffsets->gameFacadeCurrentMatchGameOffset = fOff;
 
             // Find GameFacade_TypeInfo slot in __bss from GameFacade::CurrentMatch
+            // Disambiguate against flag TypeInfos by verifying `[x0, #0xb8]` -> `[x8, #CurrentMatchGame]`.
             uint64_t curMatchAddr = FFFindACMethodAddr(&ctx, mr.ufBase, facadeTid, "CurrentMatch", 0);
             if (curMatchAddr) {
-                uint32_t insns[64] = {0};
+                uint32_t insns[72] = {0};
                 if (FFProcMemRead(curMatchAddr, insns, sizeof(insns))) {
-                    for (int i = 10; i < 62; ++i) {
+                    uint64_t regSlot[32] = {0};
+                    uint64_t resolvedTypeInfoRVA = 0;
+                    uint32_t matchFieldOff = outOffsets->gameFacadeCurrentMatchGameOffset;
+                    for (int i = 0; i < 70 && !resolvedTypeInfoRVA; ++i) {
                         uint64_t tiSlot = 0;
                         uint32_t reg = 0;
                         if (FFDecodeADRPAdd(curMatchAddr + i * 4ULL, insns[i], insns[i + 1], &tiSlot, &reg) &&
-                            tiSlot >= mr.dataStart) {
-                            // Verify it has static_fields[0x8] access nearby (ldr x8, [x0, #0xb8])
-                            for (int j = i + 2; j < MIN(63, i + 14); ++j) {
-                                if ((insns[j] & 0xffc00000U) == 0xf9400000U &&
-                                    ((insns[j] >> 10) & 0xfffU) * 8U == 0xb8) {
-                                    outOffsets->gameFacadeTypeInfoRVA = tiSlot - mr.ufBase;
-                                    FFLog(logger, @"Dynamic GameFacade_TypeInfo RVA = %#llx", outOffsets->gameFacadeTypeInfoRVA);
-                                    break;
+                            tiSlot >= mr.dataStart && reg < 31) {
+                            regSlot[reg] = tiSlot;
+                        }
+                        if (i >= 2 && (insns[i] & 0xffc00000U) == 0xf9400000U &&
+                            ((insns[i] >> 10) & 0xfffU) * 8U == outOffsets->il2cppClassStaticFieldsOffset &&
+                            i + 1 < 72) {
+                            uint32_t sfReg = insns[i] & 0x1fU;
+                            uint32_t nextInsn = insns[i + 1];
+                            if ((nextInsn & 0xffc00000U) == 0xf9400000U &&
+                                ((nextInsn >> 5) & 0x1fU) == sfReg &&
+                                ((nextInsn >> 10) & 0xfffU) * 8U == matchFieldOff) {
+                                uint32_t clsReg = (insns[i] >> 5) & 0x1fU;
+                                for (int k = i - 1; k >= MAX(0, i - 8); --k) {
+                                    uint32_t prev = insns[k];
+                                    if ((prev & 0xffc00000U) == 0xf9400000U &&
+                                        (prev & 0x1fU) == clsReg &&
+                                        ((prev >> 10) & 0xfffU) == 0) {
+                                        uint32_t slotReg = (prev >> 5) & 0x1fU;
+                                        if (slotReg < 31 && regSlot[slotReg] >= mr.dataStart) {
+                                            resolvedTypeInfoRVA = regSlot[slotReg] - mr.ufBase;
+                                            break;
+                                        }
+                                    }
                                 }
                             }
-                            if (outOffsets->gameFacadeTypeInfoRVA) break;
                         }
+                    }
+                    if (resolvedTypeInfoRVA) {
+                        outOffsets->gameFacadeTypeInfoRVA = resolvedTypeInfoRVA;
+                        FFLog(logger, @"Dynamic GameFacade_TypeInfo RVA = %#llx", outOffsets->gameFacadeTypeInfoRVA);
                     }
                 }
             }

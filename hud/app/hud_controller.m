@@ -296,7 +296,7 @@ static void AstraRunGameTickAsync(void) {
             atomic_store(&gLastEnemies, scene.playerCount);
             if (scene.currentFOV > 10.0f) atomic_store(&gLastFOV, scene.currentFOV);
 
-            if (settingsSnap.espEnabled && scene.inMatch && scene.playerCount > 0) {
+            if (settingsSnap.espEnabled && scene.inMatch) {
                 CGFloat renderScale = (portraitSz.width > 500.0) ? 1.25 : 1.5;
                 if (HUDRendererPrepareBuffer(&gRenderBuf, portraitSz, renderScale)) {
                     BOOL hasDrawable = NO;

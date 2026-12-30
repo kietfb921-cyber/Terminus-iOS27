@@ -228,7 +228,7 @@ void HUDRendererRenderScene(HUDRenderTargetBuffer *buf,
 
     memset(buf->pixels, 0, buf->byteCount);
 
-    if (!settings || !settings->espEnabled || !scene || !scene->inMatch || scene->playerCount <= 0) {
+    if (!settings || !settings->espEnabled || !scene || !scene->inMatch) {
         return;
     }
 
@@ -252,7 +252,15 @@ void HUDRendererRenderScene(HUDRenderTargetBuffer *buf,
 
     CGPoint topCenter = CGPointMake(logicalW * 0.5, 0.0);
     (void)logicalH;
-    BOOL drewAny = NO;
+
+    // Top-center Enemy counter ("Enemies: N") slightly shifted downward in bright red
+    NSString *enemyHeader = [NSString stringWithFormat:@"Enemies: %d", (int)scene->playerCount];
+    HUDDrawRoundedPillText(ctx,
+                           enemyHeader,
+                           CGPointMake(logicalW * 0.5, 22.0),
+                           13.5,
+                           1.0, 0.18, 0.24);
+    BOOL drewAny = YES;
 
     typedef struct {
         FFBoneSlot a;
