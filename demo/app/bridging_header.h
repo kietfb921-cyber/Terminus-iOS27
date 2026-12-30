@@ -11,17 +11,27 @@ typedef NS_ENUM(NSInteger, DemoPhase) {
     DemoPhaseFailed = 6,
     DemoPhaseRemoteCall2 = 7,  // remotecall'ing... (2/3)
     DemoPhaseRemoteCall3 = 8,  // remotecall'ing... (3/3)
+    DemoPhaseWarmReady = 9,
+    DemoPhaseHiding = 10,
+    DemoPhaseRespringing = 11,
 };
 
-/// Runs KASLR + the kernel exploit (via the KRW engine) and then the RemoteCall
-/// overlay demo.  Executes on a background queue; the block is called on that
-/// queue and must hop to the main queue itself.
+typedef void (^DemoStatusBlock)(DemoPhase phase, NSString *status);
+typedef void (^DemoLogBlock)(NSString *line);
+typedef void (^DemoDoneBlock)(BOOL ok, NSString *summary);
+
 void RemoteCallRun(void (^phase)(DemoPhase phase));
-
-/// Initializes KRW, proves the live RemoteCall layout, verifies that runtime
-/// reads use the socket carrier, then restores all KRW-owned kernel state.
 void KRWSelfTestRun(void (^completion)(BOOL passed));
-
-/// Runs one SpringBoard getpid RemoteCall without creating the overlay. The
-/// test restores the target and KRW state before reporting completion.
 void RCGetPIDSelfTestRun(void (^completion)(BOOL passed));
+
+void DemoWarmup(DemoStatusBlock onStatus, DemoLogBlock onLog);
+void DemoShowOverlay(DemoStatusBlock onStatus,
+                     DemoLogBlock onLog,
+                     DemoDoneBlock completion);
+void DemoHideOverlay(DemoStatusBlock onStatus,
+                     DemoLogBlock onLog,
+                     DemoDoneBlock completion);
+void DemoRespringSpringBoard(DemoStatusBlock onStatus,
+                             DemoLogBlock onLog,
+                             DemoDoneBlock completion);
+void DemoStopForBackground(dispatch_block_t completion);
