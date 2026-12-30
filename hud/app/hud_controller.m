@@ -332,6 +332,16 @@ static void AstraRunGameTickAsync(void) {
                                 AstraEmitLog(line);
                             });
                         }
+                    } else {
+                        FFProcMemResetModules();
+                        gGameProc.unityFrameworkBase = 0;
+                        gGameProc.globalMetadataAddr = 0;
+                        atomic_store(&gHasValidOffsets, false);
+                        gHasMetadataOffsets = NO;
+                        gMetaWaitCount = 0;
+                        if (offErr.length > 0) {
+                            AstraEmitLog([NSString stringWithFormat:@"[Offsets] Lỗi (%@) -> quét lại UnityFramework...", offErr]);
+                        }
                     }
                 }
             } else {
@@ -373,11 +383,13 @@ static void AstraRunGameTickAsync(void) {
         FFProcMemFlushTLB();
     }
     static uint64_t sMatchEnterMs = 0;
+    static int32_t sFacadeZeroCount = 0;
     BOOL didDraw = NO;
     if (gGameProc.pid > 1 && atomic_load(&gHasValidOffsets) &&
         (settingsSnap.espEnabled || settingsSnap.wideCamEnabled || settingsSnap.aimEnabled || settingsSnap.showAimFov)) {
         FFSceneSnapshot scene = {0};
         if (FFSceneReadFrame(&gGameProc, &gGameOffsets, &settingsSnap, logicalSz, &scene) && scene.inMatch) {
+            sFacadeZeroCount = 0;
             atomic_store(&gMatchMissCount, 0);
             atomic_store(&gLastInMatch, true);
             atomic_store(&gLastEnemies, scene.totalEnemyCount);
@@ -442,6 +454,24 @@ static void AstraRunGameTickAsync(void) {
             if (scene.currentFOV > 10.0f) atomic_store(&gLastFOV, scene.currentFOV);
             AstraUpdateSceneDebug(scene.debugReason, scene.rawPlayerCount,
                                   atomic_load(&gLastInMatch) ? YES : NO);
+
+            if (strncmp(scene.debugReason, "facade=0", 8) == 0 ||
+                strncmp(scene.debugReason, "sf=0", 4) == 0) {
+                sFacadeZeroCount++;
+                if (sFacadeZeroCount >= 12) {
+                    sFacadeZeroCount = 0;
+                    FFProcMemResetModules();
+                    gGameProc.unityFrameworkBase = 0;
+                    gGameProc.globalMetadataAddr = 0;
+                    atomic_store(&gHasValidOffsets, false);
+                    gHasMetadataOffsets = NO;
+                    gMetaWaitCount = 0;
+                    gDidAutoDumpPID = -1;
+                    AstraEmitLog(@"[Game] UF/facade=0 kéo dài -> tự động quét lại UnityFramework...");
+                }
+            } else {
+                sFacadeZeroCount = 0;
+            }
 
             if ((nowMs - sLastAttachMs) >= 1200) {
                 sLastAttachMs = nowMs;

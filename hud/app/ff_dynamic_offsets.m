@@ -763,8 +763,9 @@ BOOL FFResolveDynamicOffsets(const FFTargetProcessInfo *procInfo,
 
     FFMachORanges mr = {0};
     if (!FFParseMachORanges(procInfo->unityFrameworkBase, &mr)) {
-        FFLog(logger, @"Mach-O range parse failed, dùng baseline v1.135.1");
-        return YES;
+        FFLog(logger, @"Mach-O range parse failed (UF=%#llx) -> sẽ quét lại module", procInfo->unityFrameworkBase);
+        if (outError) *outError = @"Mach-O range parse failed";
+        return NO;
     }
 
     // 1. Dynamically locate Unity C++ Camera & Transform internals from icall registrations

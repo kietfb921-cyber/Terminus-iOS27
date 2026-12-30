@@ -1094,14 +1094,21 @@ static BOOL FFWriteSafeAimTriple(uint64_t localPlayer, const FFGameOffsets *off,
                    existing.z * existing.z + existing.w * existing.w;
     if (!isfinite(normSq) || normSq < 0.70f || normSq > 1.30f) return NO;
 
+    BOOL ok = NO;
     if (prevOff && dstOff && curOff == prevOff + 16U && dstOff == curOff + 16U) {
         FFQuat triple[3] = {nextQ, nextQ, nextQ};
-        return FFProcMemWrite(localPlayer + prevOff, triple, sizeof(triple));
+        ok = FFProcMemWrite(localPlayer + prevOff, triple, sizeof(triple));
+    } else {
+        if (prevOff) ok |= FFWriteAimQuatIfValid(localPlayer + prevOff, nextQ);
+        ok |= FFWriteAimQuatIfValid(localPlayer + curOff, nextQ);
+        if (dstOff) ok |= FFWriteAimQuatIfValid(localPlayer + dstOff, nextQ);
     }
-    BOOL ok = NO;
-    if (prevOff) ok |= FFWriteAimQuatIfValid(localPlayer + prevOff, nextQ);
-    ok |= FFWriteAimQuatIfValid(localPlayer + curOff, nextQ);
-    if (dstOff) ok |= FFWriteAimQuatIfValid(localPlayer + dstOff, nextQ);
+    if (ok && off->playerAimLerpFlagOffset) {
+        if (FFProcReadU8(localPlayer + off->playerAimLerpFlagOffset) == 0) {
+            uint8_t one = 1;
+            FFProcMemWrite(localPlayer + off->playerAimLerpFlagOffset, &one, sizeof(one));
+        }
+    }
     return ok;
 }
 

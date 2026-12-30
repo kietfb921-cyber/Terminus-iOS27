@@ -178,6 +178,49 @@ static BOOL FFWalkPmap(uint64_t rootVA, uint64_t userVA, uint64_t *outKernelVA) 
     return NO;
 }
 
+static BOOL FFWalkPmapPTE(uint64_t rootVA, uint64_t userVA, uint64_t *outPTE) {
+    if (!rootVA || !userVA || !outPTE) return NO;
+    uint64_t va = userVA & 0x0000ffffffffffffULL;
+    if (va < 0x100000000ULL) return NO;
+
+    const unsigned shifts[3] = {36, 25, 14};
+    const uint64_t masks[3] = {
+        gMem.vaBits == 42 ? 0x3fULL : 0x7ULL,
+        0x7ffULL,
+        0x7ffULL,
+    };
+
+    uint64_t tableVA = rootVA;
+    for (unsigned level = 0; level < 3; ++level) {
+        uint64_t idx = (va >> shifts[level]) & masks[level];
+        uint64_t pte = 0;
+        if (!FFKRead64(tableVA + idx * 8, &pte)) return NO;
+        uint64_t type = pte & 3ULL;
+        if (level < 2) {
+            if (level == 1 && type == 1ULL) {
+                *outPTE = pte;
+                return YES;
+            }
+            if (type != 3ULL) return NO;
+            uint64_t nextPA = pte & kFFTableMask;
+            if (!FFMapPhysicalPage(nextPA, &tableVA)) return NO;
+        } else {
+            if (type != 3ULL) return NO;
+            *outPTE = pte;
+            return YES;
+        }
+    }
+    return NO;
+}
+
+static BOOL FFIsUserPageExecutable(const FFTargetProcessInfo *target, uint64_t userVA) {
+    if (!target || !target->pmapRootVA || !userVA) return NO;
+    uint64_t pte = 0;
+    if (!FFWalkPmapPTE(target->pmapRootVA, userVA, &pte)) return NO;
+    // ARM64 stage-1 PTE bit 54 is UXN (Unprivileged Execute Never): 0 => executable in EL0.
+    return (pte & (UINT64_C(1) << 54)) == 0;
+}
+
 static BOOL FFLoadPAPT(NSString **outError) {
     uint64_t countPtrPtr = 0, tablePtrPtr = 0;
     if (krw_aperture_pointers(&countPtrPtr, &tablePtrPtr) != KRWStatusOK) {
@@ -372,6 +415,19 @@ void FFProcMemInvalidateTarget(void) {
     pthread_mutex_lock(&gFFMemLock);
     memset(&gMem.target, 0, sizeof(gMem.target));
     gMem.hasTarget = NO;
+    gMem.tlbGen++;
+    if (gMem.tlbGen == 0) gMem.tlbGen = 1;
+    pthread_mutex_unlock(&gFFMemLock);
+}
+
+void FFProcMemResetModules(void) {
+    pthread_mutex_lock(&gFFMemLock);
+    gMem.target.unityFrameworkBase = 0;
+    gMem.target.unityFrameworkSize = 0;
+    memset(gMem.target.unityFrameworkUUID, 0, sizeof(gMem.target.unityFrameworkUUID));
+    gMem.target.hasUUID = NO;
+    gMem.target.globalMetadataAddr = 0;
+    gMem.target.globalMetadataSize = 0;
     gMem.tlbGen++;
     if (gMem.tlbGen == 0) gMem.tlbGen = 1;
     pthread_mutex_unlock(&gFFMemLock);
@@ -727,6 +783,9 @@ static BOOL FFCheckMachOIsUnityFramework(uint64_t base,
     if (!cmds) return NO;
     BOOL isUF = NO;
     uint64_t maxEnd = 0;
+    uint64_t textVmAddr = 0;
+    uint64_t textSectAddr = 0;
+    BOOL hasTextSeg = NO;
     BOOL hasUUID = NO;
     if (FFProcMemRead(base + sizeof(hdr), cmds, hdr.sizeofcmds)) {
         uint32_t off = 0;
@@ -735,6 +794,19 @@ static BOOL FFCheckMachOIsUnityFramework(uint64_t base,
             if (lc->cmdsize < 8 || off + lc->cmdsize > hdr.sizeofcmds) break;
             if (lc->cmd == LC_SEGMENT_64 && lc->cmdsize >= sizeof(struct segment_command_64)) {
                 const struct segment_command_64 *seg = (const struct segment_command_64 *)lc;
+                if (strcmp(seg->segname, "__TEXT") == 0) {
+                    textVmAddr = seg->vmaddr;
+                    hasTextSeg = YES;
+                    const struct section_64 *secs = (const struct section_64 *)((const uint8_t *)seg + sizeof(*seg));
+                    uint32_t maxSecs = (lc->cmdsize - sizeof(*seg)) / sizeof(struct section_64);
+                    uint32_t nsecs = seg->nsects < maxSecs ? seg->nsects : maxSecs;
+                    for (uint32_t s = 0; s < nsecs; ++s) {
+                        if (strncmp(secs[s].sectname, "__text", 16) == 0 && secs[s].size > 0) {
+                            textSectAddr = secs[s].addr;
+                            break;
+                        }
+                    }
+                }
                 if (strcmp(seg->segname, "__PAGEZERO") != 0) {
                     uint64_t segEnd = seg->vmaddr + seg->vmsize;
                     if (segEnd > maxEnd) maxEnd = segEnd;
@@ -759,6 +831,13 @@ static BOOL FFCheckMachOIsUnityFramework(uint64_t base,
     }
     free(cmds);
     if (isUF && maxEnd > 0x1000000) {
+        // Reject temporary non-executable file mmaps of UnityFramework (e.g. startup hash verification)
+        uint64_t textSectVA = (hasTextSeg && textSectAddr >= textVmAddr)
+            ? (base + (textSectAddr - textVmAddr)) : 0;
+        BOOL isExec = FFIsUserPageExecutable(&gMem.target, base) ||
+                      (textSectVA != 0 && FFIsUserPageExecutable(&gMem.target, textSectVA));
+        if (!isExec) return NO;
+
         if (outSize) *outSize = maxEnd;
         if (outHasUUID) *outHasUUID = hasUUID;
         return YES;
@@ -886,10 +965,6 @@ static BOOL FFScanPmapForGameModules(const FFTargetProcessInfo *target,
 
 BOOL FFProcMemLocateGameModules(FFTargetProcessInfo *info, NSString **outError) {
     if (!gMem.hasTarget || !info) return NO;
-    if (gMem.target.unityFrameworkBase && gMem.target.globalMetadataAddr) {
-        *info = gMem.target;
-        return YES;
-    }
 
     uint64_t ufBase = gMem.target.unityFrameworkBase;
     uint64_t ufSize = gMem.target.unityFrameworkSize;
@@ -898,6 +973,30 @@ BOOL FFProcMemLocateGameModules(FFTargetProcessInfo *info, NSString **outError) 
     if (hasUUID) memcpy(ufUUID, gMem.target.unityFrameworkUUID, 16);
     uint64_t metaAddr = gMem.target.globalMetadataAddr;
     uint64_t metaSize = gMem.target.globalMetadataSize;
+
+    // Re-validate cached UnityFramework mapping so a temporary launch mmap can never stick.
+    if (ufBase) {
+        BOOL ufValid = FFIsUserPageExecutable(&gMem.target, ufBase) &&
+                       (FFProcReadU32(ufBase) == MH_MAGIC_64);
+        if (ufValid && metaAddr && ufSize > 0x1000000ULL &&
+            metaAddr >= ufBase && metaAddr < ufBase + ufSize) {
+            ufValid = NO;
+        }
+        if (!ufValid) {
+            FFProcMemResetModules();
+            ufBase = 0;
+            ufSize = 0;
+            hasUUID = NO;
+            memset(ufUUID, 0, sizeof(ufUUID));
+            metaAddr = 0;
+            metaSize = 0;
+        }
+    }
+
+    if (ufBase && metaAddr) {
+        *info = gMem.target;
+        return YES;
+    }
 
     // 1. Try vm_map linked list if validated cleanly on self_task
     if (gMem.hasVMELayout) {
