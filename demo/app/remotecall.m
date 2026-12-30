@@ -1864,22 +1864,31 @@ static BOOL RCLegacyOpsCallFn(void *raw, uint64_t localFnAddr,
 static BOOL RCLegacyOpsPhasePause(void *raw, NSString *label, NSError **error) {
     (void)label;
     RCLegacyCustomCtx *ctx = raw;
-    if (!ctx || !ctx->session || !ctx->session->havePending ||
-        !ctx->difftimeFn || !ctx->runLoopFn || !ctx->runLoopMode) {
+    if (!ctx || !ctx->session || !ctx->session->havePending) return YES;
+
+    if (krw_uses_socket_carrier() && ctx->difftimeFn && ctx->runLoopFn && ctx->runLoopMode) {
+        uint64_t diffArgs[2] = {1, 0};
+        rc_session_call(ctx->session, ctx->difftimeFn, diffArgs, 2, 8000);
+        if (!ctx->session->havePending) {
+            if (error) *error = [NSError errorWithDomain:@"ASTRA.RC" code:15
+                                                userInfo:@{NSLocalizedDescriptionKey: @"Legacy pause difftime failed"}];
+            return NO;
+        }
+        uint64_t rlArgs[2] = {ctx->runLoopMode, 0};
+        rc_session_call(ctx->session, ctx->runLoopFn, rlArgs, 2, 8000);
+        if (!ctx->session->havePending) {
+            if (error) *error = [NSError errorWithDomain:@"ASTRA.RC" code:16
+                                                userInfo:@{NSLocalizedDescriptionKey: @"Legacy runloop pause failed"}];
+            return NO;
+        }
         return YES;
     }
-    uint64_t diffArgs[2] = {1, 0};
-    rc_session_call(ctx->session, ctx->difftimeFn, diffArgs, 2, 8000);
-    if (!ctx->session->havePending) {
-        if (error) *error = [NSError errorWithDomain:@"ASTRA.RC" code:15
-                                            userInfo:@{NSLocalizedDescriptionKey: @"Legacy pause difftime failed"}];
-        return NO;
-    }
-    uint64_t rlArgs[2] = {ctx->runLoopMode, 0};
-    rc_session_call(ctx->session, ctx->runLoopFn, rlArgs, 2, 8000);
-    if (!ctx->session->havePending) {
-        if (error) *error = [NSError errorWithDomain:@"ASTRA.RC" code:16
-                                            userInfo:@{NSLocalizedDescriptionKey: @"Legacy runloop pause failed"}];
+
+    rc_session_stop(ctx->session, 8000);
+    usleep((useconds_t)RC_PHASE_PAUSE_US);
+    if (!rc_session_resume(ctx->session)) {
+        if (error) *error = [NSError errorWithDomain:@"ASTRA.RC" code:17
+                                            userInfo:@{NSLocalizedDescriptionKey: @"Legacy resume failed after phase pause"}];
         return NO;
     }
     return YES;
@@ -1889,24 +1898,31 @@ int rc_run_custom_session(RCSpringBoardSessionBlock setupBlock, NSError **error)
 {
     if (!setupBlock) return -1;
     jbinfo_initialize_boot_constants();
+    if (!rc_compat_init()) {
+        if (error) *error = [NSError errorWithDomain:@"ASTRA.RC" code:18
+                                            userInfo:@{NSLocalizedDescriptionKey: @"Legacy compatibility layout unavailable (rc_compat_init)"}];
+        return -1;
+    }
 
     pid_t livePid = RCDemoPIDForName("SpringBoard");
     uint64_t proc = rc_proc_by_name("SpringBoard");
     if (!proc || livePid <= 1) {
         if (error) *error = [NSError errorWithDomain:@"ASTRA.RC" code:1
-                                            userInfo:@{NSLocalizedDescriptionKey: @"SpringBoard process not found"}];
+                                            userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"SpringBoard process not found (pid=%d proc=0x%llx)", livePid, proc]}];
         return -1;
     }
     uint64_t task = proc_task(proc);
     uint32_t pid = rc32_safe(proc + RC_LAYOUT->proc_pid);
     uint64_t threads[16];
-    int n = rc_task_threads2(task, threads, 16);
+    int n = task ? rc_task_threads2(task, threads, 16) : 0;
     uint64_t thread = n > 0 ? threads[0] : 0;
     uint64_t tro = thread ? rc_tro_of(thread) : 0;
+    NSLog(@"[rc] custom: proc=%#llx task=%#llx pid=%u/%d threads=%d tro=%#llx",
+          proc, task, pid, livePid, n, tro);
     if (n < 1 || !tro || pid != (uint32_t)livePid ||
         RCDemoPIDForName("SpringBoard") != livePid) {
         if (error) *error = [NSError errorWithDomain:@"ASTRA.RC" code:2
-                                            userInfo:@{NSLocalizedDescriptionKey: @"SpringBoard main thread unavailable"}];
+                                            userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"SpringBoard thread unavailable (task=0x%llx n=%d tro=0x%llx pid=%u/%d)", task, n, tro, pid, livePid]}];
         return -1;
     }
 

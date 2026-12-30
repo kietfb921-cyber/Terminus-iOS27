@@ -2,6 +2,9 @@
 #import "hud_renderer.h"
 #import "ff_proc_mem.h"
 #import "demo_target.h"
+#import "krw_private.h"
+#import "bulk_session_lease.h"
+#import "rc_compat.h"
 #import "remotecall.h"
 #import "duo_milestone.h"
 
@@ -514,6 +517,12 @@ static BOOL SBRunSetupInSpringBoard(const RCSpringBoardSessionOps *ops,
             windowScene = sc;
             break;
         }
+    }
+    if (!windowScene && app) {
+        uint64_t wins = 0, host = 0;
+        ops->sendMsg(ops->ctx, app, "windows", 0, 0, 0, 0, 0, &wins, error);
+        if (wins) ops->sendMsg(ops->ctx, wins, "firstObject", 0, 0, 0, 0, 0, &host, error);
+        if (host) ops->sendMsg(ops->ctx, host, "windowScene", 0, 0, 0, 0, 0, &windowScene, error);
     }
     if (!windowScene) {
         if (error) *error = [NSError errorWithDomain:@"ASTRA.SB" code:21
@@ -1080,7 +1089,21 @@ BOOL SBOverlayStart(FFHUDSettings *ioSettings,
             RCDuoWorkerIOClose(&io);
         }
     } else if (tgt == RCDemoTargetLegacy) {
+        if (!rc_compat_init()) {
+            if (outError) *outError = @"Legacy compatibility layout unavailable (rc_compat_init)";
+            return NO;
+        }
+        const BOOL useSocket = krw_uses_socket_carrier();
+        NSString *bulkErr = nil;
+        if (!useSocket && (!RCBulkSessionAdmit(&bulkErr) || !RCBulkSessionBegin(&bulkErr))) {
+            if (outError) *outError = bulkErr ?: @"Bulk session failed on Legacy";
+            return NO;
+        }
         ok = (rc_run_custom_session(block, &rcErr) == 0);
+        if (!useSocket) {
+            NSString *endErr = nil;
+            RCBulkSessionEnd(&endErr);
+        }
     } else {
         if (outError) *outError = @"Thiết bị chưa resolve được layout KRW";
         return NO;

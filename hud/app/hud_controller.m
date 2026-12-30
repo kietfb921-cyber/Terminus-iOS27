@@ -6,7 +6,10 @@
 #import "sb_overlay_bridge.h"
 
 #import "krw.h"
+#import "krw_private.h"
 #import "demo_target.h"
+#import "bulk_session_lease.h"
+#import "rc_compat.h"
 #import "remotecall.h"
 
 #import <AVFoundation/AVFoundation.h>
@@ -362,6 +365,7 @@ void AstraHUDLaunch(AstraHUDConfig initialConfig,
         AstraEmitStatus(AstraPhaseInitializing, @"Đang khởi tạo KRW & giải mã pmap...", NO, 0, gSettings.wideCamFOV, @"Đang chờ");
 
         if (!gKRWReady) {
+            AstraEmitLog(@"[KRW] Bắt đầu khởi tạo kernel R/W...");
             int kr = krw_init(^(NSString *line) {
                 AstraEmitLog(line);
             });
@@ -372,6 +376,7 @@ void AstraHUDLaunch(AstraHUDConfig initialConfig,
                 return;
             }
             gKRWReady = YES;
+            AstraEmitLog(@"[KRW] Khởi tạo thành công");
         }
 
         NSString *targetErr = nil;
@@ -381,6 +386,7 @@ void AstraHUDLaunch(AstraHUDConfig initialConfig,
             AstraEmitStatus(AstraPhaseFailed, msg, NO, 0, gSettings.wideCamFOV, @"Lỗi Layout");
             return;
         }
+        AstraEmitLog([NSString stringWithFormat:@"[Target] %@", AstraHUDDeviceLabel()]);
 
         NSString *pmErr = nil;
         if (!FFProcMemInit(&pmErr)) {
@@ -389,6 +395,7 @@ void AstraHUDLaunch(AstraHUDConfig initialConfig,
             AstraEmitStatus(AstraPhaseFailed, msg, NO, 0, gSettings.wideCamFOV, @"Lỗi PMAP");
             return;
         }
+        AstraEmitLog(@"[PMAP] Đã xác thực page-table & aperture");
 
         AstraEmitStatus(AstraPhasePreparingSB, @"Đang tạo Icon Nổi & Menu trên SpringBoard...", NO, 0, gSettings.wideCamFOV, @"Chờ Game");
 
@@ -488,14 +495,22 @@ void AstraHUDTriggerRespring(void (^onDone)(BOOL ok, NSString *message)) {
         BOOL ok = NO;
         NSString *msg = nil;
         RCDemoTarget tgt = RCDemoCurrentTarget();
-        if (tgt == RCDemoTargetLegacy) {
-            int rc = rc_respring(^BOOL {
-                if (krw_is_ready()) krw_deinit();
-                gKRWReady = NO;
-                return YES;
-            });
-            ok = (rc == 0);
-            msg = ok ? @"Đang Respring SpringBoard..." : @"Respring thất bại trên Legacy";
+        if (tgt == RCDemoTargetLegacy && rc_compat_init()) {
+            const BOOL useSocket = krw_uses_socket_carrier();
+            NSString *bulkErr = nil;
+            if (useSocket || (RCBulkSessionAdmit(&bulkErr) && RCBulkSessionBegin(&bulkErr))) {
+                int rc = rc_respring(^BOOL {
+                    if (!useSocket) RCBulkSessionEnd(NULL);
+                    if (krw_is_ready()) krw_deinit();
+                    gKRWReady = NO;
+                    return YES;
+                });
+                if (rc != 0 && !useSocket) RCBulkSessionEnd(NULL);
+                ok = (rc == 0);
+                msg = ok ? @"Đang Respring SpringBoard..." : @"Respring thất bại trên Legacy";
+            } else {
+                msg = bulkErr ?: @"Bulk session lỗi khi Respring";
+            }
         } else {
             // Safely release KRW cleanly without risky exit hook on Duo
             if (krw_is_ready()) krw_deinit();

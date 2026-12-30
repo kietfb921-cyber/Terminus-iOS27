@@ -1,30 +1,29 @@
 import SwiftUI
 import Combine
+import UIKit
 
 final class AstraHUDModel: ObservableObject {
     @Published var phase: AstraPhase = .idle
     @Published var statusText: String = "Đang chuẩn bị khởi chạy..."
-    @Published var deviceLabel: String = "Tự động nhận diện Kernel iOS 27"
+    @Published var deviceLabel: String = "Đang dò Kernel iOS 27..."
     @Published var offsetSource: String = "Động (Metadata Live)"
     @Published var inMatch: Bool = false
     @Published var enemyCount: Int32 = 0
     @Published var liveFOV: Float = 60.0
     @Published var floatingVisible: Bool = true
-    @Published var showLogs: Bool = false
     @Published var logs: [String] = []
 
-    // Feature toggles mirrored bi-directionally with SpringBoard floating menu
-    @Published var espEnabled: Bool = true { didSet { pushConfig() } }
-    @Published var showLine: Bool = true { didSet { pushConfig() } }
-    @Published var showBox: Bool = true { didSet { pushConfig() } }
-    @Published var showHP: Bool = true { didSet { pushConfig() } }
-    @Published var showName: Bool = true { didSet { pushConfig() } }
-    @Published var showDistance: Bool = true { didSet { pushConfig() } }
-    @Published var showSkeleton: Bool = true { didSet { pushConfig() } }
-    @Published var wideCamEnabled: Bool = false { didSet { pushConfig() } }
-    @Published var wideCamFOV: Double = 60.0 { didSet { pushConfig() } }
+    // Default telemetry presets controlled live from the SpringBoard Floating Menu
+    @Published var espEnabled: Bool = true
+    @Published var showLine: Bool = true
+    @Published var showBox: Bool = true
+    @Published var showHP: Bool = true
+    @Published var showName: Bool = true
+    @Published var showDistance: Bool = true
+    @Published var showSkeleton: Bool = true
+    @Published var wideCamEnabled: Bool = false
+    @Published var wideCamFOV: Double = 60.0
 
-    private var suppressSync = false
     private var didAutoLaunch = false
 
     func makeConfig() -> AstraHUDConfig {
@@ -41,11 +40,6 @@ final class AstraHUDModel: ObservableObject {
         )
     }
 
-    private func pushConfig() {
-        guard !suppressSync else { return }
-        AstraHUDUpdateConfig(makeConfig())
-    }
-
     func autoStartIfNeeded() {
         guard !didAutoLaunch else { return }
         didAutoLaunch = true
@@ -56,6 +50,7 @@ final class AstraHUDModel: ObservableObject {
 
     func launchHUD() {
         floatingVisible = true
+        appendLog("[UI] Đang khởi chạy Icon Nổi & Menu...")
         AstraHUDLaunch(
             makeConfig(),
             { [weak self] phase, status, inMatch, enemies, liveFOV, offSrc in
@@ -71,7 +66,6 @@ final class AstraHUDModel: ObservableObject {
             },
             { [weak self] updated in
                 guard let self = self else { return }
-                self.suppressSync = true
                 self.espEnabled = updated.espEnabled
                 self.showLine = updated.showLine
                 self.showBox = updated.showBox
@@ -81,14 +75,9 @@ final class AstraHUDModel: ObservableObject {
                 self.showSkeleton = updated.showSkeleton
                 self.wideCamEnabled = updated.wideCamEnabled
                 self.wideCamFOV = Double(updated.wideCamFOV)
-                self.suppressSync = false
             },
             { [weak self] line in
-                guard let self = self else { return }
-                self.logs.append(line)
-                if self.logs.count > 120 {
-                    self.logs.removeFirst(self.logs.count - 120)
-                }
+                self?.appendLog(line)
             }
         )
     }
@@ -96,19 +85,39 @@ final class AstraHUDModel: ObservableObject {
     func toggleFloatingVisibility() {
         floatingVisible.toggle()
         AstraHUDSetFloatingVisible(floatingVisible)
+        appendLog(floatingVisible ? "[UI] Đã bật lại Icon Nổi" : "[UI] Đã tạm ẩn Icon Nổi")
     }
 
     func shutdownSafely() {
         AstraHUDShutdown()
         phase = .idle
         floatingVisible = false
-        statusText = "Đã dừng sạch • Sẵn sàng khởi chạy lại"
+        statusText = "Đã tắt sạch • Sẵn sàng khởi chạy lại"
+        appendLog("[UI] Đã tắt menu nổi và giải phóng KRW an toàn")
     }
 
     func respring() {
+        appendLog("[UI] Yêu cầu Respring...")
         AstraHUDTriggerRespring { [weak self] ok, msg in
             self?.statusText = msg
+            self?.appendLog("[UI] \(msg)")
             if ok { self?.phase = .idle }
+        }
+    }
+
+    func copyLogs() {
+        UIPasteboard.general.string = logs.joined(separator: "\n")
+        appendLog("[UI] Đã sao chép toàn bộ log")
+    }
+
+    func clearLogs() {
+        logs.removeAll()
+    }
+
+    private func appendLog(_ line: String) {
+        logs.append(line)
+        if logs.count > 200 {
+            logs.removeFirst(logs.count - 200)
         }
     }
 }
@@ -128,7 +137,6 @@ struct HUDView: View {
 
     var body: some View {
         ZStack {
-            // Deep Obsidian Ambient Canvas
             Color(red: 0.035, green: 0.043, blue: 0.075).ignoresSafeArea()
             RadialGradient(
                 colors: [Color(red: 0.10, green: 0.42, blue: 0.65).opacity(0.28), .clear],
@@ -143,20 +151,13 @@ struct HUDView: View {
                 endRadius: 360
             ).ignoresSafeArea()
 
-            ScrollView(showsIndicators: false) {
-                VStack(spacing: 16) {
-                    heroHeader
-                    statusTelemetryCard
-                    featuresGridCard
-                    wideCamSliderCard
-                    actionStrip
-                    if model.showLogs {
-                        logConsoleCard
-                    }
-                }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 14)
+            VStack(spacing: 14) {
+                controlHeaderCard
+                statusCard
+                logConsoleCard
             }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 14)
         }
         .onAppear {
             withAnimation(.easeInOut(duration: 2.2).repeatForever(autoreverses: true)) {
@@ -166,26 +167,26 @@ struct HUDView: View {
         }
     }
 
-    private var heroHeader: some View {
+    private var controlHeaderCard: some View {
         VStack(spacing: 14) {
             HStack(spacing: 14) {
                 ZStack {
                     Circle()
                         .fill(accentGrad.opacity(0.18))
-                        .frame(width: 58, height: 58)
+                        .frame(width: 56, height: 56)
                         .scaleEffect(pulse ? 1.08 : 0.96)
                     Circle()
                         .stroke(accentGrad, lineWidth: 2)
-                        .frame(width: 54, height: 54)
+                        .frame(width: 52, height: 52)
                     Image(systemName: "scope")
-                        .font(.system(size: 24, weight: .semibold))
+                        .font(.system(size: 22, weight: .semibold))
                         .foregroundStyle(accentGrad)
                 }
 
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 8) {
                         Text("ASTRA HUD")
-                            .font(.system(size: 22, weight: .bold, design: .rounded))
+                            .font(.system(size: 21, weight: .bold, design: .rounded))
                             .foregroundColor(.white)
                         Text("FF VN")
                             .font(.system(size: 10, weight: .bold))
@@ -195,7 +196,7 @@ struct HUDView: View {
                             .overlay(Capsule().stroke(Color.cyan.opacity(0.5), lineWidth: 0.8))
                             .foregroundColor(Color(red: 0.45, green: 0.92, blue: 1.0))
                     }
-                    Text("External PMAP Telemetry • Dynamic Offsets")
+                    Text("Tùy chỉnh ESP & Cam Xa trong Menu Nổi")
                         .font(.system(size: 12, weight: .medium))
                         .foregroundColor(.white.opacity(0.62))
                 }
@@ -210,7 +211,7 @@ struct HUDView: View {
                 }
             } label: {
                 HStack(spacing: 10) {
-                    Image(systemName: model.phase == .running ? (model.floatingVisible ? "checkmark.circle.fill" : "eye.fill") : "play.circle.fill")
+                    Image(systemName: primaryButtonIcon)
                         .font(.system(size: 18, weight: .semibold))
                     Text(primaryButtonTitle)
                         .font(.system(size: 15, weight: .bold, design: .rounded))
@@ -224,57 +225,59 @@ struct HUDView: View {
                     }
                 }
                 .padding(.horizontal, 16)
-                .padding(.vertical, 14)
+                .padding(.vertical, 13)
                 .background(
-                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    RoundedRectangle(cornerRadius: 15, style: .continuous)
                         .fill(primaryButtonFill)
                 )
                 .overlay(
-                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    RoundedRectangle(cornerRadius: 15, style: .continuous)
                         .stroke(.white.opacity(0.22), lineWidth: 1)
                 )
                 .foregroundColor(.white)
             }
             .buttonStyle(.plain)
+
+            HStack(spacing: 10) {
+                Button {
+                    model.shutdownSafely()
+                } label: {
+                    Label("Tắt Menu & Dừng", systemImage: "power")
+                        .font(.system(size: 13, weight: .semibold))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 10)
+                        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.orange.opacity(0.20)))
+                        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Color.orange.opacity(0.42), lineWidth: 0.8))
+                        .foregroundColor(.orange)
+                }
+
+                Button {
+                    model.respring()
+                } label: {
+                    Label("Respring", systemImage: "arrow.clockwise")
+                        .font(.system(size: 13, weight: .semibold))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 10)
+                        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.red.opacity(0.18)))
+                        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Color.red.opacity(0.38), lineWidth: 0.8))
+                        .foregroundColor(.red)
+                }
+            }
         }
-        .padding(16)
+        .padding(15)
         .background(glassCardBackground)
     }
 
-    private var primaryButtonTitle: String {
-        switch model.phase {
-        case .idle, .failed: return "Khởi Chạy Icon Nổi & Menu"
-        case .initializing: return "Đang khởi tạo Kernel Read/Write..."
-        case .preparingSB: return "Đang gắn Menu Nổi SpringBoard..."
-        case .running: return model.floatingVisible ? "Menu Nổi Đang Bật • Nhấn Để Ẩn" : "Đang Tạm Ẩn • Nhấn Để Hiện"
-        case .paused: return "Đã Ẩn • Nhấn Để Hiện Menu Nổi"
-        @unknown default: return "Khởi Chạy"
-        }
-    }
-
-    private var primaryButtonFill: AnyShapeStyle {
-        if model.phase == .failed {
-            return AnyShapeStyle(Color(red: 0.78, green: 0.20, blue: 0.26))
-        }
-        if model.phase == .running && model.floatingVisible {
-            return AnyShapeStyle(LinearGradient(colors: [Color(red: 0.08, green: 0.54, blue: 0.44),
-                                                         Color(red: 0.10, green: 0.46, blue: 0.68)],
-                                                startPoint: .leading, endPoint: .trailing))
-        }
-        return AnyShapeStyle(LinearGradient(colors: [Color(red: 0.12, green: 0.52, blue: 0.88),
-                                                     Color(red: 0.36, green: 0.34, blue: 0.86)],
-                                            startPoint: .leading, endPoint: .trailing))
-    }
-
-    private var statusTelemetryCard: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
+    private var statusCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
                 Circle()
                     .fill(statusDotColor)
                     .frame(width: 8, height: 8)
                 Text(model.statusText)
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundColor(.white)
+                    .lineLimit(2)
                 Spacer()
                 if model.inMatch {
                     Text("\(model.enemyCount) Địch")
@@ -288,12 +291,12 @@ struct HUDView: View {
 
             Divider().overlay(.white.opacity(0.08))
 
-            HStack(spacing: 12) {
+            HStack(spacing: 10) {
                 statPill(icon: "cpu", title: "Kernel", val: model.deviceLabel)
                 statPill(icon: "wand.and.stars", title: "Offsets", val: model.offsetSource)
             }
         }
-        .padding(14)
+        .padding(13)
         .background(glassCardBackground)
     }
 
@@ -313,189 +316,106 @@ struct HUDView: View {
             }
             Spacer(minLength: 0)
         }
-        .padding(9)
-        .background(RoundedRectangle(cornerRadius: 11, style: .continuous).fill(.white.opacity(0.05)))
-    }
-
-    private var featuresGridCard: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Text("HIỂN THỊ OVERLAY (ESP)")
-                    .font(.system(size: 11, weight: .bold))
-                    .tracking(1.0)
-                    .foregroundColor(.white.opacity(0.55))
-                Spacer()
-                Text("Đồng bộ trực tiếp với Menu Nổi")
-                    .font(.system(size: 11))
-                    .foregroundColor(.cyan.opacity(0.85))
-            }
-
-            LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
-                featureTile("Bật ESP", sub: "Công tắc chính", icon: "eye.fill", on: $model.espEnabled)
-                featureTile("Đường Kẻ", sub: "Top Center trắng", icon: "line.diagonal", on: $model.showLine)
-                featureTile("Khung 2D", sub: "Box viền trắng", icon: "viewfinder", on: $model.showBox)
-                featureTile("Thanh Máu", sub: "Trái Box (>75% xanh)", icon: "heart.text.square.fill", on: $model.showHP)
-                featureTile("Tên Player", sub: "Hiển thị biệt danh", icon: "person.text.rectangle", on: $model.showName)
-                featureTile("Khoảng Cách", sub: "Đơn vị mét (m)", icon: "ruler.fill", on: $model.showDistance)
-                featureTile("Xương (Skeleton)", sub: "Lộ trắng • Khuất đỏ", icon: "figure.stand", on: $model.showSkeleton)
-                featureTile("Cam Xa (FOV)", sub: "Kéo tầm nhìn", icon: "camera.metering.center.weighted", on: $model.wideCamEnabled)
-            }
-        }
-        .padding(14)
-        .background(glassCardBackground)
-    }
-
-    private func featureTile(_ title: String, sub: String, icon: String, on: Binding<Bool>) -> some View {
-        Button {
-            on.wrappedValue.toggle()
-        } label: {
-            HStack(spacing: 9) {
-                Image(systemName: icon)
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundColor(on.wrappedValue ? .cyan : .white.opacity(0.45))
-                    .frame(width: 22)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(title)
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundColor(.white)
-                        .lineLimit(1)
-                    Text(sub)
-                        .font(.system(size: 10))
-                        .foregroundColor(.white.opacity(0.5))
-                        .lineLimit(1)
-                }
-                Spacer(minLength: 0)
-                Circle()
-                    .fill(on.wrappedValue ? Color.green : Color.white.opacity(0.18))
-                    .frame(width: 8, height: 8)
-            }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 10)
-            .background(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .fill(on.wrappedValue ? Color.cyan.opacity(0.14) : Color.white.opacity(0.04))
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .stroke(on.wrappedValue ? Color.cyan.opacity(0.45) : Color.white.opacity(0.07), lineWidth: 1)
-            )
-        }
-        .buttonStyle(.plain)
-    }
-
-    private var wideCamSliderCard: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Toggle(isOn: $model.wideCamEnabled) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Cam Xa (Camera FOV)")
-                            .font(.system(size: 14, weight: .bold))
-                            .foregroundColor(.white)
-                        Text("Điều chỉnh tầm nhìn trực tiếp trong trận")
-                            .font(.system(size: 11))
-                            .foregroundColor(.white.opacity(0.55))
-                    }
-                }
-                .tint(.cyan)
-            }
-
-            HStack {
-                Text("50°")
-                    .font(.system(size: 11, design: .monospaced))
-                    .foregroundColor(.white.opacity(0.5))
-                Slider(value: $model.wideCamFOV, in: 50...115, step: 1)
-                    .tint(.cyan)
-                Text("115°")
-                    .font(.system(size: 11, design: .monospaced))
-                    .foregroundColor(.white.opacity(0.5))
-            }
-
-            HStack(spacing: 8) {
-                ForEach([60.0, 80.0, 95.0, 115.0], id: \.self) { preset in
-                    Button {
-                        model.wideCamFOV = preset
-                        if preset > 62 { model.wideCamEnabled = true }
-                    } label: {
-                        Text("\(Int(preset))°")
-                            .font(.system(size: 11, weight: .bold, design: .monospaced))
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 6)
-                            .background(
-                                RoundedRectangle(cornerRadius: 8)
-                                    .fill(Int(model.wideCamFOV) == Int(preset) ? Color.cyan.opacity(0.32) : Color.white.opacity(0.06))
-                            )
-                            .foregroundColor(.white)
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-        }
-        .padding(14)
-        .background(glassCardBackground)
-    }
-
-    private var actionStrip: some View {
-        HStack(spacing: 10) {
-            Button {
-                model.showLogs.toggle()
-            } label: {
-                Label(model.showLogs ? "Ẩn Log" : "Xem Log", systemImage: "terminal")
-                    .font(.system(size: 12, weight: .semibold))
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 10)
-                    .background(RoundedRectangle(cornerRadius: 12).fill(.white.opacity(0.07)))
-                    .foregroundColor(.white)
-            }
-
-            Button {
-                model.shutdownSafely()
-            } label: {
-                Label("Dừng Sạch", systemImage: "stop.circle")
-                    .font(.system(size: 12, weight: .semibold))
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 10)
-                    .background(RoundedRectangle(cornerRadius: 12).fill(Color.orange.opacity(0.18)))
-                    .foregroundColor(.orange)
-            }
-
-            Button {
-                model.respring()
-            } label: {
-                Label("Respring", systemImage: "arrow.clockwise")
-                    .font(.system(size: 12, weight: .semibold))
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 10)
-                    .background(RoundedRectangle(cornerRadius: 12).fill(Color.red.opacity(0.18)))
-                    .foregroundColor(.red)
-            }
-        }
+        .padding(8)
+        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(.white.opacity(0.05)))
     }
 
     private var logConsoleCard: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack {
-                Text("NHẬT KÝ HỆ THỐNG")
-                    .font(.system(size: 10, weight: .bold))
-                    .foregroundColor(.white.opacity(0.5))
-                Spacer()
-                Button("Xoá") { model.logs.removeAll() }
-                    .font(.system(size: 11))
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 10) {
+                Image(systemName: "terminal.fill")
+                    .font(.system(size: 12))
                     .foregroundColor(.cyan)
+                Text("NHẬT KÝ HỆ THỐNG (LOG)")
+                    .font(.system(size: 11, weight: .bold))
+                    .tracking(0.8)
+                    .foregroundColor(.white.opacity(0.75))
+                Spacer()
+                Button("Copy") { model.copyLogs() }
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundColor(.cyan)
+                Button("Xoá") { model.clearLogs() }
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundColor(.white.opacity(0.55))
             }
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 3) {
-                    ForEach(Array(model.logs.enumerated()), id: \.offset) { _, line in
-                        Text(line)
-                            .font(.system(size: 10.5, design: .monospaced))
-                            .foregroundColor(.white.opacity(0.82))
-                            .frame(maxWidth: .infinity, alignment: .leading)
+
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 4) {
+                        if model.logs.isEmpty {
+                            Text("Đang chờ log từ hệ thống...")
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundColor(.white.opacity(0.4))
+                        } else {
+                            ForEach(Array(model.logs.enumerated()), id: \.offset) { idx, line in
+                                Text(line)
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .foregroundColor(logColor(for: line))
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .textSelection(.enabled)
+                                    .id(idx)
+                            }
+                        }
+                    }
+                    .padding(10)
+                }
+                .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.black.opacity(0.38)))
+                .onChange(of: model.logs.count) { _, count in
+                    if count > 0 {
+                        withAnimation(.easeOut(duration: 0.15)) {
+                            proxy.scrollTo(count - 1, anchor: .bottom)
+                        }
                     }
                 }
             }
-            .frame(height: 150)
         }
-        .padding(12)
+        .padding(13)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(glassCardBackground)
+    }
+
+    private func logColor(for line: String) -> Color {
+        let lower = line.lowercased()
+        if lower.contains("lỗi") || lower.contains("fail") || lower.contains("error") {
+            return Color(red: 1.0, green: 0.42, blue: 0.46)
+        }
+        if lower.contains("thành công") || lower.contains("initialized") || lower.contains("sẵn sàng") {
+            return Color(red: 0.35, green: 0.94, blue: 0.62)
+        }
+        return .white.opacity(0.84)
+    }
+
+    private var primaryButtonIcon: String {
+        switch model.phase {
+        case .running: return model.floatingVisible ? "eye.slash.fill" : "eye.fill"
+        case .paused: return "eye.fill"
+        default: return "play.circle.fill"
+        }
+    }
+
+    private var primaryButtonTitle: String {
+        switch model.phase {
+        case .idle, .failed: return "Khởi Chạy Menu Nổi"
+        case .initializing: return "Đang khởi tạo KRW..."
+        case .preparingSB: return "Đang gắn Icon Nổi..."
+        case .running: return model.floatingVisible ? "Menu Nổi Đang Bật • Nhấn Để Ẩn" : "Đang Tạm Ẩn • Nhấn Để Hiện"
+        case .paused: return "Hiện Lại Menu Nổi"
+        @unknown default: return "Khởi Chạy Menu Nổi"
+        }
+    }
+
+    private var primaryButtonFill: AnyShapeStyle {
+        if model.phase == .failed {
+            return AnyShapeStyle(Color(red: 0.78, green: 0.20, blue: 0.26))
+        }
+        if model.phase == .running && model.floatingVisible {
+            return AnyShapeStyle(LinearGradient(colors: [Color(red: 0.08, green: 0.54, blue: 0.44),
+                                                         Color(red: 0.10, green: 0.46, blue: 0.68)],
+                                                startPoint: .leading, endPoint: .trailing))
+        }
+        return AnyShapeStyle(LinearGradient(colors: [Color(red: 0.12, green: 0.52, blue: 0.88),
+                                                     Color(red: 0.36, green: 0.34, blue: 0.86)],
+                                            startPoint: .leading, endPoint: .trailing))
     }
 
     private var glassCardBackground: some View {
