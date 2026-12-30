@@ -1078,35 +1078,55 @@ static void FFReadLocalPlayerAimTriggers(uint64_t localPlayer,
     if (outSighting) *outSighting = isSighting;
 }
 
-/// Writes ONLY the non-shadow-checked aim lerp buffer (`CNPEIKPCKFO` +0x1c84, `m_CurrentAimRotation` +0x1c94,
-/// `AMEGBCAGNAJ` +0x1ca4), letting Free Fire's own `Player` lerp commit (`0x5c5c26c` -> `FLPPMHHLIAE`)
-/// update `+0x68c` and its shadow buffer cleanly on Unity's main thread without triggering `0x78ee6e8`.
-static BOOL FFWriteSafeAimTriple(uint64_t localPlayer, const FFGameOffsets *off, FFQuat nextQ) {
+/// Writes the live aim rotation to `Player` (+0x68c AimRotation, +0x6a8 AuxAimRotation),
+/// `FollowCamera` (+0x150), and the High-FPS aim lerp triple (+0x1c84/+0x1c94/+0x1ca4 + +0x1d0d)
+/// so smooth aim lock works on both 60Hz and 90/120Hz devices.
+static BOOL FFWriteAimRotation(uint64_t localPlayer,
+                               uint64_t followCam,
+                               const FFGameOffsets *off,
+                               FFQuat nextQ) {
     if (!FFIsUserPtr(localPlayer) || !off) return NO;
+    BOOL ok = NO;
+
+    // 1. Primary live AimRotation (+0x68c) & AuxAimRotation (+0x6a8) used on 60Hz devices
+    if (off->playerAimRotationOffset) {
+        ok |= FFWriteAimQuatIfValid(localPlayer + off->playerAimRotationOffset, nextQ);
+    }
+    if (off->playerAuxAimRotOffset) {
+        ok |= FFWriteAimQuatIfValid(localPlayer + off->playerAuxAimRotOffset, nextQ);
+    }
+
+    // 2. FollowCamera rotation (+0x150) so camera view tracks smoothly in lockstep
+    if (FFIsUserPtr(followCam) && off->followCamRotationOffset) {
+        FFWriteAimQuatIfValid(followCam + off->followCamRotationOffset, nextQ);
+    }
+
+    // 3. High-FPS aim lerp buffer (+0x1c84/+0x1c94/+0x1ca4 + flag +0x1d0d)
     uint32_t prevOff = off->playerPrevAimRotOffset;
     uint32_t curOff = off->playerCurrentAimRotOffset;
     uint32_t dstOff = off->playerTargetAimRotOffset;
-    if (!curOff) return NO;
-
-    FFQuat existing = {0};
-    if (!FFProcMemRead(localPlayer + curOff, &existing, sizeof(existing))) return NO;
-    float normSq = existing.x * existing.x + existing.y * existing.y +
-                   existing.z * existing.z + existing.w * existing.w;
-    if (!isfinite(normSq) || normSq < 0.70f || normSq > 1.30f) return NO;
-
-    BOOL ok = NO;
-    if (prevOff && dstOff && curOff == prevOff + 16U && dstOff == curOff + 16U) {
-        FFQuat triple[3] = {nextQ, nextQ, nextQ};
-        ok = FFProcMemWrite(localPlayer + prevOff, triple, sizeof(triple));
-    } else {
-        if (prevOff) ok |= FFWriteAimQuatIfValid(localPlayer + prevOff, nextQ);
-        ok |= FFWriteAimQuatIfValid(localPlayer + curOff, nextQ);
-        if (dstOff) ok |= FFWriteAimQuatIfValid(localPlayer + dstOff, nextQ);
-    }
-    if (ok && off->playerAimLerpFlagOffset) {
-        if (FFProcReadU8(localPlayer + off->playerAimLerpFlagOffset) == 0) {
-            uint8_t one = 1;
-            FFProcMemWrite(localPlayer + off->playerAimLerpFlagOffset, &one, sizeof(one));
+    if (curOff) {
+        FFQuat existing = {0};
+        if (FFProcMemRead(localPlayer + curOff, &existing, sizeof(existing))) {
+            float normSq = existing.x * existing.x + existing.y * existing.y +
+                           existing.z * existing.z + existing.w * existing.w;
+            if (isfinite(normSq) && normSq >= 0.70f && normSq <= 1.30f) {
+                BOOL tripleOK = NO;
+                if (prevOff && dstOff && curOff == prevOff + 16U && dstOff == curOff + 16U) {
+                    FFQuat triple[3] = {nextQ, nextQ, nextQ};
+                    tripleOK = FFProcMemWrite(localPlayer + prevOff, triple, sizeof(triple));
+                } else {
+                    if (prevOff) tripleOK |= FFWriteAimQuatIfValid(localPlayer + prevOff, nextQ);
+                    tripleOK |= FFWriteAimQuatIfValid(localPlayer + curOff, nextQ);
+                    if (dstOff) tripleOK |= FFWriteAimQuatIfValid(localPlayer + dstOff, nextQ);
+                }
+                if (tripleOK && off->playerAimLerpFlagOffset &&
+                    FFProcReadU8(localPlayer + off->playerAimLerpFlagOffset) == 0) {
+                    uint8_t one = 1;
+                    FFProcMemWrite(localPlayer + off->playerAimLerpFlagOffset, &one, sizeof(one));
+                }
+                ok |= tripleOK;
+            }
         }
     }
     return ok;
@@ -1283,7 +1303,18 @@ BOOL FFSceneReadFrame(const FFTargetProcessInfo *procInfo,
         }
     }
     int32_t localTeam = FFIsUserPtr(localPlayer) ? FFProcReadS32(localPlayer + off->playerTeamIndexOffset) : -1;
+    int32_t localFaction = -1;
+    if (FFIsUserPtr(localPlayer)) {
+        uint64_t localPriPool = FFProcReadU64(localPlayer + off->playerPRIDataPoolOffset);
+        int32_t lf = 0;
+        // Player::get_FactionId() reads PRIData key 0x22 (34) — exact key compared by GameFacade::IsTeammate.
+        if (FFIsUserPtr(localPriPool) && FFReadPRIDataInt32(localPriPool, 0x22, off, &lf) && lf >= 1) {
+            localFaction = lf;
+        }
+    }
     uint64_t localPlayerKlass = FFIsUserPtr(localPlayer) ? FFProcReadU64(localPlayer) : 0;
+    float espMaxDist = (settings && settings->espMaxDistance >= 50.0f && settings->espMaxDistance <= 500.0f)
+        ? settings->espMaxDistance : 300.0f;
     outScene->rawPlayerCount = rawCount;
 
     // 4. Collect active Gloo Walls (IceWalls) for both Skeleton occlusion & Aimbot wall filtering
@@ -1329,9 +1360,22 @@ BOOL FFSceneReadFrame(const FFTargetProcessInfo *procInfo,
         uint8_t isDead = FFProcReadU8(p + off->attackableIsDeadOffset);
         if (isDead) continue;
 
+        uint64_t priPool = FFProcReadU64(p + off->playerPRIDataPoolOffset);
+
+        // Filter teammates via PRIData key 0x22 (get_FactionId) + TeamIndex fallback
+        int32_t pFaction = -1;
+        BOOL hasPFaction = (FFIsUserPtr(priPool) && FFReadPRIDataInt32(priPool, 0x22, off, &pFaction));
         int32_t team = FFProcReadS32(p + off->playerTeamIndexOffset);
-        BOOL sameTeam = (localTeam > 0 && team == localTeam);
+        BOOL sameTeam = (localFaction >= 1 && hasPFaction && pFaction == localFaction) ||
+                        (localTeam > 0 && team == localTeam);
         if (sameTeam) continue;
+
+        // Filter knocked / downed enemies via PRIData key 0x109 (get_IsKnockDownFromPRI) + IsKnockedDownBleed (+0x13c8)
+        int32_t knockVal = 0;
+        if (FFIsUserPtr(priPool) && FFReadPRIDataInt32(priPool, 0x109, off, &knockVal) && knockVal != 0) {
+            continue;
+        }
+        if (FFProcReadU8(p + 0x13c8) != 0) continue;
 
         NSString *nick = FFReadCachedPlayerNick(p, procInfo->pid, off);
         uint64_t pKlass = FFProcReadU64(p);
@@ -1341,10 +1385,8 @@ BOOL FFSceneReadFrame(const FFTargetProcessInfo *procInfo,
         } else if (nick.length == 0) {
             isBot = YES;
         }
-        if (isBot && (!settings || !settings->showBots)) continue;
 
         int32_t curHP = 200, maxHP = 200;
-        uint64_t priPool = FFProcReadU64(p + off->playerPRIDataPoolOffset);
         if (FFReadPRIDataInt32(priPool, 0, off, &curHP)) {
             if (curHP <= 0) continue;
             if (!FFReadPRIDataInt32(priPool, 1, off, &maxHP) || maxHP <= 0) maxHP = 200;
@@ -1363,10 +1405,11 @@ BOOL FFSceneReadFrame(const FFTargetProcessInfo *procInfo,
         if (!hasHead) headWorld = (FFVec3){rootWorld.x, rootWorld.y + 1.65f, rootWorld.z};
 
         float dist = FFV3Dist(camPos, rootWorld);
-        if (dist > 600.0f) continue;
+        if (dist > espMaxDist) continue;
 
-        // Count every valid alive enemy in the match (including behind camera!)
-        totalEnemies++;
+        BOOL showInESP = (!isBot || (settings && settings->showBots));
+        // Count every valid alive enemy within ESP distance
+        if (showInESP) totalEnemies++;
 
         // Engine visibility flag (`BitArrayBoolean::get`: mode==1 ? mask!=0 : mask==0xffffffff)
         BOOL engineVisible = YES;
@@ -1380,8 +1423,9 @@ BOOL FFSceneReadFrame(const FFTargetProcessInfo *procInfo,
         BOOL playerVisible = (engineVisible && avatarVisible);
 
         // Evaluate Aimbot target bone inside FOV circle (0=Head, 1=Neck, 2=Belly/Spine)
-        // Skip targets occluded by walls (native Renderer/engine visibility) or Gloo Walls (IceWall OBBs).
-        if (settings && settings->aimEnabled && playerVisible) {
+        // Skip targets occluded by walls (native Renderer/engine visibility) or Gloo Walls (IceWall OBBs),
+        // and respect `aimIgnoreBots` when toggled ON.
+        if (settings && settings->aimEnabled && playerVisible && !(settings->aimIgnoreBots && isBot)) {
             FFVec3 aimPos = headWorld;
             if (aimBoneMode == 1) {
                 FFVec3 neckPos = {0};
@@ -1426,7 +1470,7 @@ BOOL FFSceneReadFrame(const FFTargetProcessInfo *procInfo,
             }
         }
 
-        if (outCount >= FF_MAX_PLAYERS) continue;
+        if (!showInESP || outCount >= FF_MAX_PLAYERS) continue;
 
         FFPlayerSnapshot snap = {0};
         snap.playerPtr = p;
@@ -1542,7 +1586,7 @@ BOOL FFSceneReadFrame(const FFTargetProcessInfo *procInfo,
                 }
             }
 
-            outScene->aimLocked = FFWriteSafeAimTriple(localPlayer, off, writeQ);
+            outScene->aimLocked = FFWriteAimRotation(localPlayer, followCam, off, writeQ);
         } else {
             sLockedTargetPtr = 0;
             sLastAimWriteTime = 0.0;

@@ -13,10 +13,12 @@ typedef struct {
     bool showName;
     bool showDistance;
     bool showSkeleton;
+    float espMaxDistance;
     bool wideCamEnabled;
     float wideCamFOV;
     bool aimEnabled;
     bool showAimFov;
+    bool aimIgnoreBots;
     float aimFovRadius;
     int32_t aimBone;
     int32_t aimTrigger;

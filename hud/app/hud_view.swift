@@ -31,10 +31,12 @@ final class AstraHUDModel: ObservableObject {
     @Published var showName: Bool = true
     @Published var showDistance: Bool = true
     @Published var showSkeleton: Bool = true
+    @Published var espMaxDistance: Double = 300.0
     @Published var wideCamEnabled: Bool = false
     @Published var wideCamFOV: Double = 60.0
     @Published var aimEnabled: Bool = false
     @Published var showAimFov: Bool = true
+    @Published var aimIgnoreBots: Bool = false
     @Published var aimFovRadius: Double = 110.0
     @Published var aimBone: Int32 = 0
     @Published var aimTrigger: Int32 = 3
@@ -55,10 +57,12 @@ final class AstraHUDModel: ObservableObject {
             showName: showName,
             showDistance: showDistance,
             showSkeleton: showSkeleton,
+            espMaxDistance: Float(espMaxDistance),
             wideCamEnabled: wideCamEnabled,
             wideCamFOV: Float(wideCamFOV),
             aimEnabled: aimEnabled,
             showAimFov: showAimFov,
+            aimIgnoreBots: aimIgnoreBots,
             aimFovRadius: Float(aimFovRadius),
             aimBone: aimBone,
             aimTrigger: aimTrigger
@@ -94,10 +98,12 @@ final class AstraHUDModel: ObservableObject {
                 self.showName = updated.showName
                 self.showDistance = updated.showDistance
                 self.showSkeleton = updated.showSkeleton
+                self.espMaxDistance = Double(updated.espMaxDistance)
                 self.wideCamEnabled = updated.wideCamEnabled
                 self.wideCamFOV = Double(updated.wideCamFOV)
                 self.aimEnabled = updated.aimEnabled
                 self.showAimFov = updated.showAimFov
+                self.aimIgnoreBots = updated.aimIgnoreBots
                 self.aimFovRadius = Double(updated.aimFovRadius)
                 self.aimBone = updated.aimBone
                 self.aimTrigger = updated.aimTrigger
@@ -620,8 +626,10 @@ struct AstraSettingsSheet: View {
         .onChange(of: model.showName) { _ in model.pushConfigLive() }
         .onChange(of: model.showDistance) { _ in model.pushConfigLive() }
         .onChange(of: model.showSkeleton) { _ in model.pushConfigLive() }
+        .onChange(of: model.espMaxDistance) { _ in model.pushConfigLive() }
         .onChange(of: model.aimEnabled) { _ in model.pushConfigLive() }
         .onChange(of: model.showAimFov) { _ in model.pushConfigLive() }
+        .onChange(of: model.aimIgnoreBots) { _ in model.pushConfigLive() }
         .onChange(of: model.aimFovRadius) { _ in model.pushConfigLive() }
         .onChange(of: model.aimBone) { _ in model.pushConfigLive() }
         .onChange(of: model.aimTrigger) { _ in model.pushConfigLive() }
@@ -641,6 +649,20 @@ struct AstraSettingsSheet: View {
             toggleRow("Tên Player", isOn: $model.showName)
             toggleRow("Khoảng Cách", isOn: $model.showDistance)
             toggleRow("Xương (Skeleton)", isOn: $model.showSkeleton)
+
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text("Khoảng Cách Hiện ESP")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundColor(.white.opacity(0.86))
+                    Spacer()
+                    Text("\(Int(model.espMaxDistance.rounded())) m")
+                        .font(.system(size: 13, weight: .bold, design: .monospaced))
+                        .foregroundColor(.cyan)
+                }
+                Slider(value: $model.espMaxDistance, in: 50...500, step: 10)
+                    .tint(.cyan)
+            }
         }
         .padding(14)
         .background(cardBg)
@@ -651,6 +673,7 @@ struct AstraSettingsSheet: View {
             sectionTitle("AIMBOT (KHÓA TÂM RAM)", icon: "scope", color: Color(red: 1.0, green: 0.35, blue: 0.42))
             toggleRow("Bật Aimbot", isOn: $model.aimEnabled)
             toggleRow("Hiện Vòng FOV", isOn: $model.showAimFov)
+            toggleRow("Bỏ Qua Bot", isOn: $model.aimIgnoreBots)
 
             VStack(alignment: .leading, spacing: 6) {
                 HStack {

@@ -14,10 +14,12 @@ typedef struct {
     BOOL showName;
     BOOL showDistance;
     BOOL showSkeleton;
+    float espMaxDistance; // 50.0 .. 500.0 meters (default 300.0)
     BOOL wideCamEnabled;
     float wideCamFOV;     // 50.0 .. 115.0 (default 60.0)
     BOOL aimEnabled;      // memory aim lock
     BOOL showAimFov;      // draw centered FOV circle
+    BOOL aimIgnoreBots;   // skip bot targets in aimbot (default NO)
     float aimFovRadius;   // screen points radius: 40.0 .. 260.0 (default 110.0)
     int32_t aimBone;      // 0 = Head, 1 = Neck, 2 = Belly/Spine
     int32_t aimTrigger;   // 0 = Always, 1 = Fire, 2 = Scope, 3 = Fire+Scope (default 3)
