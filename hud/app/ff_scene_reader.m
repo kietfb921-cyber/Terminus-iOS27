@@ -855,6 +855,7 @@ BOOL FFSceneReadFrame(const FFTargetProcessInfo *procInfo,
         }
     }
     int32_t localTeam = FFIsUserPtr(localPlayer) ? FFProcReadS32(localPlayer + off->playerTeamIndexOffset) : -1;
+    uint64_t localPlayerKlass = FFIsUserPtr(localPlayer) ? FFProcReadU64(localPlayer) : 0;
     outScene->rawPlayerCount = rawCount;
 
     // 4. Collect active Gloo Walls (IceWalls) for per-bone occlusion testing
@@ -877,6 +878,16 @@ BOOL FFSceneReadFrame(const FFTargetProcessInfo *procInfo,
         int32_t team = FFProcReadS32(p + off->playerTeamIndexOffset);
         BOOL sameTeam = (localTeam > 0 && team == localTeam);
         if (sameTeam) continue;
+
+        NSString *nick = FFProcReadIL2CPPString(FFProcReadU64(p + off->playerNickNameOffset), 32);
+        uint64_t pKlass = FFProcReadU64(p);
+        BOOL isBot = NO;
+        if (FFIsUserPtr(localPlayerKlass) && FFIsUserPtr(pKlass) && pKlass != localPlayerKlass) {
+            isBot = YES;
+        } else if (nick.length == 0) {
+            isBot = YES;
+        }
+        if (isBot && (!settings || !settings->showBots)) continue;
 
         int32_t curHP = 200, maxHP = 200;
         uint64_t priPool = FFProcReadU64(p + off->playerPRIDataPoolOffset);
@@ -937,11 +948,10 @@ BOOL FFSceneReadFrame(const FFTargetProcessInfo *procInfo,
         }
 
         if (settings && settings->showName) {
-            NSString *nick = FFProcReadIL2CPPString(FFProcReadU64(p + off->playerNickNameOffset), 32);
             if (nick.length > 0) {
                 strlcpy(snap.name, nick.UTF8String, sizeof(snap.name));
             } else {
-                strlcpy(snap.name, "Enemy", sizeof(snap.name));
+                strlcpy(snap.name, isBot ? "[BOT]" : "Enemy", sizeof(snap.name));
             }
         }
 

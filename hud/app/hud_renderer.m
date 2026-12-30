@@ -27,7 +27,7 @@ static void HUDDrawContrastedLine(CGContextRef ctx,
     CGContextBeginPath(ctx);
     CGContextMoveToPoint(ctx, a.x, a.y);
     CGContextAddLineToPoint(ctx, b.x, b.y);
-    HUDSetRGBAStroke(ctx, 0.0, 0.0, 0.0, 0.55, coreWidth + outlineExtra);
+    HUDSetRGBAStroke(ctx, 0.0, 0.0, 0.0, 0.42, coreWidth + outlineExtra);
     CGContextStrokePath(ctx);
 
     CGContextBeginPath(ctx);
@@ -54,38 +54,28 @@ static void HUDDrawOutlinedText(CGContextRef ctx,
 
     CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
     CGFloat fgComps[4] = {textR, textG, textB, 1.0};
-    CGFloat outComps[4] = {0.0, 0.0, 0.0, 0.92};
+    CGFloat shComps[4] = {0.0, 0.0, 0.0, 0.88};
     CGColorRef fgColor = CGColorCreate(cs, fgComps);
-    CGColorRef outColor = CGColorCreate(cs, outComps);
+    CGColorRef shColor = CGColorCreate(cs, shComps);
 
-    NSDictionary *outAttrs = @{
-        (__bridge NSString *)kCTFontAttributeName: (__bridge id)font,
-        (__bridge NSString *)kCTForegroundColorAttributeName: (__bridge id)outColor,
-    };
     NSDictionary *fgAttrs = @{
         (__bridge NSString *)kCTFontAttributeName: (__bridge id)font,
         (__bridge NSString *)kCTForegroundColorAttributeName: (__bridge id)fgColor,
     };
 
-    CFAttributedStringRef outAttrStr = CFAttributedStringCreate(
-        kCFAllocatorDefault, (__bridge CFStringRef)text, (__bridge CFDictionaryRef)outAttrs);
     CFAttributedStringRef fgAttrStr = CFAttributedStringCreate(
         kCFAllocatorDefault, (__bridge CFStringRef)text, (__bridge CFDictionaryRef)fgAttrs);
-    if (!outAttrStr || !fgAttrStr) {
-        if (outAttrStr) CFRelease(outAttrStr);
-        if (fgAttrStr) CFRelease(fgAttrStr);
+    if (!fgAttrStr) {
         CGColorRelease(fgColor);
-        CGColorRelease(outColor);
+        CGColorRelease(shColor);
         CGColorSpaceRelease(cs);
         CFRelease(font);
         return;
     }
 
-    CTLineRef outLine = CTLineCreateWithAttributedString(outAttrStr);
     CTLineRef fgLine = CTLineCreateWithAttributedString(fgAttrStr);
-    CFRelease(outAttrStr);
     CFRelease(fgAttrStr);
-    if (outLine && fgLine) {
+    if (fgLine) {
         CGFloat ascent = 0.0, descent = 0.0, leading = 0.0;
         double lineWidth = CTLineGetTypographicBounds(fgLine, &ascent, &descent, &leading);
         CGFloat textX = centerPos.x - (CGFloat)lineWidth * 0.5;
@@ -93,22 +83,15 @@ static void HUDDrawOutlinedText(CGContextRef ctx,
 
         CGContextSaveGState(ctx);
         CGContextSetTextMatrix(ctx, CGAffineTransformMakeScale(1.0, -1.0));
-        static const CGFloat kOff[8][2] = {
-            {-1.2, 0.0}, {1.2, 0.0}, {0.0, -1.2}, {0.0, 1.2},
-            {-1.0, -1.0}, {1.0, -1.0}, {-1.0, 1.0}, {1.0, 1.0},
-        };
-        for (int i = 0; i < 8; ++i) {
-            CGContextSetTextPosition(ctx, textX + kOff[i][0], baselineY + kOff[i][1]);
-            CTLineDraw(outLine, ctx);
-        }
+        // Clean Retina drop shadow + crisp subtle edge (no blocky pixel halo)
+        CGContextSetShadowWithColor(ctx, CGSizeMake(0.0, 1.0), 2.5, shColor);
         CGContextSetTextPosition(ctx, textX, baselineY);
         CTLineDraw(fgLine, ctx);
         CGContextRestoreGState(ctx);
+        CFRelease(fgLine);
     }
-    if (outLine) CFRelease(outLine);
-    if (fgLine) CFRelease(fgLine);
     CGColorRelease(fgColor);
-    CGColorRelease(outColor);
+    CGColorRelease(shColor);
     CGColorSpaceRelease(cs);
     CFRelease(font);
 }
@@ -240,6 +223,11 @@ BOOL HUDRendererPrepareBuffer(HUDRenderTargetBuffer *buf,
     CGContextScaleCTM(ctx, scale, -scale);
     CGContextSetAllowsAntialiasing(ctx, true);
     CGContextSetShouldAntialias(ctx, true);
+    CGContextSetAllowsFontSmoothing(ctx, true);
+    CGContextSetShouldSmoothFonts(ctx, false);
+    CGContextSetAllowsFontSubpixelPositioning(ctx, true);
+    CGContextSetShouldSubpixelPositionFonts(ctx, true);
+    CGContextSetInterpolationQuality(ctx, kCGInterpolationHigh);
     CGContextSetLineCap(ctx, kCGLineCapRound);
     CGContextSetLineJoin(ctx, kCGLineJoinRound);
 
@@ -388,20 +376,20 @@ void HUDRendererRenderScene(HUDRenderTargetBuffer *buf,
 
         drewAny = YES;
 
-        // 1. Top-Center white tracer line
+        // 1. Top-Center crisp white tracer line
         if (settings->showLine) {
             CGPoint targetTop = CGPointMake(CGRectGetMidX(box), CGRectGetMinY(box));
-            HUDDrawContrastedLine(ctx, topCenter, targetTop, 1.0, 1.0, 1.0, 0.94, 1.05, 1.1);
+            HUDDrawContrastedLine(ctx, topCenter, targetTop, 1.0, 1.0, 1.0, 0.92, 0.95, 0.7);
         }
 
-        // 2. White 2D Bounding Box
+        // 2. Crisp white 2D Bounding Box
         if (settings->showBox) {
-            CGContextSetRGBStrokeColor(ctx, 0.0, 0.0, 0.0, 0.60);
-            CGContextSetLineWidth(ctx, 2.3);
+            CGContextSetRGBStrokeColor(ctx, 0.0, 0.0, 0.0, 0.45);
+            CGContextSetLineWidth(ctx, 1.8);
             CGContextStrokeRect(ctx, box);
 
             CGContextSetRGBStrokeColor(ctx, 1.0, 1.0, 1.0, 0.96);
-            CGContextSetLineWidth(ctx, 1.15);
+            CGContextSetLineWidth(ctx, 1.0);
             CGContextStrokeRect(ctx, box);
         }
 

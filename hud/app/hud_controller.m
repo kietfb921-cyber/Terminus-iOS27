@@ -77,6 +77,7 @@ static dispatch_source_t gSigHupSrc = nil;
 static FFHUDSettings AstraToFFSettings(AstraHUDConfig c) {
     FFHUDSettings s = {
         .espEnabled = (BOOL)c.espEnabled,
+        .showBots = (BOOL)c.showBots,
         .showLine = (BOOL)c.showLine,
         .showBox = (BOOL)c.showBox,
         .showHP = (BOOL)c.showHP,
@@ -92,6 +93,7 @@ static FFHUDSettings AstraToFFSettings(AstraHUDConfig c) {
 static AstraHUDConfig AstraFromFFSettings(FFHUDSettings s) {
     AstraHUDConfig c = {
         .espEnabled = s.espEnabled != NO,
+        .showBots = s.showBots != NO,
         .showLine = s.showLine != NO,
         .showBox = s.showBox != NO,
         .showHP = s.showHP != NO,
@@ -387,7 +389,7 @@ static void AstraRunGameTickAsync(void) {
             }
 
             if (settingsSnap.espEnabled) {
-                CGFloat renderScale = (portraitSz.width > 500.0) ? 1.0 : 1.25;
+                CGFloat renderScale = (portraitSz.width > 500.0) ? 1.5 : 2.0;
                 if (HUDRendererPrepareBuffer(&gRenderBuf, portraitSz, renderScale)) {
                     BOOL hasDrawable = NO;
                     HUDRendererRenderScene(&gRenderBuf, &scene, &settingsSnap, effOri, &hasDrawable);

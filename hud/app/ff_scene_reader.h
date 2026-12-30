@@ -7,6 +7,7 @@ NS_ASSUME_NONNULL_BEGIN
 
 typedef struct {
     BOOL espEnabled;
+    BOOL showBots;
     BOOL showLine;
     BOOL showBox;
     BOOL showHP;

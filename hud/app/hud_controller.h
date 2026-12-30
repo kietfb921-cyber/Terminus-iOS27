@@ -6,6 +6,7 @@ NS_ASSUME_NONNULL_BEGIN
 
 typedef struct {
     bool espEnabled;
+    bool showBots;
     bool showLine;
     bool showBox;
     bool showHP;

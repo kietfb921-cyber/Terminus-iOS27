@@ -24,6 +24,7 @@ final class AstraHUDModel: ObservableObject {
 
     // Default telemetry presets controlled live from the SpringBoard Floating Menu
     @Published var espEnabled: Bool = true
+    @Published var showBots: Bool = false
     @Published var showLine: Bool = true
     @Published var showBox: Bool = true
     @Published var showHP: Bool = true
@@ -36,6 +37,7 @@ final class AstraHUDModel: ObservableObject {
     func makeConfig() -> AstraHUDConfig {
         AstraHUDConfig(
             espEnabled: espEnabled,
+            showBots: showBots,
             showLine: showLine,
             showBox: showBox,
             showHP: showHP,
@@ -69,6 +71,7 @@ final class AstraHUDModel: ObservableObject {
             { [weak self] updated in
                 guard let self = self else { return }
                 self.espEnabled = updated.espEnabled
+                self.showBots = updated.showBots
                 self.showLine = updated.showLine
                 self.showBox = updated.showBox
                 self.showHP = updated.showHP
