@@ -1137,6 +1137,8 @@ static BOOL SBRunSetupInSpringBoard(const RCSpringBoardSessionOps *ops,
                                        gSB.ctrlVA + kSBCtrlBadgeColorBase + (uint64_t)i * 8, 2, error));
     }
 
+    if (ops->phasePause) SB_CHECK(ops->phasePause(ops->ctx, @"astra-phase-4", error));
+
     // 12. Master invocation driving `tickOps` every 50ms (20Hz)
     uint64_t tickInvokeSel = ops->sel(ops->ctx, "invoke");
     uint64_t masterInv = SBCreateInv(ops, invCls, tickOps, "makeObjectsPerformSelector:", keepAlive, error);

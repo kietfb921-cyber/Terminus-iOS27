@@ -1066,6 +1066,7 @@ typedef struct {
     // instead of two.
     rc_exception_message pending;
     BOOL havePending;
+    uint64_t fakeLR;
     BOOL lastCallFaulted;
     uint32_t lastFaultExc;
     uint64_t lastFaultPC;
@@ -1220,9 +1221,10 @@ static uint64_t rc_session_call_core(rc_session *s, uint64_t fn,
     rc_thread_state64 st = exc.threadState;
     for (int i = 0; i < nargs && i < 8; i++) st.__x[i] = args[i];
     for (int i = 0; i < ndata && i < 10; i++) st.__x[19 + i] = data19[i];
+    uint64_t expectedLR = s->fakeLR ? s->fakeLR : RC_FAKE_LR;
     uint64_t pc = rc_callable_address(fn);
     st.__pc = pc;
-    st.__lr = RC_FAKE_LR;
+    st.__lr = expectedLR;
     if (!rc_target_clear_in_mach_exception(s->thread)) {
         NSLog(@"[rc] call: cannot clear TH_IN_MACH_EXCEPTION; aborting call");
         return 0;
@@ -1235,7 +1237,7 @@ static uint64_t rc_session_call_core(rc_session *s, uint64_t fn,
     s->havePending = YES;
     uint64_t ret = exc2.threadState.__x[0];
     BOOL clean = (exc2.exception == EXC_BAD_ACCESS) &&
-                 ((exc2.threadState.__pc & 0xFFFFFFFFFFULL) == RC_FAKE_LR);
+                 ((exc2.threadState.__pc & 0xFFFFFFFFFFULL) == (expectedLR & 0xFFFFFFFFFFULL));
     if (!clean) {
         s->lastCallFaulted = YES;
         s->lastFaultExc = exc2.exception;
@@ -1967,10 +1969,51 @@ int rc_run_custom_session(RCSpringBoardSessionBlock setupBlock, NSError **error)
         return -1;
     }
 
+    // Arm a readable non-executable NOP sentinel on a heap page so ARC epilogues
+    // (objc_autoreleaseReturnValue callerAcceptsOptimizedReturn) can inspect
+    // *(uint32_t *)LR without faulting on 0x401 while RET still traps at XN=1.
+    uint64_t mallocFn = (uint64_t)(uintptr_t)dlsym(RTLD_DEFAULT, "malloc");
+    uint64_t setjmpFn = (uint64_t)(uintptr_t)dlsym(RTLD_DEFAULT, "_setjmp");
+    if (!setjmpFn) setjmpFn = (uint64_t)(uintptr_t)dlsym(RTLD_DEFAULT, "setjmp");
+    uint64_t difftimeFn = (uint64_t)(uintptr_t)dlsym(RTLD_DEFAULT, "difftime");
+    BOOL safeLRReady = NO;
+    if (mallocFn && setjmpFn && difftimeFn) {
+        uint64_t mArg = 0x400;
+        uint64_t safePage = rc_session_call(&s, mallocFn, &mArg, 1, 8000);
+        if (s.havePending && !s.lastCallFaulted && safePage) {
+            uint64_t nops[10];
+            for (int ni = 0; ni < 10; ++ni) {
+                nops[ni] = 0xd503201fd503201fULL;
+            }
+            rc_session_call_data(&s, setjmpFn, &safePage, 1, nops, 10, 8000);
+            if (s.havePending && !s.lastCallFaulted) {
+                s.fakeLR = safePage + 0x10;
+                uint64_t dArgs[2] = {1, 0};
+                rc_session_call(&s, difftimeFn, dArgs, 2, 8000);
+                if (s.havePending && !s.lastCallFaulted) {
+                    safeLRReady = YES;
+                    NSLog(@"[rc] custom: armed RW non-exec safeLR=%#llx", s.fakeLR);
+                }
+            }
+        }
+    }
+
+    if (!safeLRReady) {
+        if (error) {
+            *error = [NSError errorWithDomain:@"ASTRA.RC" code:5
+                                     userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"safeLR sentinel init failed (exc=%u pc=0x%llx addr=0x%llx)",
+                                         s.lastFaultExc, s.lastFaultPC, s.lastFaultAddr]}];
+        }
+        if (s.havePending) rc_session_stop(&s, 8000);
+        if (!g_rcSessionUnsafe) rc_install_actions(thread, tro, MACH_PORT_NULL);
+        mach_port_destruct(mach_task_self(), s.exPort, 0, 0);
+        return -1;
+    }
+
     void *rlModeSym = dlsym(RTLD_DEFAULT, "kCFRunLoopDefaultMode");
     RCLegacyCustomCtx ctx = {
         .session = &s,
-        .difftimeFn = (uint64_t)(uintptr_t)dlsym(RTLD_DEFAULT, "difftime"),
+        .difftimeFn = difftimeFn,
         .runLoopFn = (uint64_t)(uintptr_t)dlsym(RTLD_DEFAULT, "CFRunLoopRunInMode"),
         .runLoopMode = rlModeSym ? *(uint64_t *)rlModeSym : 0,
     };
