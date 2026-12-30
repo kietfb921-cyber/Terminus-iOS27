@@ -10,6 +10,7 @@ typedef struct {
     CGFloat scale;
     CGFloat widthPt;
     CGFloat heightPt;
+    NSInteger uiOrientation; // 1 = Portrait, 3 = LandscapeLeft, 4 = LandscapeRight
     size_t bytesPerRow;
     size_t byteCount;
     void * _Nullable pixels;
@@ -17,19 +18,19 @@ typedef struct {
     CGColorSpaceRef _Nullable colorSpace;
 } HUDRenderTargetBuffer;
 
-/// Allocates or resizes a reusable BGRA CoreGraphics backing buffer matching `screenPts` * `scale`.
+/// Allocates or resizes a reusable RGBA CoreGraphics backing buffer matching Portrait `portraitPts` * `scale`.
 BOOL HUDRendererPrepareBuffer(HUDRenderTargetBuffer *buf,
-                              CGSize screenPts,
+                              CGSize portraitPts,
                               CGFloat scale);
 
 /// Releases backing memory and CoreGraphics objects inside `buf`.
 void HUDRendererDestroyBuffer(HUDRenderTargetBuffer *buf);
 
-/// Renders the current `FFSceneSnapshot` telemetry layer into `buf->pixels`.
-/// Sets `*outHasDrawableContent` to YES if at least one entity graphic was drawn.
+/// Renders `scene` into Portrait `buf->pixels`, rotating the scene CTM automatically for `uiOrientation`.
 void HUDRendererRenderScene(HUDRenderTargetBuffer *buf,
                             const FFSceneSnapshot * _Nullable scene,
                             const FFHUDSettings * _Nullable settings,
+                            NSInteger uiOrientation,
                             BOOL * _Nullable outHasDrawableContent);
 
 /// Produces an immutable CGImage snapshot from the rendered RGBA backing buffer.

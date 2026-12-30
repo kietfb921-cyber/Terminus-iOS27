@@ -278,10 +278,10 @@ static void AstraProcessOneTick(void) {
             if (scene.currentFOV > 10.0f) sLastFOV = scene.currentFOV;
 
             if (gSettings.espEnabled && scene.inMatch && scene.playerCount > 0) {
-                CGFloat renderScale = (sbState.logicalScreenSize.width > 500.0) ? 1.25 : 1.5;
-                if (HUDRendererPrepareBuffer(&gRenderBuf, sbState.logicalScreenSize, renderScale)) {
+                CGFloat renderScale = (sbState.portraitBounds.width > 500.0) ? 1.25 : 1.5;
+                if (HUDRendererPrepareBuffer(&gRenderBuf, sbState.portraitBounds, renderScale)) {
                     BOOL hasDrawable = NO;
-                    HUDRendererRenderScene(&gRenderBuf, &scene, &gSettings, &hasDrawable);
+                    HUDRendererRenderScene(&gRenderBuf, &scene, &gSettings, sbState.effectiveOrientation, &hasDrawable);
                     if (hasDrawable) {
                         NSData *png = HUDRendererEncodePNG(&gRenderBuf);
                         if (png.length > 0) {

@@ -221,6 +221,7 @@ static void HUDSelectHealthColor(float pct,
 void HUDRendererRenderScene(HUDRenderTargetBuffer *buf,
                             const FFSceneSnapshot *scene,
                             const FFHUDSettings *settings,
+                            NSInteger uiOrientation,
                             BOOL *outHasDrawableContent) {
     if (outHasDrawableContent) *outHasDrawableContent = NO;
     if (!buf || !buf->pixels || !buf->cgContext) return;
@@ -232,7 +233,25 @@ void HUDRendererRenderScene(HUDRenderTargetBuffer *buf,
     }
 
     CGContextRef ctx = buf->cgContext;
-    CGPoint topCenter = CGPointMake(buf->widthPt * 0.5, 0.0);
+    CGContextSaveGState(ctx);
+    CGFloat logicalW = buf->widthPt;
+    CGFloat logicalH = buf->heightPt;
+    if (uiOrientation == 3) {
+        // LandscapeLeft (notch on left): +90 deg into Portrait buffer
+        CGContextTranslateCTM(ctx, buf->widthPt, 0.0);
+        CGContextRotateCTM(ctx, M_PI_2);
+        logicalW = buf->heightPt;
+        logicalH = buf->widthPt;
+    } else if (uiOrientation == 4) {
+        // LandscapeRight (notch on right): -90 deg into Portrait buffer
+        CGContextTranslateCTM(ctx, 0.0, buf->heightPt);
+        CGContextRotateCTM(ctx, -M_PI_2);
+        logicalW = buf->heightPt;
+        logicalH = buf->widthPt;
+    }
+
+    CGPoint topCenter = CGPointMake(logicalW * 0.5, 0.0);
+    (void)logicalH;
     BOOL drewAny = NO;
 
     typedef struct {
@@ -404,6 +423,7 @@ void HUDRendererRenderScene(HUDRenderTargetBuffer *buf,
         }
     }
 
+    CGContextRestoreGState(ctx);
     if (outHasDrawableContent) {
         *outHasDrawableContent = drewAny;
     }

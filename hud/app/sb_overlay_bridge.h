@@ -23,8 +23,10 @@ typedef struct {
     BOOL menuOpen;
     SBIconPreset iconPreset;
     SBOrientationMode orientationMode;
-    CGSize logicalScreenSize; // adjusted for current orientation
-    float sliderFOV;          // latest FOV value read from SpringBoard UISlider
+    NSInteger effectiveOrientation; // 1 = Portrait, 3 = LandscapeLeft, 4 = LandscapeRight
+    CGSize portraitBounds;          // base Portrait dimensions (W < H)
+    CGSize logicalScreenSize;       // adjusted for current orientation
+    float sliderFOV;                // latest FOV value read from SpringBoard UISlider
     BOOL sliderFOVChanged;
     BOOL settingsChanged;
 } SBLiveHUDState;
