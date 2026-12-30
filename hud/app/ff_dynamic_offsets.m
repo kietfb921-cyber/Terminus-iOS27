@@ -38,13 +38,17 @@ void FFPopulateBaselineOffsets(FFGameOffsets *o) {
     o->followCamFOVOffset = 0x84;
 
     o->matchLocalPlayerOffset = 0xd8;
-    o->matchPlayerDictCount = 4;
-    o->matchPlayerDictOffsets[0] = 0x128;
-    o->matchPlayerDictOffsets[1] = 0x130;
-    o->matchPlayerDictOffsets[2] = 0x5e8;
-    o->matchPlayerDictOffsets[3] = 0x5f0;
-    o->matchPlayerListCount = 1;
-    o->matchPlayerListOffsets[0] = 0x580;
+    o->matchPlayerDictCount = 6;
+    o->matchPlayerDictOffsets[0] = 0x128;      o->matchPlayerDictEntryStrides[0] = 0x28; o->matchPlayerDictValueOffsets[0] = 0x20;
+    o->matchPlayerDictOffsets[1] = 0x130;      o->matchPlayerDictEntryStrides[1] = 0x28; o->matchPlayerDictValueOffsets[1] = 0x20;
+    o->matchPlayerDictOffsets[2] = 0x140;      o->matchPlayerDictEntryStrides[2] = 0x28; o->matchPlayerDictValueOffsets[2] = 0x20;
+    o->matchPlayerDictOffsets[3] = 0x148;      o->matchPlayerDictEntryStrides[3] = 0x18; o->matchPlayerDictValueOffsets[3] = 0x10;
+    o->matchPlayerDictOffsets[4] = 0x5e8;      o->matchPlayerDictEntryStrides[4] = 0x28; o->matchPlayerDictValueOffsets[4] = 0x20;
+    o->matchPlayerDictOffsets[5] = 0x5f0;      o->matchPlayerDictEntryStrides[5] = 0x28; o->matchPlayerDictValueOffsets[5] = 0x20;
+    o->matchPlayerListCount = 3;
+    o->matchPlayerListOffsets[0] = 0x158;
+    o->matchPlayerListOffsets[1] = 0x160;
+    o->matchPlayerListOffsets[2] = 0x580;
 
     o->playerPRIDataPoolOffset = 0x70;
     o->priDataPoolDatasOffset = 0x10;
@@ -636,7 +640,30 @@ static void FFDiscoverMatchPlayerCollections(const FFIL2CPPContext *ctx,
                     FFProcMemRead(ctx->metaBase + ctx->tdOff + (uint64_t)baseTid * ctx->tdStride, bu, ctx->tdStride)) {
                     NSString *bname = FFMetaStr(ctx, bu[0]);
                     if ([bname hasPrefix:@"Dictionary`2"] && dictCount < FF_MAX_MATCH_PLAYER_DICTS) {
-                        outOffsets->matchPlayerDictOffsets[dictCount++] = off;
+                        uint32_t stride = 0x18;
+                        uint32_t valOff = 0x10;
+                        if (argc >= 2) {
+                            uint64_t keyTp = FFProcReadU64(argv);
+                            uint32_t keyAttrs = keyTp ? FFProcReadU32(keyTp + 8) : 0;
+                            uint32_t keyTT = (keyAttrs >> 16) & 0xffU;
+                            uint64_t keyDv = keyTp ? FFProcReadU64(keyTp) : 0;
+                            if (keyTT == 17 && keyDv < ctx->tdCount) {
+                                uint32_t ku[24] = {0};
+                                if (FFProcMemRead(ctx->metaBase + ctx->tdOff + keyDv * ctx->tdStride, ku, ctx->tdStride)) {
+                                    uint32_t bitfield = ku[12];
+                                    BOOL isEnum = (bitfield & 2U) != 0;
+                                    if (!isEnum) {
+                                        // Non-enum struct key (e.g. HMGPJFPFGNN = 24B -> Entry stride 40B, value +0x20)
+                                        stride = 0x28;
+                                        valOff = 0x20;
+                                    }
+                                }
+                            }
+                        }
+                        outOffsets->matchPlayerDictOffsets[dictCount] = off;
+                        outOffsets->matchPlayerDictEntryStrides[dictCount] = stride;
+                        outOffsets->matchPlayerDictValueOffsets[dictCount] = valOff;
+                        dictCount++;
                     } else if ([bname hasPrefix:@"List`1"] && listCount < FF_MAX_MATCH_PLAYER_LISTS) {
                         outOffsets->matchPlayerListOffsets[listCount++] = off;
                     }

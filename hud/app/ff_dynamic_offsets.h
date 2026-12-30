@@ -60,6 +60,8 @@ typedef struct {
     uint32_t matchLocalPlayerOffset;            // +0xd8
     uint32_t matchPlayerDictCount;
     uint32_t matchPlayerDictOffsets[FF_MAX_MATCH_PLAYER_DICTS];
+    uint32_t matchPlayerDictEntryStrides[FF_MAX_MATCH_PLAYER_DICTS];
+    uint32_t matchPlayerDictValueOffsets[FF_MAX_MATCH_PLAYER_DICTS];
     uint32_t matchPlayerListCount;
     uint32_t matchPlayerListOffsets[FF_MAX_MATCH_PLAYER_LISTS];
 

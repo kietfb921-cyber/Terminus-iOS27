@@ -52,9 +52,11 @@ typedef struct {
     BOOL attached;
     pid_t gamePID;
     int32_t playerCount;
+    int32_t rawPlayerCount;
     FFVec3 cameraPos;
     float currentFOV;
     FFPlayerSnapshot players[FF_MAX_PLAYERS];
+    char debugReason[48];
 } FFSceneSnapshot;
 
 /// Reads a single frame of live match entities, camera view-projection matrix,

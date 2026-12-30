@@ -46,6 +46,11 @@ static uint8_t gResolvedUUID[16] = {0};
 static atomic_bool gGameAttached = false;
 static atomic_bool gLastInMatch = false;
 static atomic_int gLastEnemies = 0;
+static atomic_int gMatchMissCount = 0;
+static atomic_int gLastRawPlayers = 0;
+static char gLastSceneDbg[48] = {0};
+static char gLastLoggedDbg[48] = {0};
+static int gLastLoggedInMatch = -1;
 static _Atomic float gLastFOV = 60.0f;
 static _Atomic NSInteger gEffOrientation = 1;
 static _Atomic double gPortraitW = 390.0;
@@ -55,6 +60,52 @@ static _Atomic double gLogicalH = 844.0;
 static atomic_bool gGameTickBusy = false;
 static BOOL gLoggedProcMissOnce = NO;
 static BOOL gLoggedModErrOnce = NO;
+
+static void AstraResetSceneDebug(BOOL resetLogState) {
+    atomic_store(&gMatchMissCount, 0);
+    atomic_store(&gLastRawPlayers, 0);
+    @synchronized(@"AstraSceneDbgLock") {
+        gLastSceneDbg[0] = '\0';
+        if (resetLogState) {
+            gLastLoggedDbg[0] = '\0';
+            gLastLoggedInMatch = -1;
+        }
+    }
+}
+
+static void AstraUpdateSceneDebug(const char *reason, int32_t rawPlayers, BOOL inMatchNow) {
+    char clean[48];
+    clean[0] = '\0';
+    if (reason && reason[0] != '\0') {
+        strlcpy(clean, reason, sizeof(clean));
+    }
+    atomic_store(&gLastRawPlayers, rawPlayers);
+    BOOL shouldLog = NO;
+    @synchronized(@"AstraSceneDbgLock") {
+        strlcpy(gLastSceneDbg, clean, sizeof(gLastSceneDbg));
+        int matchFlag = inMatchNow ? 1 : 0;
+        if (gLastLoggedInMatch != matchFlag || strcmp(gLastLoggedDbg, clean) != 0) {
+            gLastLoggedInMatch = matchFlag;
+            strlcpy(gLastLoggedDbg, clean, sizeof(gLastLoggedDbg));
+            shouldLog = YES;
+        }
+    }
+    if (shouldLog) {
+        NSString *rStr = (clean[0] != '\0') ? [NSString stringWithUTF8String:clean] : @"ok";
+        AstraEmitLog([NSString stringWithFormat:@"[Match] state=%@ raw=%d reason=%@",
+                      inMatchNow ? @"IN_MATCH" : @"LOBBY", (int)rawPlayers, rStr]);
+    }
+}
+
+static NSString *AstraCopySceneDebugString(void) {
+    char buf[48];
+    buf[0] = '\0';
+    @synchronized(@"AstraSceneDbgLock") {
+        strlcpy(buf, gLastSceneDbg, sizeof(buf));
+    }
+    if (buf[0] == '\0') return nil;
+    return [NSString stringWithUTF8String:buf];
+}
 
 static AstraStatusCallback gOnStatus = nil;
 static AstraConfigSyncCallback gOnConfigSync = nil;
@@ -284,6 +335,7 @@ static void AstraRunGameTickAsync(void) {
             gResolvedPID = -1;
             atomic_store(&gLastInMatch, false);
             atomic_store(&gLastEnemies, 0);
+            AstraResetSceneDebug(YES);
         }
     }
 
@@ -291,12 +343,14 @@ static void AstraRunGameTickAsync(void) {
     BOOL didDraw = NO;
     if (gGameProc.pid > 1 && atomic_load(&gHasValidOffsets) && (settingsSnap.espEnabled || settingsSnap.wideCamEnabled)) {
         FFSceneSnapshot scene = {0};
-        if (FFSceneReadFrame(&gGameProc, &gGameOffsets, &settingsSnap, logicalSz, &scene)) {
-            atomic_store(&gLastInMatch, scene.inMatch ? true : false);
+        if (FFSceneReadFrame(&gGameProc, &gGameOffsets, &settingsSnap, logicalSz, &scene) && scene.inMatch) {
+            atomic_store(&gMatchMissCount, 0);
+            atomic_store(&gLastInMatch, true);
             atomic_store(&gLastEnemies, scene.playerCount);
             if (scene.currentFOV > 10.0f) atomic_store(&gLastFOV, scene.currentFOV);
+            AstraUpdateSceneDebug(scene.debugReason, scene.rawPlayerCount, YES);
 
-            if (settingsSnap.espEnabled && scene.inMatch) {
+            if (settingsSnap.espEnabled) {
                 CGFloat renderScale = (portraitSz.width > 500.0) ? 1.25 : 1.5;
                 if (HUDRendererPrepareBuffer(&gRenderBuf, portraitSz, renderScale)) {
                     BOOL hasDrawable = NO;
@@ -312,8 +366,19 @@ static void AstraRunGameTickAsync(void) {
                 }
             }
         } else {
-            atomic_store(&gLastInMatch, false);
-            atomic_store(&gLastEnemies, 0);
+            int32_t misses = atomic_load(&gMatchMissCount);
+            if (misses < 1000) {
+                misses++;
+                atomic_store(&gMatchMissCount, misses);
+            }
+            if (misses >= 8) {
+                atomic_store(&gLastInMatch, false);
+                atomic_store(&gLastEnemies, 0);
+            }
+            if (scene.currentFOV > 10.0f) atomic_store(&gLastFOV, scene.currentFOV);
+            AstraUpdateSceneDebug(scene.debugReason, scene.rawPlayerCount,
+                                  atomic_load(&gLastInMatch) ? YES : NO);
+
             if ((nowMs - sLastAttachMs) >= 1200) {
                 sLastAttachMs = nowMs;
                 FFTargetProcessInfo verify = {0};
@@ -322,18 +387,23 @@ static void AstraRunGameTickAsync(void) {
                     memset(&gGameProc, 0, sizeof(gGameProc));
                     atomic_store(&gGameAttached, false);
                     atomic_store(&gHasValidOffsets, false);
+                    atomic_store(&gLastInMatch, false);
+                    atomic_store(&gLastEnemies, 0);
+                    AstraResetSceneDebug(YES);
                     gHasMetadataOffsets = NO;
                     gMetaWaitCount = 0;
                     gResolvedPID = -1;
                 }
             }
         }
-    } else if (gGameProc.pid > 1 && atomic_load(&gHasValidOffsets)) {
+    } else {
         atomic_store(&gLastInMatch, false);
         atomic_store(&gLastEnemies, 0);
+        AstraResetSceneDebug(NO);
     }
 
-    if (!didDraw && !atomic_exchange(&gLastFrameBlank, true)) {
+    BOOL shouldBlank = (!didDraw) && (!atomic_load(&gLastInMatch) || !settingsSnap.espEnabled);
+    if (shouldBlank && !atomic_exchange(&gLastFrameBlank, true)) {
         SBOverlayPushPNGFrame(nil);
     }
 
@@ -378,6 +448,13 @@ static void AstraProcessOneTick(void) {
         if (attached) {
             if (!atomic_load(&gHasValidOffsets)) {
                 sbStatusLine = @"Đang dò offset động...";
+            } else if (!inMatch) {
+                NSString *dbg = AstraCopySceneDebugString();
+                if (dbg.length > 0) {
+                    sbStatusLine = [NSString stringWithFormat:@"Đã gắn FF VN • %@", dbg];
+                } else {
+                    sbStatusLine = @"Đã gắn Free Fire VN • Sảnh chờ";
+                }
             }
         } else {
             sbStatusLine = @"Chờ mở Free Fire VN...";
@@ -578,6 +655,7 @@ void AstraHUDShutdown(void) {
     atomic_store(&gHasValidOffsets, false);
     atomic_store(&gLastInMatch, false);
     atomic_store(&gLastEnemies, 0);
+    AstraResetSceneDebug(YES);
     gHasMetadataOffsets = NO;
     gMetaWaitCount = 0;
     gResolvedPID = -1;

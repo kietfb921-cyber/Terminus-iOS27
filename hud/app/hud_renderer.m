@@ -257,7 +257,7 @@ void HUDRendererRenderScene(HUDRenderTargetBuffer *buf,
     NSString *enemyHeader = [NSString stringWithFormat:@"Enemies: %d", (int)scene->playerCount];
     HUDDrawRoundedPillText(ctx,
                            enemyHeader,
-                           CGPointMake(logicalW * 0.5, 22.0),
+                           CGPointMake(logicalW * 0.5, 34.0),
                            13.5,
                            1.0, 0.18, 0.24);
     BOOL drewAny = YES;

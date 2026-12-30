@@ -1370,10 +1370,12 @@ void SBOverlayPushPNGFrame(NSData *pngData) {
     if (!dstVA) return;
 
     if (FFProcMemWriteForTarget(&gSB.target, dstVA, pngData.bytes, pngData.length)) {
-        uint64_t lenVal = (uint64_t)pngData.length;
+        struct {
+            uint64_t ptr;
+            uint64_t len;
+        } bufMeta = {dstVA, (uint64_t)pngData.length};
         uint8_t ovHide = 0;
-        FFProcMemWriteForTarget(&gSB.target, gSB.ctrlVA + kSBCtrlActiveBufLen, &lenVal, 8);
-        FFProcMemWriteForTarget(&gSB.target, gSB.ctrlVA + kSBCtrlActiveBufPtr, &dstVA, 8);
+        FFProcMemWriteForTarget(&gSB.target, gSB.ctrlVA + kSBCtrlActiveBufPtr, &bufMeta, sizeof(bufMeta));
         FFProcMemWriteForTarget(&gSB.target, gSB.ctrlVA + kSBCtrlOverlayHidden, &ovHide, 1);
         gSB.writeSlot = slot ^ 1;
     }
