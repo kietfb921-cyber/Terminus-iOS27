@@ -46,4 +46,11 @@ NSData * _Nullable HUDEncodeRGBAPixelsToPNG(const uint8_t *rgbaPixels,
 /// Encodes `buf`'s current frame into a compact PNG NSData for overlay transport.
 NSData * _Nullable HUDRendererEncodePNG(HUDRenderTargetBuffer *buf);
 
+/// Renders a fixed diagnostic test banner + frame border PNG for verifying overlay display.
+NSData * _Nullable HUDRendererBuildDiagnosticTestPNG(HUDRenderTargetBuffer *buf,
+                                                     CGSize portraitPts,
+                                                     CGFloat scale,
+                                                     NSInteger uiOrientation,
+                                                     NSString * _Nullable extraLabel);
+
 NS_ASSUME_NONNULL_END

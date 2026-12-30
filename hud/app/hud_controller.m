@@ -46,6 +46,10 @@ static uint8_t gResolvedUUID[16] = {0};
 static atomic_bool gGameAttached = false;
 static atomic_bool gLastInMatch = false;
 static atomic_int gLastEnemies = 0;
+static atomic_bool gTestOverlayActive = true;
+static atomic_bool gDidAutoDumpMatch = false;
+static pid_t gDidAutoDumpPID = -1;
+static HUDRenderTargetBuffer gTestBuf;
 static atomic_int gMatchMissCount = 0;
 static atomic_int gLastRawPlayers = 0;
 static char gLastSceneDbg[48] = {0};
@@ -308,6 +312,13 @@ static void AstraRunGameTickAsync(void) {
                         }
                         AstraEmitLog([NSString stringWithFormat:@"[Offsets] Sẵn sàng (%@)",
                                       gGameOffsets.resolvedSourceSummary ?: @"Dynamic"]);
+                        if (hasMeta && gDidAutoDumpPID != gGameProc.pid) {
+                            gDidAutoDumpPID = gGameProc.pid;
+                            AstraEmitLog(@"[RAM-DUMP] AUTO #1 (Sau khi lấy metadata động):");
+                            FFSceneDumpRAM(&gGameProc, &gGameOffsets, ^(NSString *line) {
+                                AstraEmitLog(line);
+                            });
+                        }
                     }
                 }
             } else {
@@ -333,6 +344,8 @@ static void AstraRunGameTickAsync(void) {
             gMetaWaitCount = 0;
             gLoggedModErrOnce = NO;
             gResolvedPID = -1;
+            gDidAutoDumpPID = -1;
+            atomic_store(&gDidAutoDumpMatch, false);
             atomic_store(&gLastInMatch, false);
             atomic_store(&gLastEnemies, 0);
             AstraResetSceneDebug(YES);
@@ -349,6 +362,12 @@ static void AstraRunGameTickAsync(void) {
             atomic_store(&gLastEnemies, scene.playerCount);
             if (scene.currentFOV > 10.0f) atomic_store(&gLastFOV, scene.currentFOV);
             AstraUpdateSceneDebug(scene.debugReason, scene.rawPlayerCount, YES);
+            if (!atomic_exchange(&gDidAutoDumpMatch, true)) {
+                AstraEmitLog(@"[RAM-DUMP] AUTO #2 (Vào trận):");
+                FFSceneDumpRAM(&gGameProc, &gGameOffsets, ^(NSString *line) {
+                    AstraEmitLog(line);
+                });
+            }
 
             if (settingsSnap.espEnabled) {
                 CGFloat renderScale = (portraitSz.width > 500.0) ? 1.25 : 1.5;
@@ -393,6 +412,8 @@ static void AstraRunGameTickAsync(void) {
                     gHasMetadataOffsets = NO;
                     gMetaWaitCount = 0;
                     gResolvedPID = -1;
+                    gDidAutoDumpPID = -1;
+                    atomic_store(&gDidAutoDumpMatch, false);
                 }
             }
         }
@@ -402,7 +423,26 @@ static void AstraRunGameTickAsync(void) {
         AstraResetSceneDebug(NO);
     }
 
-    BOOL shouldBlank = (!didDraw) && (!atomic_load(&gLastInMatch) || !settingsSnap.espEnabled);
+    if (!didDraw && atomic_load(&gTestOverlayActive) && !atomic_load(&gPaused)) {
+        static uint64_t sLastTestPngMs = 0;
+        static NSInteger sLastTestOri = -1;
+        if (atomic_load(&gLastFrameBlank) || effOri != sLastTestOri || (nowMs - sLastTestPngMs) >= 800) {
+            sLastTestPngMs = nowMs;
+            sLastTestOri = effOri;
+            CGFloat renderScale = (portraitSz.width > 500.0) ? 1.25 : 1.5;
+            NSString *tag = gGameProc.pid > 1 ? [NSString stringWithFormat:@"PID %d", (int)gGameProc.pid] : @"Sảnh/Ngoài App";
+            NSData *testPNG = HUDRendererBuildDiagnosticTestPNG(&gRenderBuf, portraitSz, renderScale, effOri, tag);
+            if (testPNG.length > 0) {
+                SBOverlayPushPNGFrame(testPNG);
+                atomic_store(&gLastFrameBlank, false);
+                didDraw = YES;
+            }
+        } else {
+            didDraw = YES;
+        }
+    }
+
+    BOOL shouldBlank = (!didDraw) && (!atomic_load(&gLastInMatch) || !settingsSnap.espEnabled) && !atomic_load(&gTestOverlayActive);
     if (shouldBlank && !atomic_exchange(&gLastFrameBlank, true)) {
         SBOverlayPushPNGFrame(nil);
     }
@@ -596,6 +636,9 @@ void AstraHUDLaunch(AstraHUDConfig initialConfig,
         gLastGamePollTick = 0;
         gLoggedProcMissOnce = NO;
         gLoggedModErrOnce = NO;
+        gDidAutoDumpPID = -1;
+        atomic_store(&gDidAutoDumpMatch, false);
+        SBOverlaySetTestOverlay(atomic_load(&gTestOverlayActive));
 
         AstraEmitStatus(AstraPhaseRunning, 1.0f, @"Icon nổi đã bật • Vào Free Fire VN để sử dụng", NO, 0, gSettings.wideCamFOV, @"Chờ Game");
 
@@ -610,6 +653,22 @@ void AstraHUDLaunch(AstraHUDConfig initialConfig,
             AstraProcessOneTick();
         });
         dispatch_resume(gTickTimer);
+
+        if (atomic_load(&gTestOverlayActive)) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 150 * NSEC_PER_MSEC), gGameQueue, ^{
+                if (!atomic_load(&gRunning) || atomic_load(&gPaused)) return;
+                CGSize psz = CGSizeMake(atomic_load(&gPortraitW), atomic_load(&gPortraitH));
+                NSInteger ori = atomic_load(&gEffOrientation);
+                CGFloat sc = (psz.width > 500.0) ? 1.25 : 1.5;
+                NSData *tpng = HUDRendererBuildDiagnosticTestPNG(&gRenderBuf, psz, sc, ori, @"Khởi chạy");
+                if (tpng.length > 0) {
+                    SBOverlayPushPNGFrame(tpng);
+                    atomic_store(&gLastFrameBlank, false);
+                }
+                usleep(120000);
+                AstraEmitLog(SBOverlayReadbackDiagnostics());
+            });
+        }
     });
 }
 
@@ -649,6 +708,7 @@ void AstraHUDShutdown(void) {
     AstraStopAudioKeepalive();
     SBOverlayResetState();
     HUDRendererDestroyBuffer(&gRenderBuf);
+    HUDRendererDestroyBuffer(&gTestBuf);
     FFProcMemInvalidateTarget();
     memset(&gGameProc, 0, sizeof(gGameProc));
     atomic_store(&gGameAttached, false);
@@ -709,6 +769,55 @@ void AstraHUDTriggerRespring(void (^onDone)(BOOL ok, NSString *message)) {
             dispatch_async(dispatch_get_main_queue(), ^{
                 onDone(ok, msg ?: @"");
             });
+        }
+    });
+}
+
+void AstraHUDSetTestOverlayEnabled(BOOL enabled) {
+    atomic_store(&gTestOverlayActive, enabled ? true : false);
+    SBOverlaySetTestOverlay(enabled);
+    if (!enabled && gWorkQueue) {
+        dispatch_async(gGameQueue ?: gWorkQueue, ^{
+            if (!atomic_load(&gLastInMatch)) {
+                SBOverlayPushPNGFrame(nil);
+                atomic_store(&gLastFrameBlank, true);
+            }
+        });
+    }
+}
+
+void AstraHUDRunDiagnosticsAndTestOverlay(void) {
+    if (!atomic_load(&gRunning)) {
+        AstraEmitLog(@"[Diag] Hãy nhấn \"Khởi Chạy Menu Nổi\" trước khi Test Overlay & Dump RAM.");
+        return;
+    }
+    atomic_store(&gTestOverlayActive, true);
+    SBOverlaySetTestOverlay(YES);
+    dispatch_queue_t q = gGameQueue ?: gWorkQueue;
+    dispatch_async(q, ^{
+        CGSize psz = CGSizeMake(atomic_load(&gPortraitW), atomic_load(&gPortraitH));
+        NSInteger ori = atomic_load(&gEffOrientation);
+        CGFloat sc = (psz.width > 500.0) ? 1.25 : 1.5;
+        NSString *tag = gGameProc.pid > 1 ? [NSString stringWithFormat:@"TEST PID %d", (int)gGameProc.pid] : @"TEST";
+        NSData *tpng = HUDRendererBuildDiagnosticTestPNG(&gRenderBuf, psz, sc, ori, tag);
+        if (tpng.length > 0) {
+            SBOverlayPushPNGFrame(tpng);
+            atomic_store(&gLastFrameBlank, false);
+            AstraEmitLog([NSString stringWithFormat:@"[Diag] Đã đẩy PNG test (%lu bytes, %.0fx%.0f, ori=%ld)",
+                          (unsigned long)tpng.length, psz.width, psz.height, (long)ori]);
+        } else {
+            AstraEmitLog(@"[Diag] Lỗi tạo PNG test");
+        }
+        usleep(120000);
+        AstraEmitLog(SBOverlayReadbackDiagnostics());
+
+        if (gGameProc.pid > 1 && atomic_load(&gHasValidOffsets)) {
+            FFSceneDumpRAM(&gGameProc, &gGameOffsets, ^(NSString *line) {
+                AstraEmitLog(line);
+            });
+        } else {
+            AstraEmitLog([NSString stringWithFormat:@"[RAM-DUMP] Chưa gắn FF VN hoặc chưa có offset (pid=%d, validOff=%d)",
+                          (int)gGameProc.pid, atomic_load(&gHasValidOffsets) ? 1 : 0]);
         }
     });
 }

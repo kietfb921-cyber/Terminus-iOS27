@@ -68,4 +68,10 @@ BOOL FFSceneReadFrame(const FFTargetProcessInfo *procInfo,
                       CGSize screenPointsSize,
                       FFSceneSnapshot *outScene);
 
+/// Dumps live Free Fire classes (CurrentGame, CurrentMatchGame, m_Match, nativeCam)
+/// and counts/first elements of all collections on m_Match + m_ReplicationEntitis to log.
+void FFSceneDumpRAM(const FFTargetProcessInfo *procInfo,
+                    const FFGameOffsets *offsets,
+                    void (^logger)(NSString *line));
+
 NS_ASSUME_NONNULL_END

@@ -704,3 +704,254 @@ BOOL FFSceneReadFrame(const FFTargetProcessInfo *procInfo,
     snprintf(outScene->debugReason, sizeof(outScene->debugReason), "ok(r=%d)", rawCount);
     return YES;
 }
+
+#pragma mark - RAM Diagnostics Dump
+
+static NSString *FFReadObjClassName(uint64_t obj, const FFGameOffsets *off) {
+    if (!obj) return @"nil";
+    if (!FFIsUserPtr(obj)) return [NSString stringWithFormat:@"badPtr=%#llx", obj];
+    uint64_t klass = FFProcReadU64(obj);
+    if (!FFIsUserPtr(klass)) return [NSString stringWithFormat:@"badCls=%#llx", klass];
+    uint64_t namePtr = FFProcReadU64(klass + off->il2cppClassNameOffset);
+    uint64_t nsPtr = FFProcReadU64(klass + off->il2cppClassNameOffset + 8);
+    char nm[48] = {0}, ns[48] = {0};
+    if (FFIsUserPtr(namePtr)) FFProcMemRead(namePtr, nm, sizeof(nm) - 1);
+    if (FFIsUserPtr(nsPtr)) FFProcMemRead(nsPtr, ns, sizeof(ns) - 1);
+    if (!nm[0] || (uint8_t)nm[0] < 0x20 || (uint8_t)nm[0] > 0x7e) {
+        return [NSString stringWithFormat:@"cls=%#llx", klass];
+    }
+    if (ns[0] >= 0x20 && ns[0] <= 0x7e) {
+        return [NSString stringWithFormat:@"%s.%s", ns, nm];
+    }
+    return [NSString stringWithUTF8String:nm] ?: @"cls?";
+}
+
+static NSString *FFSummarizeEntity(uint64_t p, const FFGameOffsets *off) {
+    NSString *cls = FFReadObjClassName(p, off);
+    if (!FFIsUserPtr(p)) return cls;
+
+    int32_t curHP = -999, maxHP = -999;
+    uint64_t priPool = FFProcReadU64(p + off->playerPRIDataPoolOffset);
+    FFReadPRIDataInt32(priPool, 0, off, &curHP);
+    FFReadPRIDataInt32(priPool, 1, off, &maxHP);
+
+    uint8_t isDead = FFProcReadU8(p + off->attackableIsDeadOffset);
+    int32_t team = FFProcReadS32(p + off->playerTeamIndexOffset);
+    uint8_t isLoc = off->playerIsLocalFlagOffset ? FFProcReadU8(p + off->playerIsLocalFlagOffset) : 255;
+    NSString *nick = FFProcReadIL2CPPString(FFProcReadU64(p + off->playerNickNameOffset), 24);
+    FFVec3 pos = {0};
+    BOOL hasTf = FFReadTransformWorldPos(FFProcReadU64(p + off->boneOffsets[FFBoneRoot]), off, &pos);
+    if (!hasTf) hasTf = FFReadComponentWorldPos(p, off, &pos);
+
+    return [NSString stringWithFormat:@"%#llx(%@) hp=%d/%d team=%d dead=%u loc=%u root=%d(%.1f,%.1f,%.1f) nick=%@",
+            p, cls, curHP, maxHP, team, isDead, isLoc, hasTf ? 1 : 0, pos.x, pos.y, pos.z, nick ?: @"-"];
+}
+
+static void FFDumpCollectionField(uint64_t owner,
+                                  uint32_t fldOff,
+                                  const char *label,
+                                  const FFGameOffsets *off,
+                                  void (^emit)(NSString *)) {
+    uint64_t cont = FFProcReadU64(owner + fldOff);
+    if (!FFIsUserPtr(cont)) {
+        emit([NSString stringWithFormat:@"[RAM-DUMP]   +%#04x %-14s -> %#llx", fldOff, label, cont]);
+        return;
+    }
+    NSString *cName = FFReadObjClassName(cont, off);
+    if ([cName containsString:@"List"]) {
+        uint64_t items = FFProcReadU64(cont + 0x10);
+        int32_t sz = FFProcReadS32(cont + 0x18);
+        uint32_t cap = FFIsUserPtr(items) ? FFProcReadU32(items + 0x18) : 0;
+        emit([NSString stringWithFormat:@"[RAM-DUMP]   +%#04x %-14s List(%@) ptr=%#llx sz=%d cap=%u items=%#llx",
+              fldOff, label, cName, cont, sz, cap, items]);
+        if (FFIsUserPtr(items) && sz > 0) {
+            int32_t lim = sz < 4 ? sz : 4;
+            for (int32_t i = 0; i < lim; ++i) {
+                uint64_t elem = FFProcReadU64(items + 0x20 + (uint64_t)i * 8ULL);
+                emit([NSString stringWithFormat:@"[RAM-DUMP]     [%d] %@", i, FFSummarizeEntity(elem, off)]);
+            }
+        }
+    } else if ([cName containsString:@"HashSet"]) {
+        uint64_t slots = FFProcReadU64(cont + 0x18);
+        int32_t cnt = FFProcReadS32(cont + 0x20);
+        int32_t lastIdx = FFProcReadS32(cont + 0x24);
+        uint32_t cap = FFIsUserPtr(slots) ? FFProcReadU32(slots + 0x18) : 0;
+        emit([NSString stringWithFormat:@"[RAM-DUMP]   +%#04x %-14s HashSet(%@) ptr=%#llx cnt=%d last=%d cap=%u slots=%#llx",
+              fldOff, label, cName, cont, cnt, lastIdx, cap, slots]);
+        if (FFIsUserPtr(slots) && cap > 0 && cap < 2048) {
+            int printed = 0;
+            uint32_t scanLim = cap < 64 ? cap : 64;
+            for (uint32_t i = 0; i < scanLim && printed < 4; ++i) {
+                uint64_t sAddr = slots + 0x20 + (uint64_t)i * 16ULL;
+                int32_t hc = FFProcReadS32(sAddr);
+                uint64_t val = FFProcReadU64(sAddr + 8);
+                if (hc >= 0 && FFIsUserPtr(val)) {
+                    emit([NSString stringWithFormat:@"[RAM-DUMP]     slot[%u] hc=%#x %@", i, hc, FFSummarizeEntity(val, off)]);
+                    printed++;
+                }
+            }
+        }
+    } else {
+        uint64_t entries = FFProcReadU64(cont + 0x18);
+        int32_t cnt = FFProcReadS32(cont + 0x20);
+        uint32_t arrLen = FFIsUserPtr(entries) ? FFProcReadU32(entries + 0x18) : 0;
+        emit([NSString stringWithFormat:@"[RAM-DUMP]   +%#04x %-14s Dict(%@) ptr=%#llx cnt=%d arrLen=%u entries=%#llx",
+              fldOff, label, cName, cont, cnt, arrLen, entries]);
+        if (FFIsUserPtr(entries) && (cnt > 0 || arrLen > 0) && arrLen < 4096) {
+            int printed = 0;
+            uint32_t scanLim = arrLen < 64 ? arrLen : 64;
+            // Probe both 40-byte (+0x20 value) and 24-byte (+0x10 value) entries
+            for (uint32_t i = 0; i < scanLim && printed < 3; ++i) {
+                uint64_t e40 = entries + 0x20 + (uint64_t)i * 40ULL;
+                int32_t hc = FFProcReadS32(e40);
+                uint64_t v40 = FFProcReadU64(e40 + 0x20);
+                if (hc >= 0 && FFIsUserPtr(v40)) {
+                    emit([NSString stringWithFormat:@"[RAM-DUMP]     40B[%u] %@", i, FFSummarizeEntity(v40, off)]);
+                    printed++;
+                }
+            }
+            if (printed == 0) {
+                for (uint32_t i = 0; i < scanLim && printed < 4; ++i) {
+                    uint64_t e24 = entries + 0x20 + (uint64_t)i * 24ULL;
+                    int32_t hc = FFProcReadS32(e24);
+                    uint64_t v24 = FFProcReadU64(e24 + 0x10);
+                    if (hc >= 0 && FFIsUserPtr(v24)) {
+                        emit([NSString stringWithFormat:@"[RAM-DUMP]     24B[%u] %@", i, FFSummarizeEntity(v24, off)]);
+                        printed++;
+                    }
+                }
+            }
+            if (printed == 0 && cnt > 0) {
+                uint64_t q[10] = {0};
+                if (FFProcMemRead(entries + 0x20, q, sizeof(q))) {
+                    emit([NSString stringWithFormat:
+                          @"[RAM-DUMP]     rawQ[0..7]: %llx %llx %llx %llx | %llx %llx %llx %llx",
+                          q[0], q[1], q[2], q[3], q[4], q[5], q[6], q[7]]);
+                }
+            }
+        }
+    }
+}
+
+void FFSceneDumpRAM(const FFTargetProcessInfo *procInfo,
+                    const FFGameOffsets *off,
+                    void (^logger)(NSString *line)) {
+    void (^emit)(NSString *) = ^(NSString *s) {
+        if (logger && s) logger(s);
+    };
+    if (!procInfo || !procInfo->unityFrameworkBase || !off || !off->valid) {
+        emit(@"[RAM-DUMP] chưa attach FF VN hoặc chưa có offset");
+        return;
+    }
+
+    emit([NSString stringWithFormat:@"[RAM-DUMP] PID=%d UF=%#llx meta=%#llx facadeRVA=%#llx camMgrRVA=%#llx dyn=%d",
+          (int)procInfo->pid, procInfo->unityFrameworkBase, procInfo->globalMetadataAddr,
+          off->gameFacadeTypeInfoRVA, off->cameraManagerRVA, off->fromDynamicResolver ? 1 : 0]);
+
+    uint64_t facadeCls = FFProcReadU64(procInfo->unityFrameworkBase + off->gameFacadeTypeInfoRVA);
+    uint64_t staticFields = FFIsUserPtr(facadeCls) ? FFProcReadU64(facadeCls + off->il2cppClassStaticFieldsOffset) : 0;
+    uint64_t curGame = FFIsUserPtr(staticFields) ? FFProcReadU64(staticFields) : 0;
+    uint64_t curMatchGame = FFIsUserPtr(staticFields) ? FFProcReadU64(staticFields + off->gameFacadeCurrentMatchGameOffset) : 0;
+
+    emit([NSString stringWithFormat:@"[RAM-DUMP] facadeCls=%#llx sf=%#llx CurrentGame=%#llx(%@) CurrentMatchGame=%#llx(%@)",
+          facadeCls, staticFields, curGame, FFReadObjClassName(curGame, off),
+          curMatchGame, FFReadObjClassName(curMatchGame, off)]);
+
+    uint64_t cands[2] = {curMatchGame, curGame};
+    uint64_t chosenMatch = 0;
+    uint64_t chosenGame = 0;
+    for (int ci = 0; ci < 2; ++ci) {
+        uint64_t g = cands[ci];
+        if (!FFIsUserPtr(g) || (ci == 1 && g == cands[0])) continue;
+        uint64_t m = FFProcReadU64(g + off->matchGameMatchOffset);
+        uint64_t cc = FFProcReadU64(g + off->matchGameCamControllerOffset);
+        uint64_t rep = FFProcReadU64(g + off->matchGameReplicationEntitiesOffset);
+        uint64_t lrep = FFProcReadU64(g + off->matchGameReplicationEntitiesOffset + 8);
+        emit([NSString stringWithFormat:@"[RAM-DUMP] GameCand[%d]=%#llx(%@) m_Match=%#llx(%@) camCtrl=%#llx(%@) rep=%#llx lrep=%#llx",
+              ci, g, FFReadObjClassName(g, off), m, FFReadObjClassName(m, off),
+              cc, FFReadObjClassName(cc, off), rep, lrep]);
+        if (!chosenMatch && FFIsUserPtr(m)) {
+            chosenMatch = m;
+            chosenGame = g;
+        }
+        if (FFIsUserPtr(rep)) {
+            FFDumpCollectionField(g, off->matchGameReplicationEntitiesOffset, "m_RepEnts", off, emit);
+        }
+    }
+
+    // Camera dump
+    uint64_t ccPtr = FFIsUserPtr(chosenGame) ? FFProcReadU64(chosenGame + off->matchGameCamControllerOffset) : 0;
+    uint64_t mgdCam = FFIsUserPtr(ccPtr) ? FFProcReadU64(ccPtr + off->camControllerGameCameraOffset) : 0;
+    uint64_t natCamFromCtrl = FFIsUserPtr(mgdCam) ? FFProcReadU64(mgdCam + 0x10) : 0;
+    float natFOV = FFIsUserPtr(natCamFromCtrl) ? FFProcReadF32(natCamFromCtrl + off->cameraFieldOfViewOffset) : -1.0f;
+    emit([NSString stringWithFormat:@"[RAM-DUMP] camCtrl=%#llx mgdCam=%#llx(%@) nativeCam(ctrl)=%#llx fov=%.1f",
+          ccPtr, mgdCam, FFReadObjClassName(mgdCam, off), natCamFromCtrl, natFOV]);
+
+    if (off->cameraManagerRVA) {
+        uint64_t mgr = FFProcReadU64(procInfo->unityFrameworkBase + off->cameraManagerRVA);
+        uint64_t begin = FFIsUserPtr(mgr) ? FFProcReadU64(mgr) : 0;
+        uint64_t end = FFIsUserPtr(mgr) ? FFProcReadU64(mgr + 8) : 0;
+        size_t cnt = (FFIsUserPtr(begin) && end > begin && (end - begin) <= 256 * 8)
+            ? (size_t)((end - begin) / 8) : 0;
+        emit([NSString stringWithFormat:@"[RAM-DUMP] g_CameraManager=%#llx ptr=%#llx begin=%#llx end=%#llx cnt=%zu",
+              procInfo->unityFrameworkBase + off->cameraManagerRVA, mgr, begin, end, cnt]);
+        for (size_t i = 0; i < cnt && i < 6; ++i) {
+            uint64_t c = FFProcReadU64(begin + i * 8);
+            float fov = FFIsUserPtr(c) ? FFProcReadF32(c + off->cameraFieldOfViewOffset) : -1.0f;
+            FFMat4 w2c = {0}, proj = {0};
+            if (FFIsUserPtr(c)) {
+                FFProcMemRead(c + off->cameraWorldToCamOffset, &w2c, sizeof(w2c));
+                FFProcMemRead(c + off->cameraProjectionOffset, &proj, sizeof(proj));
+            }
+            emit([NSString stringWithFormat:@"[RAM-DUMP]   cam[%zu]=%#llx fov=%.1f proj0=%.3f w2c15=%.2f",
+                  i, c, fov, proj.m[0], w2c.m[15]]);
+        }
+    }
+
+    if (!FFIsUserPtr(chosenMatch)) {
+        emit(@"[RAM-DUMP] m_Match == 0 (chưa có đối tượng Match sống)");
+        return;
+    }
+
+    uint64_t localP = FFProcReadU64(chosenMatch + off->matchLocalPlayerOffset);
+    emit([NSString stringWithFormat:@"[RAM-DUMP] m_Match=%#llx(%@) localP(+%#x)=%@",
+          chosenMatch, FFReadObjClassName(chosenMatch, off), off->matchLocalPlayerOffset,
+          FFSummarizeEntity(localP, off)]);
+
+    static const struct { uint32_t off; const char *name; } kMatchFields[] = {
+        {0x128, "DEPGPMJOCKH"},
+        {0x130, "JNIFNOGBHIF"},
+        {0x140, "OENAJLMFLND"},
+        {0x148, "MIFJEJHFJHE"},
+        {0x150, "OKGJOOPKCKB"},
+        {0x158, "HLHCOMMNLML"},
+        {0x160, "ALHEBBHGDNM"},
+        {0x168, "CNDCNGBEJBA"},
+        {0x170, "HGKKKJNBKPP"},
+        {0x178, "OFBJJBAMGNM"},
+        {0x580, "KLNKBNHIKGP"},
+        {0x5e8, "FPGIDNPEIBE"},
+        {0x5f0, "GMNDDGGPBEF"},
+        {0x668, "LHBJOJHBKNJ"},
+    };
+    for (size_t i = 0; i < sizeof(kMatchFields)/sizeof(kMatchFields[0]); ++i) {
+        FFDumpCollectionField(chosenMatch, kMatchFields[i].off, kMatchFields[i].name, off, emit);
+    }
+    // Also check any dynamically resolved dict/list offset not in kMatchFields
+    for (uint32_t i = 0; i < off->matchPlayerDictCount; ++i) {
+        uint32_t doff = off->matchPlayerDictOffsets[i];
+        BOOL seen = NO;
+        for (size_t j = 0; j < sizeof(kMatchFields)/sizeof(kMatchFields[0]); ++j) {
+            if (kMatchFields[j].off == doff) { seen = YES; break; }
+        }
+        if (!seen) FFDumpCollectionField(chosenMatch, doff, "dynDict", off, emit);
+    }
+    for (uint32_t i = 0; i < off->matchPlayerListCount; ++i) {
+        uint32_t loff = off->matchPlayerListOffsets[i];
+        BOOL seen = NO;
+        for (size_t j = 0; j < sizeof(kMatchFields)/sizeof(kMatchFields[0]); ++j) {
+            if (kMatchFields[j].off == loff) { seen = YES; break; }
+        }
+        if (!seen) FFDumpCollectionField(chosenMatch, loff, "dynList", off, emit);
+    }
+}

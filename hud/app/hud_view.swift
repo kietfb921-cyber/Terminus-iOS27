@@ -113,15 +113,66 @@ final class AstraHUDModel: ObservableObject {
         appendLog("[UI] Đã sao chép toàn bộ log")
     }
 
+    func saveLogsToFile() {
+        let content = logs.map(\.text).joined(separator: "\n")
+        guard !content.isEmpty else {
+            appendLog("[UI] Log đang trống, chưa có dữ liệu để lưu")
+            return
+        }
+        let fm = FileManager.default
+        guard let docs = fm.urls(for: .documentDirectory, in: .userDomainMask).first else {
+            appendLog("[UI] Không tìm thấy thư mục Documents để lưu log")
+            return
+        }
+        let df = DateFormatter()
+        df.dateFormat = "yyyyMMdd_HHmmss"
+        let fname = "AstraHUD_Log_\(df.string(from: Date())).txt"
+        let fileURL = docs.appendingPathComponent(fname)
+        do {
+            try content.write(to: fileURL, atomically: true, encoding: .utf8)
+            appendLog("[UI] Đã lưu log ra file: \(fname) (\(logs.count) dòng)")
+            presentShareSheet(for: fileURL)
+        } catch {
+            appendLog("[UI] Lỗi lưu log ra file: \(error.localizedDescription)")
+        }
+    }
+
+    func runTestAndDump() {
+        appendLog("[UI] Chạy Test Overlay + Đọc RAM SpringBoard & FF VN...")
+        AstraHUDRunDiagnosticsAndTestOverlay()
+    }
+
     func clearLogs() {
         logs.removeAll()
+    }
+
+    private func presentShareSheet(for url: URL) {
+        DispatchQueue.main.async {
+            let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+            let activeScene = scenes.first(where: { $0.activationState == .foregroundActive }) ?? scenes.first
+            guard let rootVC = activeScene?.windows.first(where: { $0.isKeyWindow })?.rootViewController
+                    ?? activeScene?.windows.first?.rootViewController else {
+                return
+            }
+            var topVC = rootVC
+            while let presented = topVC.presentedViewController {
+                topVC = presented
+            }
+            let av = UIActivityViewController(activityItems: [url], applicationActivities: nil)
+            if let pop = av.popoverPresentationController {
+                pop.sourceView = topVC.view
+                pop.sourceRect = CGRect(x: topVC.view.bounds.midX, y: topVC.view.bounds.midY, width: 1, height: 1)
+                pop.permittedArrowDirections = []
+            }
+            topVC.present(av, animated: true)
+        }
     }
 
     private func appendLog(_ line: String) {
         logSerial += 1
         logs.append(AstraLogEntry(id: logSerial, text: line))
-        if logs.count > 200 {
-            logs.removeFirst(logs.count - 200)
+        if logs.count > 2000 {
+            logs.removeFirst(logs.count - 2000)
         }
     }
 }
@@ -271,6 +322,19 @@ struct HUDView: View {
                         .foregroundColor(.red)
                 }
             }
+
+            Button {
+                model.runTestAndDump()
+            } label: {
+                Label("Test Overlay & Dump RAM ([RAM-DUMP])", systemImage: "stethoscope")
+                    .font(.system(size: 12, weight: .semibold))
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 9)
+                    .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.cyan.opacity(0.16)))
+                    .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Color.cyan.opacity(0.42), lineWidth: 0.8))
+                    .foregroundColor(Color(red: 0.45, green: 0.94, blue: 1.0))
+            }
+            .buttonStyle(.plain)
         }
         .padding(15)
         .background(glassCardBackground)
@@ -356,6 +420,9 @@ struct HUDView: View {
                 Button("Copy") { model.copyLogs() }
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundColor(.cyan)
+                Button("Lưu File") { model.saveLogsToFile() }
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundColor(.green)
                 Button("Xoá") { model.clearLogs() }
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundColor(.white.opacity(0.55))

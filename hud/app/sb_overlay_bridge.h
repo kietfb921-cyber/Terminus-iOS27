@@ -49,6 +49,12 @@ void SBOverlayPollAndSync(FFHUDSettings *ioSettings,
 /// Returns YES while user is dragging the icon/menu or has the menu open (used for 60 FPS scheduling).
 BOOL SBOverlayIsInteracting(void);
 
+/// Shows or hides the direct diagnostic test badge on `overlayWin`.
+void SBOverlaySetTestOverlay(BOOL enabled);
+
+/// Reads live SpringBoard overlay window/imageView/slot state directly from SpringBoard RAM.
+NSString *SBOverlayReadbackDiagnostics(void);
+
 /// Resets local handle state (used on respring or termination).
 void SBOverlayResetState(void);
 

@@ -54,8 +54,16 @@ enum {
     kSBCtrlMenuCardX       = 0x158, // double
     kSBCtrlMenuCardY       = 0x160, // double
     kSBCtrlOriColBase      = 0x168, // 3 x uint64_t (UIColor *)
-    kSBCtrlStatusCStr      = 0x200, // char[128]
-    kSBCtrlFovCStr         = 0x280, // char[64]
+    kSBCtrlTestHidden      = 0x180, // uint8_t BOOL (direct test banner on overlayWin)
+    kSBCtrlReadOvHidden    = 0x184, // uint8_t BOOL ([overlayWin isHidden])
+    kSBCtrlReadOvIVHidden  = 0x188, // uint8_t BOOL ([overlayIV isHidden])
+    kSBCtrlReadOvLevel     = 0x190, // double ([overlayWin windowLevel])
+    kSBCtrlReadOvAlpha     = 0x198, // double ([overlayWin alpha])
+    kSBCtrlReadOvFrame     = 0x1A0, // CGRect (32 bytes: [overlayWin frame])
+    kSBCtrlReadOvIVFrame   = 0x1C0, // CGRect (32 bytes: [overlayIV frame])
+    kSBCtrlReadOvIVImg     = 0x1E0, // uint64_t ([overlayIV image])
+    kSBCtrlStatusCStr      = 0x220, // char[128]
+    kSBCtrlFovCStr         = 0x2A0, // char[64]
     kSBCtrlTempCStr        = 0x300, // char[256]
     kSBCtrlBumpBase        = 0x400, // bump allocations inside SpringBoard
 };
@@ -70,6 +78,11 @@ static struct {
     uint64_t bumpCursor;
     uint64_t frameBytesVA[2];
     int writeSlot;
+
+    uint64_t overlayWinVA;
+    uint64_t overlayIVVA;
+    uint64_t testBannerVA;
+    BOOL testOverlayEnabled;
 
     uint64_t iconTapVA;
     uint64_t closeBtnVA;
@@ -690,30 +703,18 @@ static BOOL SBRunSetupInSpringBoard(const RCSpringBoardSessionOps *ops,
     CGFloat portH = gSB.portraitBounds.height;
 
     // 4. Full-screen ESP Overlay UIWindow + UIImageView (strictly non-hit-testable in both UIKit & WindowServer)
-    uint64_t overlayWin = 0, overlayIV = 0;
-    uint64_t ignoresHitSel    = ops->sel(ops->ctx, "_setIgnoresHitTest:");
-    uint64_t pubIgnoresHitSel = ops->sel(ops->ctx, "setIgnoresHitTest:");
-    uint64_t allowsHitSel     = ops->sel(ops->ctx, "setAllowsHitTesting:");
+    uint64_t overlayWin = 0, overlayIV = 0, testBanner = 0, testLbl = 0;
+    uint64_t allowsHitSel = ops->sel(ops->ctx, "setAllowsHitTesting:");
 
     SB_CHECK(ops->sendMsg(ops->ctx, winCls, "alloc", 0, 0, 0, 0, 0, &overlayWin, error) && overlayWin);
     SB_CHECK(ops->sendMsg(ops->ctx, overlayWin, "initWithWindowScene:", 1, windowScene, 0, 0, 0, &overlayWin, error) && overlayWin);
     SB_CHECK(SBKeep(ops, keepAlive, overlayWin, error));
     SB_CHECK(ops->sendMsg(ops->ctx, overlayWin, "setBackgroundColor:", 1, clearCol, 0, 0, 0, NULL, error));
     SB_CHECK(ops->sendMsg(ops->ctx, overlayWin, "setUserInteractionEnabled:", 1, 0, 0, 0, 0, NULL, error));
+    SB_CHECK(ops->sendMsg(ops->ctx, overlayWin, "setClipsToBounds:", 1, 0, 0, 0, 0, NULL, error));
     ops->sendMsg(ops->ctx, overlayWin, "setAutoresizingMask:", 1, 0, 0, 0, 0, NULL, error);
-    SB_CHECK(SBSetWindowLevel(ops, overlayWin, difftimeFn, 999998, error));
-    if (ignoresHitSel) {
-        uint64_t canIg = 0;
-        if (ops->sendMsg(ops->ctx, overlayWin, "respondsToSelector:", 1, ignoresHitSel, 0, 0, 0, &canIg, error) && (canIg & 0xff)) {
-            ops->sendMsg(ops->ctx, overlayWin, "_setIgnoresHitTest:", 1, 1, 0, 0, 0, NULL, error);
-        }
-    }
-    if (pubIgnoresHitSel) {
-        uint64_t canIg2 = 0;
-        if (ops->sendMsg(ops->ctx, overlayWin, "respondsToSelector:", 1, pubIgnoresHitSel, 0, 0, 0, &canIg2, error) && (canIg2 & 0xff)) {
-            ops->sendMsg(ops->ctx, overlayWin, "setIgnoresHitTest:", 1, 1, 0, 0, 0, NULL, error);
-        }
-    }
+    SB_CHECK(SBSetWindowLevel(ops, overlayWin, difftimeFn, 1000000, error));
+    SB_CHECK(SBSetLayerBoundsAndPos(ops, overlayWin, cfNumberCreateFn, keepAlive, numCache, portW * 0.5, portH * 0.5, portW, portH, error));
 
     SB_CHECK(ops->sendMsg(ops->ctx, ivCls, "new", 0, 0, 0, 0, 0, &overlayIV, error) && overlayIV);
     SB_CHECK(SBKeep(ops, keepAlive, overlayIV, error));
@@ -722,8 +723,38 @@ static BOOL SBRunSetupInSpringBoard(const RCSpringBoardSessionOps *ops,
     SB_CHECK(SBSetLayerBoundsAndPos(ops, overlayIV, cfNumberCreateFn, keepAlive, numCache, portW * 0.5, portH * 0.5, portW, portH, error));
     SB_CHECK(ops->sendMsg(ops->ctx, overlayWin, "addSubview:", 1, overlayIV, 0, 0, 0, NULL, error));
 
+    // Direct native subview on overlayWin for 100% display verification
+    uint64_t testBgCG = 0;
+    uint64_t testBgCol = SBMakeColorRGBA(ops, colorCls, cgSpace, cgColorCreateFn, cgColorReleaseFn, 0.04, 0.14, 0.10, 0.85, keepAlive, NULL, error);
+    (void)testBgCG;
+    uint64_t cgSpace2 = 0, greenBorderCG = 0;
+    if (ops->callFn(ops->ctx, cgColorSpaceCreateFn, 0, NULL, &cgSpace2, error) && cgSpace2) {
+        SBMakeColorRGBA(ops, colorCls, cgSpace2, cgColorCreateFn, cgColorReleaseFn, 0.18, 0.96, 0.52, 0.95, keepAlive, &greenBorderCG, error);
+        if (cgColorSpaceReleaseFn) ops->callFn(ops->ctx, cgColorSpaceReleaseFn, 1, &cgSpace2, NULL, error);
+    }
+    SB_CHECK(ops->sendMsg(ops->ctx, viewCls, "new", 0, 0, 0, 0, 0, &testBanner, error) && testBanner);
+    SB_CHECK(SBKeep(ops, keepAlive, testBanner, error));
+    SB_CHECK(ops->sendMsg(ops->ctx, testBanner, "setBackgroundColor:", 1, testBgCol ?: cardBg, 0, 0, 0, NULL, error));
+    SB_CHECK(ops->sendMsg(ops->ctx, testBanner, "setUserInteractionEnabled:", 1, 0, 0, 0, 0, NULL, error));
+    SB_CHECK(SBSetLayerBoundsAndPos(ops, testBanner, cfNumberCreateFn, keepAlive, numCache, portW * 0.5, 160.0, 214.0, 26.0, error));
+    SB_CHECK(SBSetViewCornerAndBorder(ops, testBanner, cfNumberCreateFn, keepAlive, numCache, 8.0, 1.5, greenBorderCG ?: borderCGCol, error));
+    SB_CHECK(ops->sendMsg(ops->ctx, lblCls, "new", 0, 0, 0, 0, 0, &testLbl, error) && testLbl);
+    SB_CHECK(SBKeep(ops, keepAlive, testLbl, error));
+    SB_CHECK(ops->sendMsg(ops->ctx, testLbl, "setText:", 1, SBMakeStr(ops, strCls, 0, "DIRECT OVERLAY OK", error), 0, 0, 0, NULL, error));
+    SB_CHECK(ops->sendMsg(ops->ctx, testLbl, "setTextColor:", 1, greenCol, 0, 0, 0, NULL, error));
+    ops->sendMsg(ops->ctx, testLbl, "setTextAlignment:", 1, 1, 0, 0, 0, NULL, error);
+    if (fontSmall) ops->sendMsg(ops->ctx, testLbl, "setFont:", 1, fontSmall, 0, 0, 0, NULL, error);
+    ops->sendMsg(ops->ctx, testLbl, "setUserInteractionEnabled:", 1, 0, 0, 0, 0, NULL, error);
+    SB_CHECK(SBSetLayerBoundsAndPos(ops, testLbl, cfNumberCreateFn, keepAlive, numCache, 107.0, 13.0, 204.0, 20.0, error));
+    SB_CHECK(ops->sendMsg(ops->ctx, testBanner, "addSubview:", 1, testLbl, 0, 0, 0, NULL, error));
+    SB_CHECK(ops->sendMsg(ops->ctx, overlayWin, "addSubview:", 1, testBanner, 0, 0, 0, NULL, error));
+
+    gSB.overlayWinVA = overlayWin;
+    gSB.overlayIVVA = overlayIV;
+    gSB.testBannerVA = testBanner;
+
     if (allowsHitSel) {
-        uint64_t ovWinLayer = 0, ovIVLayer = 0, hasAllows = 0;
+        uint64_t ovWinLayer = 0, ovIVLayer = 0, ovTestLayer = 0, hasAllows = 0;
         if (ops->sendMsg(ops->ctx, overlayWin, "layer", 0, 0, 0, 0, 0, &ovWinLayer, error) && ovWinLayer) {
             if (ops->sendMsg(ops->ctx, ovWinLayer, "respondsToSelector:", 1, allowsHitSel, 0, 0, 0, &hasAllows, error) && (hasAllows & 0xff)) {
                 ops->sendMsg(ops->ctx, ovWinLayer, "setAllowsHitTesting:", 1, 0, 0, 0, 0, NULL, error);
@@ -733,6 +764,12 @@ static BOOL SBRunSetupInSpringBoard(const RCSpringBoardSessionOps *ops,
             hasAllows = 0;
             if (ops->sendMsg(ops->ctx, ovIVLayer, "respondsToSelector:", 1, allowsHitSel, 0, 0, 0, &hasAllows, error) && (hasAllows & 0xff)) {
                 ops->sendMsg(ops->ctx, ovIVLayer, "setAllowsHitTesting:", 1, 0, 0, 0, 0, NULL, error);
+            }
+        }
+        if (ops->sendMsg(ops->ctx, testBanner, "layer", 0, 0, 0, 0, 0, &ovTestLayer, error) && ovTestLayer) {
+            hasAllows = 0;
+            if (ops->sendMsg(ops->ctx, ovTestLayer, "respondsToSelector:", 1, allowsHitSel, 0, 0, 0, &hasAllows, error) && (hasAllows & 0xff)) {
+                ops->sendMsg(ops->ctx, ovTestLayer, "setAllowsHitTesting:", 1, 0, 0, 0, 0, NULL, error);
             }
         }
     }
@@ -1039,6 +1076,7 @@ static BOOL SBRunSetupInSpringBoard(const RCSpringBoardSessionOps *ops,
     SB_CHECK(FFProcMemWriteForTarget(&gSB.target, gSB.ctrlVA + kSBCtrlMenuHidden, &bTrue, 1));
     SB_CHECK(FFProcMemWriteForTarget(&gSB.target, gSB.ctrlVA + kSBCtrlIconHidden, &bFalse, 1));
     SB_CHECK(FFProcMemWriteForTarget(&gSB.target, gSB.ctrlVA + kSBCtrlOverlayHidden, &bTrue, 1));
+    SB_CHECK(FFProcMemWriteForTarget(&gSB.target, gSB.ctrlVA + kSBCtrlTestHidden, &bTrue, 1));
     SB_CHECK(FFProcMemWriteForTarget(&gSB.target, gSB.ctrlVA + kSBCtrlIconTargetX, &initIconX, sizeof(double)));
     SB_CHECK(FFProcMemWriteForTarget(&gSB.target, gSB.ctrlVA + kSBCtrlIconTargetY, &initIconY, sizeof(double)));
     SB_CHECK(FFProcMemWriteForTarget(&gSB.target, gSB.ctrlVA + kSBCtrlMenuTargetX, &initMenuX, sizeof(double)));
@@ -1110,16 +1148,19 @@ static BOOL SBRunSetupInSpringBoard(const RCSpringBoardSessionOps *ops,
     SB_CHECK(SBAppendSlotArgSetter(ops, invCls, tickOps, keepAlive, menuWin, "setHidden:", gSB.ctrlVA + kSBCtrlMenuHidden, 2, error));
     SB_CHECK(SBAppendSlotArgSetter(ops, invCls, tickOps, keepAlive, iconWin, "setHidden:", gSB.ctrlVA + kSBCtrlIconHidden, 2, error));
     SB_CHECK(SBAppendSlotArgSetter(ops, invCls, tickOps, keepAlive, overlayWin, "setHidden:", gSB.ctrlVA + kSBCtrlOverlayHidden, 2, error));
+    SB_CHECK(SBAppendSlotArgSetter(ops, invCls, tickOps, keepAlive, testBanner, "setHidden:", gSB.ctrlVA + kSBCtrlTestHidden, 2, error));
 
-    uint64_t iconLayer = 0, iconCardLayer = 0, menuLayer = 0, menuCardLayer = 0;
+    uint64_t iconLayer = 0, iconCardLayer = 0, menuLayer = 0, menuCardLayer = 0, testLayer = 0;
     SB_CHECK(ops->sendMsg(ops->ctx, iconWin, "layer", 0, 0, 0, 0, 0, &iconLayer, error) && iconLayer);
     SB_CHECK(ops->sendMsg(ops->ctx, iconCard, "layer", 0, 0, 0, 0, 0, &iconCardLayer, error) && iconCardLayer);
     SB_CHECK(ops->sendMsg(ops->ctx, menuWin, "layer", 0, 0, 0, 0, 0, &menuLayer, error) && menuLayer);
     SB_CHECK(ops->sendMsg(ops->ctx, menuCard, "layer", 0, 0, 0, 0, 0, &menuCardLayer, error) && menuCardLayer);
+    SB_CHECK(ops->sendMsg(ops->ctx, testBanner, "layer", 0, 0, 0, 0, 0, &testLayer, error) && testLayer);
     SB_CHECK(SBKeep(ops, keepAlive, iconLayer, error));
     SB_CHECK(SBKeep(ops, keepAlive, iconCardLayer, error));
     SB_CHECK(SBKeep(ops, keepAlive, menuLayer, error));
     SB_CHECK(SBKeep(ops, keepAlive, menuCardLayer, error));
+    SB_CHECK(SBKeep(ops, keepAlive, testLayer, error));
 
     SB_CHECK(SBAppendDoubleLayerKeyPathUpdater(ops, invCls, numCls, tickOps, keepAlive, iconLayer, gSB.kPX, gSB.ctrlVA + kSBCtrlIconTargetX, gSB.ctrlVA + kSBCtrlScratchNum, error));
     SB_CHECK(SBAppendDoubleLayerKeyPathUpdater(ops, invCls, numCls, tickOps, keepAlive, iconLayer, gSB.kPY, gSB.ctrlVA + kSBCtrlIconTargetY, gSB.ctrlVA + kSBCtrlScratchNum, error));
@@ -1131,6 +1172,16 @@ static BOOL SBRunSetupInSpringBoard(const RCSpringBoardSessionOps *ops,
     SB_CHECK(SBAppendDoubleLayerKeyPathUpdater(ops, invCls, numCls, tickOps, keepAlive, menuCardLayer, gSB.kPX, gSB.ctrlVA + kSBCtrlMenuCardX, gSB.ctrlVA + kSBCtrlScratchNum, error));
     SB_CHECK(SBAppendDoubleLayerKeyPathUpdater(ops, invCls, numCls, tickOps, keepAlive, menuCardLayer, gSB.kPY, gSB.ctrlVA + kSBCtrlMenuCardY, gSB.ctrlVA + kSBCtrlScratchNum, error));
     SB_CHECK(SBAppendDoubleLayerKeyPathUpdater(ops, invCls, numCls, tickOps, keepAlive, menuCardLayer, gSB.kRotZ, gSB.ctrlVA + kSBCtrlWinRotRad, gSB.ctrlVA + kSBCtrlScratchNum, error));
+    SB_CHECK(SBAppendDoubleLayerKeyPathUpdater(ops, invCls, numCls, tickOps, keepAlive, testLayer, gSB.kRotZ, gSB.ctrlVA + kSBCtrlWinRotRad, gSB.ctrlVA + kSBCtrlScratchNum, error));
+
+    // Live SpringBoard RAM readback getters for overlayWin & overlayIV
+    SB_CHECK(SBAppendGetterToSlot(ops, invCls, tickOps, keepAlive, overlayWin, "isHidden", gSB.ctrlVA + kSBCtrlReadOvHidden, error));
+    SB_CHECK(SBAppendGetterToSlot(ops, invCls, tickOps, keepAlive, overlayWin, "windowLevel", gSB.ctrlVA + kSBCtrlReadOvLevel, error));
+    SB_CHECK(SBAppendGetterToSlot(ops, invCls, tickOps, keepAlive, overlayWin, "alpha", gSB.ctrlVA + kSBCtrlReadOvAlpha, error));
+    SB_CHECK(SBAppendGetterToSlot(ops, invCls, tickOps, keepAlive, overlayWin, "frame", gSB.ctrlVA + kSBCtrlReadOvFrame, error));
+    SB_CHECK(SBAppendGetterToSlot(ops, invCls, tickOps, keepAlive, overlayIV, "image", gSB.ctrlVA + kSBCtrlReadOvIVImg, error));
+    SB_CHECK(SBAppendGetterToSlot(ops, invCls, tickOps, keepAlive, overlayIV, "isHidden", gSB.ctrlVA + kSBCtrlReadOvIVHidden, error));
+    SB_CHECK(SBAppendGetterToSlot(ops, invCls, tickOps, keepAlive, overlayIV, "frame", gSB.ctrlVA + kSBCtrlReadOvIVFrame, error));
 
     SB_CHECK(SBAppendPanReader(ops, invCls, tickOps, keepAlive, panIcon, overlayWin, gSB.ctrlVA + kSBCtrlIconPanState, gSB.ctrlVA + kSBCtrlIconPanPt, error));
     SB_CHECK(SBAppendPanReader(ops, invCls, tickOps, keepAlive, panMenu, overlayWin, gSB.ctrlVA + kSBCtrlMenuPanState, gSB.ctrlVA + kSBCtrlMenuPanPt, error));
@@ -1347,9 +1398,13 @@ void SBOverlaySetActive(BOOL active) {
     gSB.active = active;
     uint8_t iconHide = active ? 0 : 1;
     uint8_t menuHide = active ? (gSB.menuOpen ? 0 : 1) : 1;
+    uint8_t ovHide = (active && gSB.testOverlayEnabled) ? 0 : 1;
+    uint8_t testHide = (active && gSB.testOverlayEnabled) ? 0 : 1;
     FFProcMemWriteForTarget(&gSB.target, gSB.ctrlVA + kSBCtrlIconHidden, &iconHide, 1);
     FFProcMemWriteForTarget(&gSB.target, gSB.ctrlVA + kSBCtrlMenuHidden, &menuHide, 1);
+    FFProcMemWriteForTarget(&gSB.target, gSB.ctrlVA + kSBCtrlTestHidden, &testHide, 1);
     if (!active) {
+        FFProcMemWriteForTarget(&gSB.target, gSB.ctrlVA + kSBCtrlOverlayHidden, &ovHide, 1);
         SBOverlayPushPNGFrame(nil);
     }
 }
@@ -1358,7 +1413,7 @@ void SBOverlayPushPNGFrame(NSData *pngData) {
     if (!gSB.started || !gSB.ctrlVA) return;
 
     if (!pngData || pngData.length == 0 || pngData.length > kSBFrameCapacity || !gSB.active) {
-        uint8_t ovHide = 1;
+        uint8_t ovHide = gSB.testOverlayEnabled && gSB.active ? 0 : 1;
         uint64_t zeroLen = 0;
         FFProcMemWriteForTarget(&gSB.target, gSB.ctrlVA + kSBCtrlOverlayHidden, &ovHide, 1);
         FFProcMemWriteForTarget(&gSB.target, gSB.ctrlVA + kSBCtrlActiveBufLen, &zeroLen, 8);
@@ -1621,6 +1676,57 @@ void SBOverlayPollAndSync(FFHUDSettings *ioSettings,
         outState->sliderFOVChanged = sliderChanged;
         outState->settingsChanged = settingsChanged;
     }
+}
+
+void SBOverlaySetTestOverlay(BOOL enabled) {
+    gSB.testOverlayEnabled = enabled;
+    if (!gSB.started || !gSB.ctrlVA) return;
+    uint8_t testHide = (gSB.active && enabled) ? 0 : 1;
+    FFProcMemWriteForTarget(&gSB.target, gSB.ctrlVA + kSBCtrlTestHidden, &testHide, 1);
+    if (gSB.active && enabled) {
+        uint8_t ovHide = 0;
+        FFProcMemWriteForTarget(&gSB.target, gSB.ctrlVA + kSBCtrlOverlayHidden, &ovHide, 1);
+    }
+}
+
+NSString *SBOverlayReadbackDiagnostics(void) {
+    if (!gSB.started || !gSB.ctrlVA) {
+        return @"[SB-READBACK] chưa khởi tạo SpringBoard overlay";
+    }
+    uint8_t dump[0x1F0] = {0};
+    if (!FFProcMemReadForTarget(&gSB.target, gSB.ctrlVA, dump, sizeof(dump))) {
+        return [NSString stringWithFormat:@"[SB-READBACK] đọc ctrlVA=%#llx thất bại", gSB.ctrlVA];
+    }
+    uint64_t bufPtr = 0, bufLen = 0, scrData = 0, scrImg = 0, ovIVImg = 0;
+    uint8_t menuHide = 0, iconHide = 0, ovHide = 0, testHide = 0, readOvHide = 0, readIVHide = 0;
+    double ovLevel = 0, ovAlpha = 0, ovFrame[4] = {0}, ivFrame[4] = {0};
+    memcpy(&bufPtr,     dump + kSBCtrlActiveBufPtr,    8);
+    memcpy(&bufLen,     dump + kSBCtrlActiveBufLen,    8);
+    memcpy(&scrData,    dump + kSBCtrlScratchDataPtr,  8);
+    memcpy(&scrImg,     dump + kSBCtrlScratchImgPtr,   8);
+    menuHide   = dump[kSBCtrlMenuHidden];
+    iconHide   = dump[kSBCtrlIconHidden];
+    ovHide     = dump[kSBCtrlOverlayHidden];
+    testHide   = dump[kSBCtrlTestHidden];
+    readOvHide = dump[kSBCtrlReadOvHidden];
+    readIVHide = dump[kSBCtrlReadOvIVHidden];
+    memcpy(&ovLevel,    dump + kSBCtrlReadOvLevel,     8);
+    memcpy(&ovAlpha,    dump + kSBCtrlReadOvAlpha,     8);
+    memcpy(ovFrame,     dump + kSBCtrlReadOvFrame,     32);
+    memcpy(ivFrame,     dump + kSBCtrlReadOvIVFrame,   32);
+    memcpy(&ovIVImg,    dump + kSBCtrlReadOvIVImg,     8);
+
+    return [NSString stringWithFormat:
+        @"[SB-READBACK] sbPID=%d win=%#llx iv=%#llx testView=%#llx | "
+        @"slot(ovHide=%u testHide=%u iconHide=%u menuHide=%u buf=%#llx len=%llu) | "
+        @"tickOps(scrData=%#llx scrImg=%#llx ovIV.img=%#llx) | "
+        @"liveWin(hidden=%u lvl=%.0f alpha=%.2f frame=[%.0f,%.0f,%.0f,%.0f]) | "
+        @"liveIV(hidden=%u frame=[%.0f,%.0f,%.0f,%.0f])",
+        (int)gSB.target.pid, gSB.overlayWinVA, gSB.overlayIVVA, gSB.testBannerVA,
+        ovHide, testHide, iconHide, menuHide, bufPtr, bufLen,
+        scrData, scrImg, ovIVImg,
+        readOvHide, ovLevel, ovAlpha, ovFrame[0], ovFrame[1], ovFrame[2], ovFrame[3],
+        readIVHide, ivFrame[0], ivFrame[1], ivFrame[2], ivFrame[3]];
 }
 
 void SBOverlayResetState(void) {

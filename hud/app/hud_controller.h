@@ -53,6 +53,12 @@ void AstraHUDShutdown(void);
 /// Safely cleans up KRW/overlays and restarts SpringBoard if requested.
 void AstraHUDTriggerRespring(void (^ _Nullable onDone)(BOOL ok, NSString *message));
 
+/// Draws a diagnostic test frame directly onto overlayWin + logs SpringBoard RAM readback & FF [RAM-DUMP].
+void AstraHUDRunDiagnosticsAndTestOverlay(void);
+
+/// Toggles diagnostic overlay test graphics on/off.
+void AstraHUDSetTestOverlayEnabled(BOOL enabled);
+
 /// Returns human-readable kernel layout status (39-bit / 42-bit / pending).
 NSString *AstraHUDDeviceLabel(void);
 

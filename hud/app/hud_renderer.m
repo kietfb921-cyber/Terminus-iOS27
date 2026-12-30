@@ -543,3 +543,46 @@ NSData *HUDRendererEncodePNG(HUDRenderTargetBuffer *buf) {
                                     buf->heightPx,
                                     buf->bytesPerRow);
 }
+
+NSData *HUDRendererBuildDiagnosticTestPNG(HUDRenderTargetBuffer *buf,
+                                          CGSize portraitPts,
+                                          CGFloat scale,
+                                          NSInteger uiOrientation,
+                                          NSString *extraLabel) {
+    if (!HUDRendererPrepareBuffer(buf, portraitPts, scale)) return nil;
+    memset(buf->pixels, 0, buf->byteCount);
+
+    CGContextRef ctx = buf->cgContext;
+    CGContextSaveGState(ctx);
+    CGFloat logicalW = buf->widthPt;
+    CGFloat logicalH = buf->heightPt;
+    if (uiOrientation == 3) {
+        CGContextTranslateCTM(ctx, buf->widthPt, 0.0);
+        CGContextRotateCTM(ctx, M_PI_2);
+        logicalW = buf->heightPt;
+        logicalH = buf->widthPt;
+    } else if (uiOrientation == 4) {
+        CGContextTranslateCTM(ctx, 0.0, buf->heightPt);
+        CGContextRotateCTM(ctx, -M_PI_2);
+        logicalW = buf->heightPt;
+        logicalH = buf->widthPt;
+    }
+
+    // Crisp outer border & test pill drawn through the PNG image pipeline
+    CGRect edgeBox = CGRectMake(8.0, 8.0, logicalW - 16.0, logicalH - 16.0);
+    CGContextSetRGBStrokeColor(ctx, 0.18, 0.90, 1.00, 0.55);
+    CGContextSetLineWidth(ctx, 1.5);
+    CGContextStrokeRect(ctx, edgeBox);
+
+    NSString *banner = extraLabel.length > 0
+        ? [NSString stringWithFormat:@"PNG OVERLAY OK • %@", extraLabel]
+        : @"PNG OVERLAY OK";
+    HUDDrawRoundedPillText(ctx,
+                           banner,
+                           CGPointMake(logicalW * 0.5, 62.0),
+                           12.5,
+                           0.25, 0.95, 1.0);
+
+    CGContextRestoreGState(ctx);
+    return HUDRendererEncodePNG(buf);
+}

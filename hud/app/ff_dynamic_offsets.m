@@ -38,13 +38,14 @@ void FFPopulateBaselineOffsets(FFGameOffsets *o) {
     o->followCamFOVOffset = 0x84;
 
     o->matchLocalPlayerOffset = 0xd8;
-    o->matchPlayerDictCount = 6;
+    o->matchPlayerDictCount = 7;
     o->matchPlayerDictOffsets[0] = 0x128;      o->matchPlayerDictEntryStrides[0] = 0x28; o->matchPlayerDictValueOffsets[0] = 0x20;
     o->matchPlayerDictOffsets[1] = 0x130;      o->matchPlayerDictEntryStrides[1] = 0x28; o->matchPlayerDictValueOffsets[1] = 0x20;
     o->matchPlayerDictOffsets[2] = 0x140;      o->matchPlayerDictEntryStrides[2] = 0x28; o->matchPlayerDictValueOffsets[2] = 0x20;
     o->matchPlayerDictOffsets[3] = 0x148;      o->matchPlayerDictEntryStrides[3] = 0x18; o->matchPlayerDictValueOffsets[3] = 0x10;
-    o->matchPlayerDictOffsets[4] = 0x5e8;      o->matchPlayerDictEntryStrides[4] = 0x28; o->matchPlayerDictValueOffsets[4] = 0x20;
-    o->matchPlayerDictOffsets[5] = 0x5f0;      o->matchPlayerDictEntryStrides[5] = 0x28; o->matchPlayerDictValueOffsets[5] = 0x20;
+    o->matchPlayerDictOffsets[4] = 0x150;      o->matchPlayerDictEntryStrides[4] = 0x28; o->matchPlayerDictValueOffsets[4] = 0x20;
+    o->matchPlayerDictOffsets[5] = 0x5e8;      o->matchPlayerDictEntryStrides[5] = 0x28; o->matchPlayerDictValueOffsets[5] = 0x20;
+    o->matchPlayerDictOffsets[6] = 0x5f0;      o->matchPlayerDictEntryStrides[6] = 0x28; o->matchPlayerDictValueOffsets[6] = 0x20;
     o->matchPlayerListCount = 3;
     o->matchPlayerListOffsets[0] = 0x158;
     o->matchPlayerListOffsets[1] = 0x160;
@@ -497,10 +498,18 @@ static uint32_t FFFindTypeDef(const FFIL2CPPContext *ctx, const char *targetNs, 
     uint32_t found = UINT32_MAX;
     for (uint32_t idx = start; idx < count; idx += batch) {
         uint32_t n = MIN(batch, count - idx);
-        if (!FFProcMemRead(ctx->metaBase + ctx->tdOff + (uint64_t)idx * ctx->tdStride,
-                           buf, n * ctx->tdStride)) continue;
+        uint64_t chunkAddr = ctx->metaBase + ctx->tdOff + (uint64_t)idx * ctx->tdStride;
+        BOOL chunkOK = FFProcMemRead(chunkAddr, buf, n * ctx->tdStride);
         for (uint32_t k = 0; k < n; ++k) {
-            const uint32_t *u = (const uint32_t *)(buf + k * ctx->tdStride);
+            uint8_t single[96] = {0};
+            const uint32_t *u = NULL;
+            if (chunkOK) {
+                u = (const uint32_t *)(buf + k * ctx->tdStride);
+            } else {
+                // Page-fault resilient fallback when metadata spans an unmapped 16KB page
+                if (!FFProcMemRead(chunkAddr + (uint64_t)k * ctx->tdStride, single, ctx->tdStride)) continue;
+                u = (const uint32_t *)single;
+            }
             NSString *nm = FFMetaStr(ctx, u[0]);
             if (strcmp(nm.UTF8String ?: "", targetName) == 0) {
                 NSString *ns = FFMetaStr(ctx, u[1]);
@@ -682,7 +691,7 @@ static NSString *FFCachePathForUUID(const uint8_t uuid[16]) {
     NSMutableString *hex = [NSMutableString stringWithCapacity:32];
     for (int i = 0; i < 16; ++i) [hex appendFormat:@"%02x", uuid[i]];
     NSString *docs = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents"];
-    return [docs stringByAppendingPathComponent:[NSString stringWithFormat:@"ff_offsets_%@.plist", hex]];
+    return [docs stringByAppendingPathComponent:[NSString stringWithFormat:@"ff_offsets_v3_%@.plist", hex]];
 }
 
 static BOOL FFLoadCachedOffsets(const uint8_t uuid[16], FFGameOffsets *outOffsets) {
@@ -918,6 +927,9 @@ BOOL FFResolveDynamicOffsets(const FFTargetProcessInfo *procInfo,
                           matchTid, outOffsets->matchPlayerDictCount,
                           outOffsets->matchPlayerListCount, outOffsets->matchLocalPlayerOffset);
                 }
+            } else {
+                FFLog(logger, @"Dynamic Match unresolved: matchGame=%u matchTypeIdx=%u playerTid=%u",
+                      matchGameTid, matchTypeIdx, playerTid);
             }
         }
 
