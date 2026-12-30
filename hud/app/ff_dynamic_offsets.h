@@ -61,7 +61,14 @@ typedef struct {
     uint32_t matchGameReplicationEntitiesOffset;// +0xc8
     uint32_t camControllerGameCameraOffset;     // +0x20
     uint32_t camControllerFollowCamOffset;      // +0x58
+    uint32_t followCamBackOffset;               // +0x80
     uint32_t followCamFOVOffset;                // +0x84
+    uint32_t followCamNeedUpdateOffset;         // +0xb1
+    uint32_t followCamFovLerpOffset;            // +0x130 (INFAMJJMHMD*)
+    uint32_t fovLerpActiveOffset;               // +0x10
+    uint32_t fovLerpCurOffset;                  // +0x14
+    uint32_t fovLerpDestOffset;                 // +0x18
+    uint32_t fovLerpSpeedOffset;                // +0x1c
 
     // Match Player collections (discovered dynamically)
     uint32_t matchLocalPlayerOffset;            // +0xd8
@@ -84,10 +91,22 @@ typedef struct {
     uint32_t playerIsVisibleFlagOffset;         // +0xb78
     uint32_t playerIsLocalFlagOffset;           // decoded from IsLocalPlayer()
     uint32_t playerFollowCamOffset;             // +0x710
-    uint32_t playerAimRotationOffset;           // +0x5c8 (Quaternion aim rotation)
+    uint32_t playerMainCamTransformOffset;      // +0x460 (MainCameraTransform)
+    uint32_t playerAimRotationOffset;           // +0x68c (Quaternion aim rotation, shadow-checked!)
+    uint32_t playerAuxAimRotOffset;             // +0x6a8 (<OKOONBOMFOO> AuxAimRotation)
+    uint32_t playerPrevAimRotOffset;            // +0x1c84 (CNPEIKPCKFO)
     uint32_t playerCurrentAimRotOffset;         // +0x1c94 (Quaternion m_CurrentAimRotation)
+    uint32_t playerTargetAimRotOffset;          // +0x1ca4 (AMEGBCAGNAJ)
+    uint32_t playerAimLerpTimestampOffset;      // +0x1d00 (BIOKCGLKKMK)
+    uint32_t playerAimLerpFlagOffset;           // +0x1d0d (OBAEKFJCADP)
     uint32_t playerIsFiringOffset;              // +0x5ec (bool firing state)
     uint32_t playerLastFireTimeOffset;          // +0x19ec (float LastFireBtnDownTime)
+    uint32_t playerAvatarManagerOffset;         // +0x7c0 (OBLDMCJDNGE)
+    uint32_t avatarMgrRendererDictOffset;       // +0x120 (Dictionary<K, Slot> -> Slot+0x10 Renderer)
+    uint32_t avatarMgrVisibleOffset;            // +0x239 (bool visible state)
+    uint32_t rendererVisibleByteOffset;         // +0x129 (native Unity::Renderer flag)
+    uint8_t  rendererVisibleBitMask;            // 0x10 (bit 4 in Unity::Renderer)
+    uint32_t rendererSceneHandleOffset;         // +0x168 (native Unity::Renderer != -1)
     uint32_t followCamRotationOffset;           // +0x150 (Quaternion on FollowCamera)
 
     // TransformNode wrapper

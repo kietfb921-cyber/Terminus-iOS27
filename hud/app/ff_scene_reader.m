@@ -48,9 +48,55 @@ static inline FFVec3 FFRotateByQuat(FFVec4 q, FFVec3 v) {
     };
 }
 
+typedef FFVec4 FFQuat;
+
 static inline FFVec3 FFRotateByQuatConj(FFVec4 q, FFVec3 v) {
     FFVec4 qc = {-q.x, -q.y, -q.z, q.w};
     return FFRotateByQuat(qc, v);
+}
+
+static inline FFQuat FFQuatNormalize(FFQuat q) {
+    float n = sqrtf(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w);
+    if (!isfinite(n) || n < 1e-6f) return (FFQuat){0.0f, 0.0f, 0.0f, 1.0f};
+    float inv = 1.0f / n;
+    return (FFQuat){q.x * inv, q.y * inv, q.z * inv, q.w * inv};
+}
+
+static inline float FFQuatAngleDeg(FFQuat a, FFQuat b) {
+    float d = fabsf(a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w);
+    if (d > 1.0f) d = 1.0f;
+    return 2.0f * acosf(d) * (180.0f / (float)M_PI);
+}
+
+static inline FFQuat FFSlerpQuat(FFQuat a, FFQuat b, float t) {
+    if (t <= 0.0f) return FFQuatNormalize(a);
+    if (t >= 1.0f) return FFQuatNormalize(b);
+    float dot = a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
+    if (dot < 0.0f) {
+        b.x = -b.x; b.y = -b.y; b.z = -b.z; b.w = -b.w;
+        dot = -dot;
+    }
+    if (dot > 0.9995f) {
+        FFQuat r = {
+            a.x + t * (b.x - a.x),
+            a.y + t * (b.y - a.y),
+            a.z + t * (b.z - a.z),
+            a.w + t * (b.w - a.w)
+        };
+        return FFQuatNormalize(r);
+    }
+    float theta0 = acosf(dot);
+    float theta = theta0 * t;
+    float sinTheta0 = sinf(theta0);
+    float sinTheta = sinf(theta);
+    float s0 = cosf(theta) - dot * sinTheta / sinTheta0;
+    float s1 = sinTheta / sinTheta0;
+    return FFQuatNormalize((FFQuat){
+        s0 * a.x + s1 * b.x,
+        s0 * a.y + s1 * b.y,
+        s0 * a.z + s1 * b.z,
+        s0 * a.w + s1 * b.w
+    });
 }
 
 static inline FFMat4 FFMat4Mul(const FFMat4 *a, const FFMat4 *b) {
@@ -203,6 +249,114 @@ static BOOL FFIsKlassSubclassOf(uint64_t klass, uint64_t targetCls) {
     return FFProcReadU64(th + ((uint64_t)tDepth - 1ULL) * 8ULL) == targetCls;
 }
 
+#define FF_TF_ACCESS_CACHE_CAP 64
+#define FF_TF_NODE_CACHE_CAP   1024 // power of 2
+
+typedef struct {
+    uint64_t tfAccess;
+    uint64_t matrixArray;
+    uint64_t parentArray;
+    uint32_t frameId;
+} FFTfAccessCacheEntry;
+
+typedef struct {
+    uint64_t tfAccess;
+    int32_t index;
+    uint32_t frameId;
+    FFTransformNode node;
+    int32_t parentIdx;
+} FFTfNodeCacheEntry;
+
+static uint32_t gTfCacheFrame = 1;
+static FFTfAccessCacheEntry gTfAccessCache[FF_TF_ACCESS_CACHE_CAP];
+static FFTfNodeCacheEntry gTfNodeCache[FF_TF_NODE_CACHE_CAP];
+
+static void FFTfBeginFrameCache(void) {
+    gTfCacheFrame++;
+    if (gTfCacheFrame == 0) {
+        gTfCacheFrame = 1;
+        memset(gTfAccessCache, 0, sizeof(gTfAccessCache));
+        memset(gTfNodeCache, 0, sizeof(gTfNodeCache));
+    }
+}
+
+static BOOL FFTfLookupArrays(uint64_t tfAccess, uint64_t *outMatArr, uint64_t *outParentArr) {
+    uint32_t slot = (uint32_t)((tfAccess >> 4) & (FF_TF_ACCESS_CACHE_CAP - 1));
+    for (uint32_t step = 0; step < 8; ++step) {
+        FFTfAccessCacheEntry *e = &gTfAccessCache[(slot + step) & (FF_TF_ACCESS_CACHE_CAP - 1)];
+        if (e->frameId == gTfCacheFrame && e->tfAccess == tfAccess) {
+            *outMatArr = e->matrixArray;
+            *outParentArr = e->parentArray;
+            return YES;
+        }
+    }
+    struct {
+        uint64_t matrixArray;
+        uint64_t parentArray;
+    } pair = {0, 0};
+    if (!FFProcMemRead(tfAccess + 0x18, &pair, sizeof(pair))) {
+        return NO;
+    }
+    if (!FFIsUserPtr(pair.matrixArray) || !FFIsUserPtr(pair.parentArray)) return NO;
+
+    for (uint32_t step = 0; step < 8; ++step) {
+        FFTfAccessCacheEntry *e = &gTfAccessCache[(slot + step) & (FF_TF_ACCESS_CACHE_CAP - 1)];
+        if (e->frameId != gTfCacheFrame || step == 7) {
+            e->frameId = gTfCacheFrame;
+            e->tfAccess = tfAccess;
+            e->matrixArray = pair.matrixArray;
+            e->parentArray = pair.parentArray;
+            break;
+        }
+    }
+    *outMatArr = pair.matrixArray;
+    *outParentArr = pair.parentArray;
+    return YES;
+}
+
+static BOOL FFTfReadCachedNode(uint64_t tfAccess,
+                               uint64_t matrixArray,
+                               uint64_t parentArray,
+                               int32_t idx,
+                               FFTransformNode *outNode,
+                               int32_t *outParentIdx) {
+    uint64_t h = tfAccess ^ ((uint64_t)(uint32_t)idx * 0x9e3779b97f4a7c15ULL);
+    uint32_t baseSlot = (uint32_t)(h ^ (h >> 32)) & (FF_TF_NODE_CACHE_CAP - 1);
+    for (uint32_t step = 0; step < 4; ++step) {
+        FFTfNodeCacheEntry *e = &gTfNodeCache[(baseSlot + step) & (FF_TF_NODE_CACHE_CAP - 1)];
+        if (e->frameId == gTfCacheFrame && e->tfAccess == tfAccess && e->index == idx) {
+            *outNode = e->node;
+            *outParentIdx = e->parentIdx;
+            return YES;
+        }
+    }
+
+    FFTransformNode node = {0};
+    int32_t pIdx = -1;
+    if (!FFProcMemRead(matrixArray + (uint64_t)idx * sizeof(FFTransformNode), &node, sizeof(node)) ||
+        !FFProcMemRead(parentArray + (uint64_t)idx * 4ULL, &pIdx, sizeof(pIdx))) {
+        return NO;
+    }
+
+    FFTfNodeCacheEntry *dst = &gTfNodeCache[baseSlot];
+    for (uint32_t step = 0; step < 4; ++step) {
+        FFTfNodeCacheEntry *e = &gTfNodeCache[(baseSlot + step) & (FF_TF_NODE_CACHE_CAP - 1)];
+        if (e->frameId != gTfCacheFrame) {
+            dst = e;
+            break;
+        }
+    }
+    dst->frameId = gTfCacheFrame;
+    dst->tfAccess = tfAccess;
+    dst->index = idx;
+    dst->node = node;
+    dst->parentIdx = pIdx;
+
+    *outNode = node;
+    *outParentIdx = pIdx;
+    return YES;
+}
+
 static BOOL FFReadNativeTransformWorldPos(uint64_t nativeTf,
                                           const FFGameOffsets *off,
                                           FFVec3 *outPos) {
@@ -212,20 +366,20 @@ static BOOL FFReadNativeTransformWorldPos(uint64_t nativeTf,
     int32_t index = FFProcReadS32(nativeTf + off->transformIndexOffset);
     if (!FFIsUserPtr(tfAccess) || index < 0 || index > 65536) return NO;
 
-    uint64_t matrixArray = FFProcReadU64(tfAccess + 0x18);
-    uint64_t parentArray = FFProcReadU64(tfAccess + 0x20);
-    if (!FFIsUserPtr(matrixArray) || !FFIsUserPtr(parentArray)) return NO;
+    uint64_t matrixArray = 0, parentArray = 0;
+    if (!FFTfLookupArrays(tfAccess, &matrixArray, &parentArray)) return NO;
 
     FFTransformNode node = {0};
-    if (!FFProcMemRead(matrixArray + (uint64_t)index * sizeof(FFTransformNode), &node, sizeof(node))) {
+    int32_t parentIdx = -1;
+    if (!FFTfReadCachedNode(tfAccess, matrixArray, parentArray, index, &node, &parentIdx)) {
         return NO;
     }
     FFVec3 pos = {node.pos.x, node.pos.y, node.pos.z};
-    int32_t parentIdx = FFProcReadS32(parentArray + (uint64_t)index * 4ULL);
 
     for (int depth = 0; depth < 32 && parentIdx >= 0 && parentIdx < 65536; ++depth) {
         FFTransformNode pnode = {0};
-        if (!FFProcMemRead(matrixArray + (uint64_t)parentIdx * sizeof(FFTransformNode), &pnode, sizeof(pnode))) {
+        int32_t nextParent = -1;
+        if (!FFTfReadCachedNode(tfAccess, matrixArray, parentArray, parentIdx, &pnode, &nextParent)) {
             break;
         }
         FFVec3 scaled = {pos.x * pnode.scale.x, pos.y * pnode.scale.y, pos.z * pnode.scale.z};
@@ -234,7 +388,7 @@ static BOOL FFReadNativeTransformWorldPos(uint64_t nativeTf,
         pos.y = rotated.y + pnode.pos.y;
         pos.z = rotated.z + pnode.pos.z;
 
-        parentIdx = FFProcReadS32(parentArray + (uint64_t)parentIdx * 4ULL);
+        parentIdx = nextParent;
     }
     if (!isfinite(pos.x) || !isfinite(pos.y) || !isfinite(pos.z)) return NO;
     *outPos = pos;
@@ -516,6 +670,54 @@ static void FFCollectPlayersFromHashSet(uint64_t setObj,
 static BOOL gFOVModified = NO;
 static float gOriginalFOV = 60.0f;
 
+/// Drives FOV purely through FollowCamera (`FOVOffset` + `INFAMJJMHMD` lerp) so
+/// `FollowCamera::EEPEEIINKEN` invokes `Camera::set_fieldOfView` natively on Unity's main thread
+/// without writing directly to `nativeCam`.
+static void FFApplyFollowCameraFOV(uint64_t followCam,
+                                     float liveFOV,
+                                     float targetFOV,
+                                     float fovDelta,
+                                     const FFGameOffsets *off,
+                                     BOOL allowLerpTrigger) {
+    if (!FFIsUserPtr(followCam) || !off) return;
+    if (off->followCamFOVOffset) {
+        float curDelta = FFProcReadF32(followCam + off->followCamFOVOffset);
+        if (!isfinite(curDelta) || fabsf(curDelta - fovDelta) > 0.1f) {
+            FFProcMemWrite(followCam + off->followCamFOVOffset, &fovDelta, sizeof(fovDelta));
+        }
+    }
+    if (!allowLerpTrigger || fabsf(liveFOV - targetFOV) <= 0.25f) return;
+
+    uint64_t fovLerp = off->followCamFovLerpOffset
+        ? FFProcReadU64(followCam + off->followCamFovLerpOffset) : 0;
+    if (!FFIsUserPtr(fovLerp)) return;
+
+    // speed > 0 with cur >= dest makes OOGGPENLLED clamp to destFOV and clear active=0
+    // after calling UnityEngine.Camera::set_fieldOfView(destFOV) natively.
+    if (off->fovLerpActiveOffset == 0x10 && off->fovLerpCurOffset == 0x14 &&
+        off->fovLerpDestOffset == 0x18 && off->fovLerpSpeedOffset == 0x1c) {
+        struct {
+            uint8_t active;
+            uint8_t pad[3];
+            float curFOV;
+            float destFOV;
+            float speed;
+        } lerpState = {1, {0, 0, 0}, targetFOV, targetFOV, 1.0f};
+        FFProcMemWrite(fovLerp + 0x10, &lerpState, sizeof(lerpState));
+    } else {
+        uint8_t active = 1;
+        float speed = 1.0f;
+        if (off->fovLerpCurOffset) FFProcMemWrite(fovLerp + off->fovLerpCurOffset, &targetFOV, sizeof(targetFOV));
+        if (off->fovLerpDestOffset) FFProcMemWrite(fovLerp + off->fovLerpDestOffset, &targetFOV, sizeof(targetFOV));
+        if (off->fovLerpSpeedOffset) FFProcMemWrite(fovLerp + off->fovLerpSpeedOffset, &speed, sizeof(speed));
+        if (off->fovLerpActiveOffset) FFProcMemWrite(fovLerp + off->fovLerpActiveOffset, &active, sizeof(active));
+    }
+    if (off->followCamNeedUpdateOffset) {
+        uint8_t needUpd = 1;
+        FFProcMemWrite(followCam + off->followCamNeedUpdateOffset, &needUpd, sizeof(needUpd));
+    }
+}
+
 static void FFAddUniqueCam(uint64_t *arr, int *cnt, int maxCnt, uint64_t cam) {
     if (!FFIsUserPtr(cam) || *cnt >= maxCnt) return;
     for (int i = 0; i < *cnt; ++i) {
@@ -679,10 +881,6 @@ static int FFCollectIceWalls(uint64_t matchGame,
     return found;
 }
 
-typedef struct {
-    float x, y, z, w;
-} FFQuat;
-
 static FFQuat FFLookRotationQuat(FFVec3 forward) {
     float fLen = sqrtf(forward.x * forward.x + forward.y * forward.y + forward.z * forward.z);
     if (fLen < 1e-5f) return (FFQuat){0, 0, 0, 1};
@@ -779,6 +977,134 @@ static BOOL FFWriteAimQuatIfValid(uint64_t addr, FFQuat q) {
     return FFProcMemWrite(addr, &q, sizeof(q));
 }
 
+/// Checks Unity native Renderer visibility flags (`m_Visible` + `m_SceneHandle != -1`)
+/// via `Player->AvatarManager (+0x7c0)`. Fails open (`YES`) if no valid Renderer list is bound.
+static BOOL FFCheckPlayerAvatarVisible(uint64_t playerPtr, const FFGameOffsets *off) {
+    if (!FFIsUserPtr(playerPtr) || !off || !off->playerAvatarManagerOffset) return YES;
+    uint64_t avatarMgr = FFProcReadU64(playerPtr + off->playerAvatarManagerOffset);
+    if (!FFIsUserPtr(avatarMgr)) return YES;
+
+    if (off->avatarMgrVisibleOffset && FFProcReadU8(avatarMgr + off->avatarMgrVisibleOffset) == 0) {
+        return NO;
+    }
+    if (!off->avatarMgrRendererDictOffset || !off->rendererVisibleByteOffset || !off->rendererSceneHandleOffset) {
+        return YES;
+    }
+    uint64_t renDict = FFProcReadU64(avatarMgr + off->avatarMgrRendererDictOffset);
+    if (!FFIsUserPtr(renDict)) return YES;
+
+    uint64_t entries = FFProcReadU64(renDict + 0x18);
+    int32_t count = FFProcReadS32(renDict + 0x20);
+    if (!FFIsUserPtr(entries) || count <= 0 || count > 64) return YES;
+    uint32_t arrLen = FFProcReadU32(entries + 0x18);
+    if ((uint32_t)count > arrLen) count = (int32_t)arrLen;
+    if (count > 24) count = 24;
+
+    uint8_t entryBuf[24 * 24] = {0};
+    if (!FFProcMemRead(entries + 0x20, entryBuf, (size_t)count * 24ULL)) return YES;
+
+    uint32_t minOff = (off->rendererVisibleByteOffset < off->rendererSceneHandleOffset)
+        ? off->rendererVisibleByteOffset : off->rendererSceneHandleOffset;
+    uint32_t maxEnd = (off->rendererVisibleByteOffset + 1U > off->rendererSceneHandleOffset + 4U)
+        ? (off->rendererVisibleByteOffset + 1U) : (off->rendererSceneHandleOffset + 4U);
+    uint32_t span = maxEnd - minOff;
+    if (span == 0 || span > 128) return YES;
+
+    int validRenderers = 0;
+    for (int32_t i = 0; i < count; ++i) {
+        int32_t hashCode = *(int32_t *)(entryBuf + (size_t)i * 24ULL);
+        if (hashCode < 0) continue;
+        uint64_t slotObj = *(uint64_t *)(entryBuf + (size_t)i * 24ULL + 0x10);
+        if (!FFIsUserPtr(slotObj)) continue;
+        uint64_t renObj = FFProcReadU64(slotObj + 0x10);
+        if (!FFIsUserPtr(renObj)) continue;
+        uint64_t nativeRen = FFProcReadU64(renObj + 0x10);
+        if (!FFIsUserPtr(nativeRen)) continue;
+
+        uint8_t rbuf[128] = {0};
+        if (!FFProcMemRead(nativeRen + minOff, rbuf, span)) continue;
+        int32_t sceneHandle = *(int32_t *)(rbuf + (off->rendererSceneHandleOffset - minOff));
+        if (sceneHandle < -1 || sceneHandle > 2000000) continue;
+
+        validRenderers++;
+        uint8_t visByte = rbuf[off->rendererVisibleByteOffset - minOff];
+        uint8_t visMask = off->rendererVisibleBitMask ? off->rendererVisibleBitMask : 0x10;
+        if ((visByte & visMask) != 0 && sceneHandle != -1) {
+            return YES;
+        }
+    }
+    return (validRenderers == 0);
+}
+
+static void FFReadLocalPlayerAimTriggers(uint64_t localPlayer,
+                                         const FFGameOffsets *off,
+                                         BOOL *outFiring,
+                                         BOOL *outSighting) {
+    static float sLastFireBtnTime = 0.0f;
+    static CFAbsoluteTime sFireActiveUntil = 0.0;
+    BOOL isFiring = NO;
+    BOOL isSighting = NO;
+
+    if (FFIsUserPtr(localPlayer)) {
+        if (off->playerIsFiringOffset) {
+            uint8_t fBuf[4] = {0};
+            if (FFProcMemRead(localPlayer + off->playerIsFiringOffset, fBuf, sizeof(fBuf))) {
+                if (fBuf[0] != 0 || fBuf[2] != 0) isFiring = YES;
+            }
+        }
+        if (off->playerLastFireTimeOffset) {
+            float curFireT = FFProcReadF32(localPlayer + off->playerLastFireTimeOffset);
+            CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+            if (isfinite(curFireT) && curFireT > 0.01f && fabsf(curFireT - sLastFireBtnTime) > 0.001f) {
+                sLastFireBtnTime = curFireT;
+                sFireActiveUntil = now + 0.28;
+            }
+            if (now < sFireActiveUntil) isFiring = YES;
+        }
+        uint64_t localPriPool = FFProcReadU64(localPlayer + off->playerPRIDataPoolOffset);
+        if (FFIsUserPtr(localPriPool)) {
+            int32_t sightVal = 0;
+            // Player::get_IsSighting reads PRIData key 12 (0xc); get_IsFiringFromPRI reads key 21 == 2.
+            if (FFReadPRIDataInt32(localPriPool, 12, off, &sightVal) && sightVal != 0) {
+                isSighting = YES;
+            }
+            int32_t firePriVal = 0;
+            if (!isFiring && FFReadPRIDataInt32(localPriPool, 21, off, &firePriVal) && firePriVal == 2) {
+                isFiring = YES;
+            }
+        }
+    }
+    if (outFiring) *outFiring = isFiring;
+    if (outSighting) *outSighting = isSighting;
+}
+
+/// Writes ONLY the non-shadow-checked aim lerp buffer (`CNPEIKPCKFO` +0x1c84, `m_CurrentAimRotation` +0x1c94,
+/// `AMEGBCAGNAJ` +0x1ca4), letting Free Fire's own `Player` lerp commit (`0x5c5c26c` -> `FLPPMHHLIAE`)
+/// update `+0x68c` and its shadow buffer cleanly on Unity's main thread without triggering `0x78ee6e8`.
+static BOOL FFWriteSafeAimTriple(uint64_t localPlayer, const FFGameOffsets *off, FFQuat nextQ) {
+    if (!FFIsUserPtr(localPlayer) || !off) return NO;
+    uint32_t prevOff = off->playerPrevAimRotOffset;
+    uint32_t curOff = off->playerCurrentAimRotOffset;
+    uint32_t dstOff = off->playerTargetAimRotOffset;
+    if (!curOff) return NO;
+
+    FFQuat existing = {0};
+    if (!FFProcMemRead(localPlayer + curOff, &existing, sizeof(existing))) return NO;
+    float normSq = existing.x * existing.x + existing.y * existing.y +
+                   existing.z * existing.z + existing.w * existing.w;
+    if (!isfinite(normSq) || normSq < 0.70f || normSq > 1.30f) return NO;
+
+    if (prevOff && dstOff && curOff == prevOff + 16U && dstOff == curOff + 16U) {
+        FFQuat triple[3] = {nextQ, nextQ, nextQ};
+        return FFProcMemWrite(localPlayer + prevOff, triple, sizeof(triple));
+    }
+    BOOL ok = NO;
+    if (prevOff) ok |= FFWriteAimQuatIfValid(localPlayer + prevOff, nextQ);
+    ok |= FFWriteAimQuatIfValid(localPlayer + curOff, nextQ);
+    if (dstOff) ok |= FFWriteAimQuatIfValid(localPlayer + dstOff, nextQ);
+    return ok;
+}
+
 #pragma mark - Main Frame Reader
 
 BOOL FFSceneReadFrame(const FFTargetProcessInfo *procInfo,
@@ -789,6 +1115,8 @@ BOOL FFSceneReadFrame(const FFTargetProcessInfo *procInfo,
     if (!outScene) return NO;
     memset(outScene, 0, sizeof(*outScene));
     if (!procInfo || !procInfo->unityFrameworkBase || !off || !off->valid) return NO;
+
+    FFTfBeginFrameCache();
 
     outScene->attached = YES;
     outScene->gamePID = procInfo->pid;
@@ -864,39 +1192,32 @@ BOOL FFSceneReadFrame(const FFTargetProcessInfo *procInfo,
         return YES;
     }
 
+    BOOL isFiring = NO;
+    BOOL isSighting = NO;
+    if (FFIsUserPtr(localPlayer)) {
+        FFReadLocalPlayerAimTriggers(localPlayer, off, &isFiring, &isSighting);
+    }
+
     float liveFOV = FFProcReadF32(nativeCam + off->cameraFieldOfViewOffset);
     outScene->currentFOV = liveFOV;
     if (settings && settings->wideCamEnabled) {
-        if (!gFOVModified && liveFOV >= 25.0f && liveFOV <= 95.0f) {
+        if (!gFOVModified && !isSighting && liveFOV >= 35.0f && liveFOV <= 90.0f) {
             gOriginalFOV = liveFOV;
             gFOVModified = YES;
+        } else if (!gFOVModified) {
+            gOriginalFOV = 60.0f;
+            gFOVModified = YES;
         }
-        float baseFOV = (gFOVModified && gOriginalFOV >= 35.0f && gOriginalFOV <= 90.0f) ? gOriginalFOV : 60.0f;
+        float baseFOV = (gOriginalFOV >= 35.0f && gOriginalFOV <= 90.0f) ? gOriginalFOV : 60.0f;
         float targetFOV = settings->wideCamFOV;
         if (targetFOV < 40.0f) targetFOV = 40.0f;
         if (targetFOV > 125.0f) targetFOV = 125.0f;
 
-        if (FFIsUserPtr(followCam) && off->followCamFOVOffset) {
-            float desiredDelta = targetFOV - baseFOV;
-            float curDelta = FFProcReadF32(followCam + off->followCamFOVOffset);
-            if (!isfinite(curDelta) || fabsf(curDelta - desiredDelta) > 0.2f) {
-                FFProcMemWrite(followCam + off->followCamFOVOffset, &desiredDelta, sizeof(desiredDelta));
-            }
-        }
-        if (fabsf(liveFOV - targetFOV) > 0.25f) {
-            FFProcMemWrite(nativeCam + off->cameraFieldOfViewOffset, &targetFOV, sizeof(targetFOV));
-            uint16_t dirty = 0x0101;
-            FFProcMemWrite(nativeCam + off->cameraDirtyFlagsOffset, &dirty, sizeof(dirty));
-        }
-        outScene->currentFOV = targetFOV;
+        float desiredDelta = targetFOV - baseFOV;
+        FFApplyFollowCameraFOV(followCam, liveFOV, targetFOV, desiredDelta, off, !isSighting);
+        outScene->currentFOV = isSighting ? liveFOV : targetFOV;
     } else if (gFOVModified) {
-        if (FFIsUserPtr(followCam) && off->followCamFOVOffset) {
-            float zeroDelta = 0.0f;
-            FFProcMemWrite(followCam + off->followCamFOVOffset, &zeroDelta, sizeof(zeroDelta));
-        }
-        FFProcMemWrite(nativeCam + off->cameraFieldOfViewOffset, &gOriginalFOV, sizeof(gOriginalFOV));
-        uint16_t dirty = 0x0101;
-        FFProcMemWrite(nativeCam + off->cameraDirtyFlagsOffset, &dirty, sizeof(dirty));
+        FFApplyFollowCameraFOV(followCam, liveFOV, gOriginalFOV, 0.0f, off, YES);
         gFOVModified = NO;
     }
 
@@ -958,18 +1279,37 @@ BOOL FFSceneReadFrame(const FFTargetProcessInfo *procInfo,
     uint64_t localPlayerKlass = FFIsUserPtr(localPlayer) ? FFProcReadU64(localPlayer) : 0;
     outScene->rawPlayerCount = rawCount;
 
-    // 4. Collect active Gloo Walls (IceWalls) for per-bone occlusion testing
+    // 4. Collect active Gloo Walls (IceWalls) for both Skeleton occlusion & Aimbot wall filtering
     FFIceWallOBB iceWalls[FF_MAX_ICEWALLS];
     int iceWallCount = 0;
-    if (settings && settings->showSkeleton) {
+    if (settings && (settings->showSkeleton || settings->aimEnabled)) {
         iceWallCount = FFCollectIceWalls(matchGame, off, iceWalls, FF_MAX_ICEWALLS);
     }
 
-    // 5. Build each enemy snapshot (count ALL alive enemies even behind camera + pick best aim target inside FOV)
+    // Match the exact ray origin used by Player::UpdateAiming (`MainCameraTransform.position`)
+    FFVec3 rayOrigin = camPos;
+    if (FFIsUserPtr(localPlayer) && off->playerMainCamTransformOffset) {
+        FFVec3 mainCamPos = {0};
+        uint64_t mainCamTf = FFProcReadU64(localPlayer + off->playerMainCamTransformOffset);
+        if (FFReadTransformWorldPos(mainCamTf, off, &mainCamPos) && FFV3Dist(mainCamPos, camPos) < 2.5f) {
+            rayOrigin = mainCamPos;
+        }
+    }
+
+    // 5. Build each enemy snapshot (count ALL alive enemies even behind camera + pick best visible aim target inside FOV)
+    static pid_t sAimLockPID = -1;
+    static uint64_t sLockedTargetPtr = 0;
+    if (sAimLockPID != procInfo->pid || !settings || !settings->aimEnabled) {
+        sAimLockPID = procInfo->pid;
+        sLockedTargetPtr = 0;
+    }
+
     int outCount = 0;
     int totalEnemies = 0;
     BOOL hasAimCandidate = NO;
-    float bestAimDist2D = (settings && settings->aimFovRadius >= 40.0f) ? settings->aimFovRadius : 110.0f;
+    float baseFovRadius = (settings && settings->aimFovRadius >= 40.0f) ? settings->aimFovRadius : 110.0f;
+    float bestAimScore = 1e9f;
+    uint64_t bestAimPlayer = 0;
     FFVec3 bestAimWorld = {0};
     CGPoint screenCenter = CGPointMake(screenPts.width * 0.5, screenPts.height * 0.5);
     int32_t aimBoneMode = settings ? settings->aimBone : 0;
@@ -1029,9 +1369,12 @@ BOOL FFSceneReadFrame(const FFTargetProcessInfo *procInfo,
             uint32_t visMode = FFProcReadU32(visObj + 0x18);
             engineVisible = (visMode == 1) ? (visMask != 0) : (visMask == 0xffffffffU);
         }
+        BOOL avatarVisible = FFCheckPlayerAvatarVisible(p, off);
+        BOOL playerVisible = (engineVisible && avatarVisible);
 
         // Evaluate Aimbot target bone inside FOV circle (0=Head, 1=Neck, 2=Belly/Spine)
-        if (settings && settings->aimEnabled) {
+        // Skip targets occluded by walls (native Renderer/engine visibility) or Gloo Walls (IceWall OBBs).
+        if (settings && settings->aimEnabled && playerVisible) {
             FFVec3 aimPos = headWorld;
             if (aimBoneMode == 1) {
                 FFVec3 neckPos = {0};
@@ -1048,16 +1391,30 @@ BOOL FFSceneReadFrame(const FFTargetProcessInfo *procInfo,
                     aimPos = (FFVec3){rootWorld.x, rootWorld.y + 1.05f, rootWorld.z};
                 }
             }
+
+            BOOL wallBlocked = NO;
+            for (int w = 0; w < iceWallCount; ++w) {
+                if (FFSegmentIntersectsOBB(rayOrigin, aimPos, &iceWalls[w])) {
+                    wallBlocked = YES;
+                    break;
+                }
+            }
+
             CGPoint aimScreen = CGPointZero;
             float aimW = 0;
-            if (FFProjectWorldToScreen(&viewProj, aimPos, screenPts, &aimScreen, &aimW)) {
+            if (!wallBlocked && FFProjectWorldToScreen(&viewProj, aimPos, screenPts, &aimScreen, &aimW)) {
                 float dx = (float)(aimScreen.x - screenCenter.x);
                 float dy = (float)(aimScreen.y - screenCenter.y);
                 float d2d = sqrtf(dx * dx + dy * dy);
-                if (d2d <= bestAimDist2D) {
-                    bestAimDist2D = d2d;
-                    bestAimWorld = aimPos;
-                    hasAimCandidate = YES;
+                float maxAllowed = (p == sLockedTargetPtr) ? (baseFovRadius * 1.15f) : baseFovRadius;
+                if (d2d <= maxAllowed) {
+                    float score = (p == sLockedTargetPtr) ? (d2d * 0.72f) : d2d;
+                    if (score < bestAimScore) {
+                        bestAimScore = score;
+                        bestAimWorld = aimPos;
+                        bestAimPlayer = p;
+                        hasAimCandidate = YES;
+                    }
                 }
             }
         }
@@ -1070,7 +1427,7 @@ BOOL FFSceneReadFrame(const FFTargetProcessInfo *procInfo,
         snap.maxHp = maxHP;
         snap.distanceMeters = dist;
         snap.isTeammate = sameTeam;
-        snap.engineVisible = engineVisible;
+        snap.engineVisible = playerVisible;
 
         CGPoint headPt = CGPointZero, rootPt = CGPointZero;
         float headW = 0, rootW = 0;
@@ -1110,10 +1467,10 @@ BOOL FFSceneReadFrame(const FFTargetProcessInfo *procInfo,
                 if (FFProjectWorldToScreen(&viewProj, bpos, screenPts, &bpt, &bw)) {
                     snap.bones[b].valid = YES;
                     snap.bones[b].screenPos = bpt;
-                    BOOL occluded = !engineVisible;
+                    BOOL occluded = !playerVisible;
                     if (!occluded && iceWallCount > 0) {
                         for (int w = 0; w < iceWallCount; ++w) {
-                            if (FFSegmentIntersectsOBB(camPos, bpos, &iceWalls[w])) {
+                            if (FFSegmentIntersectsOBB(rayOrigin, bpos, &iceWalls[w])) {
                                 occluded = YES;
                                 break;
                             }
@@ -1129,35 +1486,9 @@ BOOL FFSceneReadFrame(const FFTargetProcessInfo *procInfo,
     outScene->playerCount = outCount;
     outScene->totalEnemyCount = totalEnemies;
 
-    // 6. Tight Memory Aim Lock (writes LookRotation Quaternion to Player + FollowCamera when trigger matches)
+    // 6. Safe Smooth Aimbot (writes ONLY shadow-free aim lerp buffer +0x1c84/+0x1c94/+0x1ca4)
     if (settings && settings->aimEnabled && hasAimCandidate && FFIsUserPtr(localPlayer)) {
-        static float sLastFireBtnTime = 0.0f;
-        static CFAbsoluteTime sFireActiveUntil = 0.0;
-        BOOL isFiring = NO;
-        BOOL isSighting = NO;
-
-        if (off->playerIsFiringOffset) {
-            if (FFProcReadU8(localPlayer + off->playerIsFiringOffset) != 0 ||
-                FFProcReadU8(localPlayer + off->playerIsFiringOffset + 2) != 0) {
-                isFiring = YES;
-            }
-        }
-        if (off->playerLastFireTimeOffset) {
-            float curFireT = FFProcReadF32(localPlayer + off->playerLastFireTimeOffset);
-            if (isfinite(curFireT) && curFireT > 0.01f && fabsf(curFireT - sLastFireBtnTime) > 0.001f) {
-                sLastFireBtnTime = curFireT;
-                sFireActiveUntil = CFAbsoluteTimeGetCurrent() + 0.28;
-            }
-            if (CFAbsoluteTimeGetCurrent() < sFireActiveUntil) {
-                isFiring = YES;
-            }
-        }
-        uint64_t localPriPool = FFProcReadU64(localPlayer + off->playerPRIDataPoolOffset);
-        int32_t sightVal = 0;
-        if (FFReadPRIDataInt32(localPriPool, 15, off, &sightVal) && sightVal != 0) {
-            isSighting = YES;
-        }
-
+        static CFAbsoluteTime sLastAimWriteTime = 0.0;
         BOOL shouldAim = NO;
         switch (settings->aimTrigger) {
             case 0: shouldAim = YES; break;                     // Always
@@ -1167,22 +1498,50 @@ BOOL FFSceneReadFrame(const FFTargetProcessInfo *procInfo,
         }
 
         if (shouldAim) {
-            FFVec3 aimDir = {
-                bestAimWorld.x - camPos.x,
-                bestAimWorld.y - camPos.y,
-                bestAimWorld.z - camPos.z
-            };
+            sLockedTargetPtr = bestAimPlayer;
+
+            FFVec3 aimDir = FFV3Sub(bestAimWorld, rayOrigin);
             FFQuat targetQ = FFLookRotationQuat(aimDir);
-            BOOL wrote = NO;
-            if (off->playerAimRotationOffset) {
-                // Primary Player::SetAimRotation quaternion (+0x68c)
-                wrote |= FFWriteAimQuatIfValid(localPlayer + off->playerAimRotationOffset, targetQ);
+
+            CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+            float dt = (sLastAimWriteTime > 0.0) ? (float)(now - sLastAimWriteTime) : 0.016f;
+            if (!isfinite(dt) || dt < 0.004f) dt = 0.004f;
+            if (dt > 0.050f) dt = 0.050f;
+            sLastAimWriteTime = now;
+
+            FFQuat curQ = targetQ;
+            BOOL hasCurQ = NO;
+            if (off->playerAimRotationOffset &&
+                FFProcMemRead(localPlayer + off->playerAimRotationOffset, &curQ, sizeof(curQ))) {
+                float n2 = curQ.x * curQ.x + curQ.y * curQ.y + curQ.z * curQ.z + curQ.w * curQ.w;
+                if (isfinite(n2) && n2 >= 0.70f && n2 <= 1.30f) {
+                    curQ = FFQuatNormalize(curQ);
+                    hasCurQ = YES;
+                }
             }
-            if (off->playerCurrentAimRotOffset) {
-                wrote |= FFWriteAimQuatIfValid(localPlayer + off->playerCurrentAimRotOffset, targetQ);
+
+            FFQuat writeQ = targetQ;
+            if (hasCurQ) {
+                float errDeg = FFQuatAngleDeg(curQ, targetQ);
+                if (errDeg <= 0.08f) {
+                    writeQ = targetQ;
+                } else {
+                    float smoothAlpha = 1.0f - expf(-24.0f * dt);
+                    float maxStepDeg = 420.0f * dt; // Keep StartFiring angular velocity natural (deg/s cap)
+                    float capAlpha = maxStepDeg / errDeg;
+                    float alpha = fminf(smoothAlpha, capAlpha);
+                    if (alpha > 1.0f) alpha = 1.0f;
+                    writeQ = FFSlerpQuat(curQ, targetQ, alpha);
+                }
             }
-            outScene->aimLocked = wrote;
+
+            outScene->aimLocked = FFWriteSafeAimTriple(localPlayer, off, writeQ);
+        } else {
+            sLockedTargetPtr = 0;
+            sLastAimWriteTime = 0.0;
         }
+    } else {
+        sLockedTargetPtr = 0;
     }
 
     snprintf(outScene->debugReason, sizeof(outScene->debugReason), "ok(r=%d)", rawCount);

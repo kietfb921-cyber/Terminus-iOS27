@@ -69,10 +69,29 @@ void FFPopulateBaselineOffsets(FFGameOffsets *o) {
     o->playerIsVisibleFlagOffset = 0xb78;
     o->playerIsLocalFlagOffset = 0x498; // verified from Player::IsLocalPlayer()
     o->playerFollowCamOffset = 0x710;
+    o->playerMainCamTransformOffset = 0x460;
     o->playerAimRotationOffset = 0x68c; // verified from Player::SetAimRotation (STR S11..S8, [X19, #0x68c..#0x698])
+    o->playerAuxAimRotOffset = 0x6a8;
+    o->playerPrevAimRotOffset = 0x1c84;
     o->playerCurrentAimRotOffset = 0x1c94;
+    o->playerTargetAimRotOffset = 0x1ca4;
+    o->playerAimLerpTimestampOffset = 0x1d00;
+    o->playerAimLerpFlagOffset = 0x1d0d;
     o->playerIsFiringOffset = 0x5ec;
     o->playerLastFireTimeOffset = 0x19ec;
+    o->playerAvatarManagerOffset = 0x7c0;
+    o->avatarMgrRendererDictOffset = 0x120;
+    o->avatarMgrVisibleOffset = 0x239;
+    o->rendererVisibleByteOffset = 0x129;
+    o->rendererVisibleBitMask = 0x10;
+    o->rendererSceneHandleOffset = 0x168;
+    o->followCamBackOffset = 0x80;
+    o->followCamNeedUpdateOffset = 0xb1;
+    o->followCamFovLerpOffset = 0x130;
+    o->fovLerpActiveOffset = 0x10;
+    o->fovLerpCurOffset = 0x14;
+    o->fovLerpDestOffset = 0x18;
+    o->fovLerpSpeedOffset = 0x1c;
     o->followCamRotationOffset = 0x150;
 
     o->transformNodeTransformOffset = 0x10;
@@ -703,7 +722,7 @@ static NSString *FFCachePathForUUID(const uint8_t uuid[16]) {
     NSMutableString *hex = [NSMutableString stringWithCapacity:32];
     for (int i = 0; i < 16; ++i) [hex appendFormat:@"%02x", uuid[i]];
     NSString *docs = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents"];
-    return [docs stringByAppendingPathComponent:[NSString stringWithFormat:@"ff_offsets_v7_%@.plist", hex]];
+    return [docs stringByAppendingPathComponent:[NSString stringWithFormat:@"ff_offsets_v8_%@.plist", hex]];
 }
 
 static BOOL FFLoadCachedOffsets(const uint8_t uuid[16], FFGameOffsets *outOffsets) {
@@ -921,7 +940,9 @@ BOOL FFResolveDynamicOffsets(const FFTargetProcessInfo *procInfo,
         uint32_t repDataTid = FFFindTypeDef(&ctx, "GCommon", "ReplicationData");
         uint32_t tfNodeTid = FFFindTypeDef(&ctx, "GCommon", "TransformNode");
         uint32_t followCamTid = FFFindTypeDef(&ctx, "COW.GamePlay", "FollowCamera");
+        uint32_t fovLerpTid = FFFindTypeDef(&ctx, "COW.GamePlay", "INFAMJJMHMD");
         uint32_t camCtrlTid = FFFindTypeDef(&ctx, "COW.GamePlay", "CameraControllerManager");
+        uint32_t avatarMgrTid = FFFindTypeDef(&ctx, "COW.GamePlay", "AvatarManager");
         uint32_t iceWallTid = FFFindTypeDef(&ctx, "COW.GamePlay", "IceWall");
         uint32_t lvlIceWallTid = FFFindTypeDef(&ctx, "COW.GamePlay", "LevelIceWall");
 
@@ -1089,16 +1110,98 @@ BOOL FFResolveDynamicOffsets(const FFTargetProcessInfo *procInfo,
             if (f != UINT32_MAX) outOffsets->transformNodeTransformOffset = f;
         }
         if (followCamTid != UINT32_MAX) {
+            uint32_t fBack = FFFindFieldOffsetInType(&ctx, followCamTid, "BackOffset", NULL);
+            if (fBack != UINT32_MAX) outOffsets->followCamBackOffset = fBack;
             uint32_t f = FFFindFieldOffsetInType(&ctx, followCamTid, "FOVOffset", NULL);
             if (f != UINT32_MAX) outOffsets->followCamFOVOffset = f;
+            uint32_t fUpd = FFFindFieldOffsetInType(&ctx, followCamTid, "NeedUpdate", NULL);
+            if (fUpd != UINT32_MAX) outOffsets->followCamNeedUpdateOffset = fUpd;
+            uint32_t fLerp = FFFindFieldOffsetInType(&ctx, followCamTid, "HKBGBGIOIAD", NULL);
+            if (fLerp != UINT32_MAX) outOffsets->followCamFovLerpOffset = fLerp;
+        }
+        if (fovLerpTid != UINT32_MAX) {
+            uint32_t fAct = FFFindFieldOffsetInType(&ctx, fovLerpTid, "<GIHMIMMPMDH>k__BackingField", NULL);
+            if (fAct != UINT32_MAX) outOffsets->fovLerpActiveOffset = fAct;
+            uint32_t fCur = FFFindFieldOffsetInType(&ctx, fovLerpTid, "KJAFMHPIDOG", NULL);
+            if (fCur != UINT32_MAX) outOffsets->fovLerpCurOffset = fCur;
+            uint32_t fDst = FFFindFieldOffsetInType(&ctx, fovLerpTid, "KGLHHOMMBMB", NULL);
+            if (fDst != UINT32_MAX) outOffsets->fovLerpDestOffset = fDst;
+            uint32_t fSpd = FFFindFieldOffsetInType(&ctx, fovLerpTid, "NFNAGJIDDHD", NULL);
+            if (fSpd != UINT32_MAX) outOffsets->fovLerpSpeedOffset = fSpd;
         }
         if (playerTid != UINT32_MAX) {
+            uint32_t fMainCam = FFFindFieldOffsetInType(&ctx, playerTid, "MainCameraTransform", NULL);
+            if (fMainCam != UINT32_MAX) outOffsets->playerMainCamTransformOffset = fMainCam;
             uint32_t fNextFire = FFFindFieldOffsetInType(&ctx, playerTid, "NextFireActionFromAuxButton", NULL);
-            if (fNextFire != UINT32_MAX) outOffsets->playerAimRotationOffset = (fNextFire + 4U) & ~3U;
+            if (fNextFire != UINT32_MAX) {
+                outOffsets->playerAimRotationOffset = (fNextFire + 4U) & ~3U;
+                outOffsets->playerAuxAimRotOffset = outOffsets->playerAimRotationOffset + 0x1cU;
+            }
+            uint32_t fPrevAim = FFFindFieldOffsetInType(&ctx, playerTid, "CNPEIKPCKFO", NULL);
             uint32_t fCurAim = FFFindFieldOffsetInType(&ctx, playerTid, "m_CurrentAimRotation", NULL);
-            if (fCurAim != UINT32_MAX) outOffsets->playerCurrentAimRotOffset = fCurAim;
+            uint32_t fDstAim = FFFindFieldOffsetInType(&ctx, playerTid, "AMEGBCAGNAJ", NULL);
+            if (fCurAim != UINT32_MAX) {
+                outOffsets->playerCurrentAimRotOffset = fCurAim;
+                outOffsets->playerPrevAimRotOffset = (fPrevAim != UINT32_MAX) ? fPrevAim : (fCurAim - 0x10U);
+                outOffsets->playerTargetAimRotOffset = (fDstAim != UINT32_MAX) ? fDstAim : (fCurAim + 0x10U);
+            }
+            uint32_t fTs = FFFindFieldOffsetInType(&ctx, playerTid, "BIOKCGLKKMK", NULL);
+            if (fTs != UINT32_MAX) outOffsets->playerAimLerpTimestampOffset = fTs;
+            uint32_t fFlg = FFFindFieldOffsetInType(&ctx, playerTid, "OBAEKFJCADP", NULL);
+            if (fFlg != UINT32_MAX) outOffsets->playerAimLerpFlagOffset = fFlg;
+            uint32_t fAv = FFFindFieldOffsetInType(&ctx, playerTid, "OBLDMCJDNGE", NULL);
+            if (fAv != UINT32_MAX) outOffsets->playerAvatarManagerOffset = fAv;
             uint32_t fFireT = FFFindFieldOffsetInType(&ctx, playerTid, "LastFireBtnDownTime", NULL);
             if (fFireT != UINT32_MAX) outOffsets->playerLastFireTimeOffset = fFireT;
+        }
+        if (avatarMgrTid != UINT32_MAX) {
+            uint64_t setVisFn = FFFindACMethodAddr(&ctx, mr.ufBase, avatarMgrTid, "SetVisible", 2);
+            if (setVisFn) {
+                uint32_t *ins = calloc(160, sizeof(uint32_t));
+                if (ins && FFProcMemRead(setVisFn, ins, 160 * sizeof(uint32_t))) {
+                    for (int i = 0; i + 2 < 160; ++i) {
+                        uint32_t w = ins[i];
+                        // strb w*, [x19, #imm] followed soon by ldr x0, [x19, #dictOff]
+                        if ((w & 0xffc003e0U) == 0x39000260U) {
+                            uint32_t off = (w >> 10) & 0xfffU;
+                            if (off >= 0x180 && off < 0x400) outOffsets->avatarMgrVisibleOffset = off;
+                        }
+                        if (w == 0xf9400260U || (w & 0xffc003ffU) == 0xf9400260U) {
+                            uint32_t off = ((w >> 10) & 0xfffU) * 8U;
+                            if (off >= 0x100 && off < 0x1a0 && outOffsets->avatarMgrVisibleOffset) {
+                                outOffsets->avatarMgrRendererDictOffset = off;
+                                break;
+                            }
+                        }
+                    }
+                }
+                free(ins);
+            }
+        }
+        // Native UnityEngine.Renderer::get_isVisible field decoder
+        {
+            uint64_t renVisFn = FFFindICallNativeFn(&mr, "UnityEngine.Renderer::get_isVisible");
+            if (renVisFn) {
+                uint32_t ins[48] = {0};
+                if (FFProcMemRead(renVisFn, ins, sizeof(ins))) {
+                    for (int i = 0; i + 1 < 48; ++i) {
+                        // ldrb w8, [x0, #byteOff] + tbnz w8, #bit
+                        if ((ins[i] & 0xffc003e0U) == 0x39400000U && (ins[i + 1] & 0x7f000000U) == 0x37000000U) {
+                            uint32_t byteOff = (ins[i] >> 10) & 0xfffU;
+                            uint32_t bit = (ins[i + 1] >> 19) & 0x1fU;
+                            if (byteOff >= 0x80 && byteOff < 0x200 && bit < 8) {
+                                outOffsets->rendererVisibleByteOffset = byteOff;
+                                outOffsets->rendererVisibleBitMask = (uint8_t)(1U << bit);
+                            }
+                        }
+                        // ldr w8, [x0, #handleOff] + cmn w8, #1 (adds w*, w8, #1 -> 0x3100051f)
+                        if ((ins[i] & 0xffc003e0U) == 0xb9400000U && (ins[i + 1] & 0xfffffc1fU) == 0x3100041fU) {
+                            uint32_t hOff = ((ins[i] >> 10) & 0xfffU) * 4U;
+                            if (hOff >= 0x100 && hOff < 0x240) outOffsets->rendererSceneHandleOffset = hOff;
+                        }
+                    }
+                }
+            }
         }
         if (camCtrlTid != UINT32_MAX) {
             uint64_t getCam = FFFindACMethodAddr(&ctx, mr.ufBase, camCtrlTid, "get_GameCamera", 0);
