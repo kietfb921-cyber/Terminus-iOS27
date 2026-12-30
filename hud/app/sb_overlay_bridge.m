@@ -107,200 +107,15 @@ static UIWindowScene *SBActiveForegroundScene(void) {
     return fallback;
 }
 
-/// Verifies every UIKit, KVC, NSInvocation, and NSTimer pattern on the active iOS 27 runtime
-/// inside AstraHUD before pausing or touching SpringBoard.
-static BOOL SBRunLocalUIKitPreflight(CGSize *outScreenSize, NSString **outError) {
-    @try {
-        UIWindowScene *scene = SBActiveForegroundScene();
-        if (outScreenSize) {
-            if (scene) {
-                *outScreenSize = scene.screen.bounds.size;
-            } else {
-                *outScreenSize = CGSizeMake(390.0, 844.0);
-            }
-        }
-
-        UIImage *img = [UIImage imageWithData:SBBuildMinimalTransparentPNG()];
-        UIImage *sym = [UIImage systemImageNamed:@"scope"];
-        UIImageView *iv = [[UIImageView alloc] init];
-        [iv.layer setValue:@(100.0) forKeyPath:@"bounds.size.width"];
-        [iv.layer setValue:@(100.0) forKeyPath:@"bounds.size.height"];
-        [iv.layer setValue:@(50.0) forKeyPath:@"position.x"];
-        [iv.layer setValue:@(50.0) forKeyPath:@"position.y"];
-
-        UIWindow *testWin = scene ? [[UIWindow alloc] initWithWindowScene:scene] : nil;
-        if (testWin) {
-            [testWin.layer setValue:@(56.0) forKeyPath:@"bounds.size.width"];
-            [testWin.layer setValue:@(56.0) forKeyPath:@"bounds.size.height"];
-            [testWin.layer setValue:@(44.0) forKeyPath:@"position.x"];
-            [testWin.layer setValue:@(120.0) forKeyPath:@"position.y"];
-            [testWin setWindowLevel:999999.0];
-
-            UIView *card = [[UIView alloc] init];
-            [card.layer setValue:@(56.0) forKeyPath:@"bounds.size.width"];
-            [card.layer setValue:@(56.0) forKeyPath:@"bounds.size.height"];
-            [card.layer setValue:@(28.0) forKeyPath:@"position.x"];
-            [card.layer setValue:@(28.0) forKeyPath:@"position.y"];
-            [card.layer setValue:@(28.0) forKey:@"cornerRadius"];
-            [card.layer setValue:@(1.5) forKey:@"borderWidth"];
-            [card.layer setBorderColor:[UIColor.systemCyanColor colorWithAlphaComponent:0.7].CGColor];
-            [testWin addSubview:card];
-        }
-
-        UILabel *lbl = [[UILabel alloc] init];
-        UISlider *slider = [[UISlider alloc] init];
-        [slider setValue:@(50.0) forKey:@"minimumValue"];
-        [slider setValue:@(115.0) forKey:@"maximumValue"];
-        [slider setValue:@(60.0) forKey:@"value"];
-
-        uint64_t slotData = 0, slotImg = 0, slotStr = 0;
-        NSInteger sceneOri = 1;
-        float sliderOut = 0.0f;
-        const char *testCStr = "Preflight OK";
-
-        NSMutableArray *ops = [NSMutableArray new];
-        NSData *pngData = SBBuildMinimalTransparentPNG();
-        void *rawBuf = calloc(1, 512);
-        memcpy(rawBuf, pngData.bytes, pngData.length);
-        void *bufPtrVal = rawBuf;
-        NSUInteger bufLenVal = pngData.length;
-        BOOL bNo = NO;
-        NSInteger idx2 = 2, idx3 = 3;
-
-        NSInvocation *invData = [NSInvocation invocationWithMethodSignature:[NSData methodSignatureForSelector:@selector(dataWithBytesNoCopy:length:freeWhenDone:)]];
-        [invData setTarget:[NSData class]];
-        [invData setSelector:@selector(dataWithBytesNoCopy:length:freeWhenDone:)];
-        [invData setArgument:&bNo atIndex:4];
-
-        NSInvocation *invDataBindPtr = [NSInvocation invocationWithMethodSignature:[invData methodSignatureForSelector:@selector(setArgument:atIndex:)]];
-        [invDataBindPtr setTarget:invData];
-        [invDataBindPtr setSelector:@selector(setArgument:atIndex:)];
-        void *pBufPtrVal = &bufPtrVal;
-        [invDataBindPtr setArgument:&pBufPtrVal atIndex:2];
-        [invDataBindPtr setArgument:&idx2 atIndex:3];
-
-        NSInvocation *invDataBindLen = [NSInvocation invocationWithMethodSignature:[invData methodSignatureForSelector:@selector(setArgument:atIndex:)]];
-        [invDataBindLen setTarget:invData];
-        [invDataBindLen setSelector:@selector(setArgument:atIndex:)];
-        void *pBufLenVal = &bufLenVal;
-        [invDataBindLen setArgument:&pBufLenVal atIndex:2];
-        [invDataBindLen setArgument:&idx3 atIndex:3];
-
-        NSInvocation *invDataRet = [NSInvocation invocationWithMethodSignature:[invData methodSignatureForSelector:@selector(getReturnValue:)]];
-        [invDataRet setTarget:invData];
-        [invDataRet setSelector:@selector(getReturnValue:)];
-        void *pSlotData = &slotData;
-        [invDataRet setArgument:&pSlotData atIndex:2];
-
-        NSInvocation *invImg = [NSInvocation invocationWithMethodSignature:[UIImage methodSignatureForSelector:@selector(imageWithData:)]];
-        [invImg setTarget:[UIImage class]];
-        [invImg setSelector:@selector(imageWithData:)];
-        NSInvocation *invImgBind = [NSInvocation invocationWithMethodSignature:[invImg methodSignatureForSelector:@selector(setArgument:atIndex:)]];
-        [invImgBind setTarget:invImg];
-        [invImgBind setSelector:@selector(setArgument:atIndex:)];
-        [invImgBind setArgument:&pSlotData atIndex:2];
-        [invImgBind setArgument:&idx2 atIndex:3];
-        NSInvocation *invImgRet = [NSInvocation invocationWithMethodSignature:[invImg methodSignatureForSelector:@selector(getReturnValue:)]];
-        [invImgRet setTarget:invImg];
-        [invImgRet setSelector:@selector(getReturnValue:)];
-        void *pSlotImg = &slotImg;
-        [invImgRet setArgument:&pSlotImg atIndex:2];
-
-        NSInvocation *invSetImg = [NSInvocation invocationWithMethodSignature:[iv methodSignatureForSelector:@selector(setImage:)]];
-        [invSetImg setTarget:iv];
-        [invSetImg setSelector:@selector(setImage:)];
-        NSInvocation *invBindImg = [NSInvocation invocationWithMethodSignature:[invSetImg methodSignatureForSelector:@selector(setArgument:atIndex:)]];
-        [invBindImg setTarget:invSetImg];
-        [invBindImg setSelector:@selector(setArgument:atIndex:)];
-        [invBindImg setArgument:&pSlotImg atIndex:2];
-        [invBindImg setArgument:&idx2 atIndex:3];
-
-        NSInvocation *invStr = [NSInvocation invocationWithMethodSignature:[NSString methodSignatureForSelector:@selector(stringWithUTF8String:)]];
-        [invStr setTarget:[NSString class]];
-        [invStr setSelector:@selector(stringWithUTF8String:)];
-        [invStr setArgument:&testCStr atIndex:2];
-        NSInvocation *invStrRet = [NSInvocation invocationWithMethodSignature:[invStr methodSignatureForSelector:@selector(getReturnValue:)]];
-        [invStrRet setTarget:invStr];
-        [invStrRet setSelector:@selector(getReturnValue:)];
-        void *pSlotStr = &slotStr;
-        [invStrRet setArgument:&pSlotStr atIndex:2];
-
-        NSInvocation *invSetTxt = [NSInvocation invocationWithMethodSignature:[lbl methodSignatureForSelector:@selector(setText:)]];
-        [invSetTxt setTarget:lbl];
-        [invSetTxt setSelector:@selector(setText:)];
-        NSInvocation *invBindTxt = [NSInvocation invocationWithMethodSignature:[invSetTxt methodSignatureForSelector:@selector(setArgument:atIndex:)]];
-        [invBindTxt setTarget:invSetTxt];
-        [invBindTxt setSelector:@selector(setArgument:atIndex:)];
-        [invBindTxt setArgument:&pSlotStr atIndex:2];
-        [invBindTxt setArgument:&idx2 atIndex:3];
-
-        NSInvocation *invSld = [NSInvocation invocationWithMethodSignature:[slider methodSignatureForSelector:@selector(value)]];
-        [invSld setTarget:slider];
-        [invSld setSelector:@selector(value)];
-        NSInvocation *invSldRet = [NSInvocation invocationWithMethodSignature:[invSld methodSignatureForSelector:@selector(getReturnValue:)]];
-        [invSldRet setTarget:invSld];
-        [invSldRet setSelector:@selector(getReturnValue:)];
-        void *pFlt = &sliderOut;
-        [invSldRet setArgument:&pFlt atIndex:2];
-
-        [ops addObject:invDataBindPtr];
-        [ops addObject:invDataBindLen];
-        [ops addObject:invData];
-        [ops addObject:invDataRet];
-        [ops addObject:invImgBind];
-        [ops addObject:invImg];
-        [ops addObject:invImgRet];
-        [ops addObject:invBindImg];
-        [ops addObject:invSetImg];
-        [ops addObject:invStr];
-        [ops addObject:invStrRet];
-        [ops addObject:invBindTxt];
-        [ops addObject:invSetTxt];
-        [ops addObject:invSld];
-        [ops addObject:invSldRet];
-
+/// Safely reads the active window scene bounds without mutating UIKit state or spinning nested runloops.
+static void SBResolveScreenBounds(CGSize *outScreenSize) {
+    UIWindowScene *scene = SBActiveForegroundScene();
+    if (outScreenSize) {
         if (scene) {
-            NSInvocation *invOri = [NSInvocation invocationWithMethodSignature:[scene methodSignatureForSelector:@selector(interfaceOrientation)]];
-            [invOri setTarget:scene];
-            [invOri setSelector:@selector(interfaceOrientation)];
-            NSInvocation *invOriRet = [NSInvocation invocationWithMethodSignature:[invOri methodSignatureForSelector:@selector(getReturnValue:)]];
-            [invOriRet setTarget:invOri];
-            [invOriRet setSelector:@selector(getReturnValue:)];
-            void *pOri = &sceneOri;
-            [invOriRet setArgument:&pOri atIndex:2];
-            [ops addObject:invOri];
-            [ops addObject:invOriRet];
+            *outScreenSize = scene.screen.bounds.size;
+        } else {
+            *outScreenSize = CGSizeMake(390.0, 844.0);
         }
-
-        NSInvocation *masterInv = [NSInvocation invocationWithMethodSignature:[ops methodSignatureForSelector:@selector(makeObjectsPerformSelector:)]];
-        [masterInv setTarget:ops];
-        [masterInv setSelector:@selector(makeObjectsPerformSelector:)];
-        SEL invSel = @selector(invoke);
-        [masterInv setArgument:&invSel atIndex:2];
-
-        if (testWin) {
-            testWin.alpha = 0.01;
-            [testWin setHidden:NO];
-        }
-        [NSTimer scheduledTimerWithTimeInterval:0.01 invocation:masterInv repeats:NO];
-        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, false);
-        if (testWin) {
-            [testWin setHidden:YES];
-            testWin.windowScene = nil;
-        }
-
-        free(rawBuf);
-        if (!iv.image || !sym || ![lbl.text isEqualToString:@"Preflight OK"] ||
-            fabsf(sliderOut - 60.0f) > 0.5f || !img) {
-            if (outError) *outError = @"Local UIKit invocation preflight mismatch";
-            return NO;
-        }
-        return YES;
-    } @catch (NSException *ex) {
-        if (outError) {
-            *outError = [NSString stringWithFormat:@"Local UIKit preflight exception: %@ (%@)", ex.name, ex.reason];
-        }
-        return NO;
     }
 }
 
@@ -1104,7 +919,13 @@ static BOOL SBRunSetupInSpringBoard(const RCSpringBoardSessionOps *ops,
     SB_CHECK(SBAppendGetterToSlot(ops, invCls, tickOps, keepAlive, eventQueue, "count", gSB.ctrlVA + kSBCtrlEventCount, error));
     SB_CHECK(SBAppendGetterToSlot(ops, invCls, tickOps, keepAlive, eventQueue, "lastObject", gSB.ctrlVA + kSBCtrlLastEventBtn, error));
     SB_CHECK(SBAppendGetterToSlot(ops, invCls, tickOps, keepAlive, fovSlider, "value", gSB.ctrlVA + kSBCtrlSliderFOV, error));
-    SB_CHECK(SBAppendGetterToSlot(ops, invCls, tickOps, keepAlive, windowScene, "interfaceOrientation", gSB.ctrlVA + kSBCtrlDeviceOri, error));
+    uint64_t oriSel = ops->sel(ops->ctx, "interfaceOrientation");
+    if (oriSel) {
+        uint64_t canOri = 0;
+        if (ops->sendMsg(ops->ctx, windowScene, "respondsToSelector:", 1, oriSel, 0, 0, 0, &canOri, error) && (canOri & 0xff)) {
+            SB_CHECK(SBAppendGetterToSlot(ops, invCls, tickOps, keepAlive, windowScene, "interfaceOrientation", gSB.ctrlVA + kSBCtrlDeviceOri, error));
+        }
+    }
 
     uint64_t invStatMake = SBCreateInv(ops, invCls, strCls, "stringWithUTF8String:", keepAlive, error);
     uint64_t statCStrBox = SBBumpAlloc(8), statPtrVal = gSB.ctrlVA + kSBCtrlStatusCStr;
@@ -1181,22 +1002,15 @@ BOOL SBOverlayStart(FFHUDSettings *ioSettings,
         return NO;
     }
 
-    if (progress) progress(0.32f, @"Đang kiểm tra giao diện UIKit nội bộ...");
-    __block BOOL preflightOK = YES;
-    __block NSString *preflightErr = nil;
+    if (progress) progress(0.32f, @"Đang đọc kích thước màn hình...");
     __block CGSize screenSz = CGSizeZero;
     void (^mainWork)(void) = ^{
-        preflightOK = SBRunLocalUIKitPreflight(&screenSz, &preflightErr);
+        SBResolveScreenBounds(&screenSz);
     };
     if ([NSThread isMainThread]) {
         mainWork();
     } else {
         dispatch_sync(dispatch_get_main_queue(), mainWork);
-    }
-
-    if (!preflightOK) {
-        if (outError) *outError = preflightErr ?: @"UIKit preflight failed";
-        return NO;
     }
 
     memset(&gSB, 0, sizeof(gSB));
@@ -1217,12 +1031,15 @@ BOOL SBOverlayStart(FFHUDSettings *ioSettings,
     gSB.lastSyncedSettings = *ioSettings;
     gSB.hasSyncedSettings = YES;
 
-    if (progress) progress(0.38f, @"Đang gắn vào pmap của SpringBoard...");
+    if (progress) progress(0.36f, @"Đang gắn vào pmap của SpringBoard...");
     NSString *attachErr = nil;
     if (!FFProcMemAttachHandle(@[@"SpringBoard"], &gSB.target, &attachErr)) {
         if (outError) *outError = attachErr ?: @"Không attach được pmap của SpringBoard";
         return NO;
     }
+
+    if (progress) progress(0.40f, @"Đang mở phiên RemoteCall với SpringBoard...");
+    if (logger) logger(@"[SB] 0/5 Đang mở phiên RemoteCall an toàn tới SpringBoard...");
 
     FFHUDSettings snapshotSettings = *ioSettings;
     NSError *rcErr = nil;

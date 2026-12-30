@@ -2,6 +2,11 @@ import SwiftUI
 import Combine
 import UIKit
 
+struct AstraLogEntry: Identifiable {
+    let id: Int
+    let text: String
+}
+
 final class AstraHUDModel: ObservableObject {
     @Published var phase: AstraPhase = .idle
     @Published var progress: Float = 0.0
@@ -12,9 +17,10 @@ final class AstraHUDModel: ObservableObject {
     @Published var enemyCount: Int32 = 0
     @Published var liveFOV: Float = 60.0
     @Published var floatingVisible: Bool = false
-    @Published var logs: [String] = [
-        "[AstraHUD] Sẵn sàng. Nhấn \"Khởi Chạy Menu Nổi\" khi bạn muốn bật."
+    @Published var logs: [AstraLogEntry] = [
+        AstraLogEntry(id: 0, text: "[AstraHUD] Sẵn sàng. Nhấn \"Khởi Chạy Menu Nổi\" khi bạn muốn bật.")
     ]
+    @Published var logSerial: Int = 1
 
     // Default telemetry presets controlled live from the SpringBoard Floating Menu
     @Published var espEnabled: Bool = true
@@ -103,7 +109,7 @@ final class AstraHUDModel: ObservableObject {
     }
 
     func copyLogs() {
-        UIPasteboard.general.string = logs.joined(separator: "\n")
+        UIPasteboard.general.string = logs.map(\.text).joined(separator: "\n")
         appendLog("[UI] Đã sao chép toàn bộ log")
     }
 
@@ -112,7 +118,8 @@ final class AstraHUDModel: ObservableObject {
     }
 
     private func appendLog(_ line: String) {
-        logs.append(line)
+        logSerial += 1
+        logs.append(AstraLogEntry(id: logSerial, text: line))
         if logs.count > 200 {
             logs.removeFirst(logs.count - 200)
         }
@@ -362,24 +369,22 @@ struct HUDView: View {
                                 .font(.system(size: 11, design: .monospaced))
                                 .foregroundColor(.white.opacity(0.4))
                         } else {
-                            ForEach(Array(model.logs.enumerated()), id: \.offset) { idx, line in
-                                Text(line)
+                            ForEach(model.logs) { item in
+                                Text(item.text)
                                     .font(.system(size: 11, design: .monospaced))
-                                    .foregroundColor(logColor(for: line))
+                                    .foregroundColor(logColor(for: item.text))
                                     .frame(maxWidth: .infinity, alignment: .leading)
                                     .textSelection(.enabled)
-                                    .id(idx)
+                                    .id(item.id)
                             }
                         }
                     }
                     .padding(10)
                 }
                 .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.black.opacity(0.38)))
-                .onChange(of: model.logs.count) { _, count in
-                    if count > 0 {
-                        withAnimation(.easeOut(duration: 0.15)) {
-                            proxy.scrollTo(count - 1, anchor: .bottom)
-                        }
+                .onChange(of: model.logSerial) { _, _ in
+                    if let lastID = model.logs.last?.id {
+                        proxy.scrollTo(lastID, anchor: .bottom)
                     }
                 }
             }
