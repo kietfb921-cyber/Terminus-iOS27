@@ -37,6 +37,78 @@ static void HUDDrawContrastedLine(CGContextRef ctx,
     CGContextStrokePath(ctx);
 }
 
+static void HUDDrawOutlinedText(CGContextRef ctx,
+                                 NSString *text,
+                                 CGPoint centerPos,
+                                 CGFloat fontSize,
+                                 CGFloat textR,
+                                 CGFloat textG,
+                                 CGFloat textB) {
+    if (text.length == 0 || !HUDIsPointPlausible(centerPos)) return;
+
+    CTFontRef font = CTFontCreateWithName(CFSTR(".SFUI-Bold"), fontSize, NULL);
+    if (!font) {
+        font = CTFontCreateUIFontForLanguage(kCTFontUIFontSystem, fontSize, NULL);
+    }
+    if (!font) return;
+
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGFloat fgComps[4] = {textR, textG, textB, 1.0};
+    CGFloat strokeComps[4] = {0.0, 0.0, 0.0, 0.92};
+    CGColorRef fgColor = CGColorCreate(cs, fgComps);
+    CGColorRef strokeColor = CGColorCreate(cs, strokeComps);
+
+    NSDictionary *strokeAttrs = @{
+        (__bridge NSString *)kCTFontAttributeName: (__bridge id)font,
+        (__bridge NSString *)kCTForegroundColorAttributeName: (__bridge id)strokeColor,
+        (__bridge NSString *)kCTStrokeColorAttributeName: (__bridge id)strokeColor,
+        (__bridge NSString *)kCTStrokeWidthAttributeName: @(6.0),
+    };
+    NSDictionary *fgAttrs = @{
+        (__bridge NSString *)kCTFontAttributeName: (__bridge id)font,
+        (__bridge NSString *)kCTForegroundColorAttributeName: (__bridge id)fgColor,
+    };
+
+    CFAttributedStringRef strokeAttrStr = CFAttributedStringCreate(
+        kCFAllocatorDefault, (__bridge CFStringRef)text, (__bridge CFDictionaryRef)strokeAttrs);
+    CFAttributedStringRef fgAttrStr = CFAttributedStringCreate(
+        kCFAllocatorDefault, (__bridge CFStringRef)text, (__bridge CFDictionaryRef)fgAttrs);
+    if (!strokeAttrStr || !fgAttrStr) {
+        if (strokeAttrStr) CFRelease(strokeAttrStr);
+        if (fgAttrStr) CFRelease(fgAttrStr);
+        CGColorRelease(fgColor);
+        CGColorRelease(strokeColor);
+        CGColorSpaceRelease(cs);
+        CFRelease(font);
+        return;
+    }
+
+    CTLineRef strokeLine = CTLineCreateWithAttributedString(strokeAttrStr);
+    CTLineRef fgLine = CTLineCreateWithAttributedString(fgAttrStr);
+    CFRelease(strokeAttrStr);
+    CFRelease(fgAttrStr);
+    if (strokeLine && fgLine) {
+        CGFloat ascent = 0.0, descent = 0.0, leading = 0.0;
+        double lineWidth = CTLineGetTypographicBounds(fgLine, &ascent, &descent, &leading);
+        CGFloat textX = centerPos.x - (CGFloat)lineWidth * 0.5;
+        CGFloat baselineY = centerPos.y + (ascent - descent) * 0.5;
+
+        CGContextSaveGState(ctx);
+        CGContextSetTextMatrix(ctx, CGAffineTransformMakeScale(1.0, -1.0));
+        CGContextSetTextPosition(ctx, textX, baselineY);
+        CTLineDraw(strokeLine, ctx);
+        CGContextSetTextPosition(ctx, textX, baselineY);
+        CTLineDraw(fgLine, ctx);
+        CGContextRestoreGState(ctx);
+    }
+    if (strokeLine) CFRelease(strokeLine);
+    if (fgLine) CFRelease(fgLine);
+    CGColorRelease(fgColor);
+    CGColorRelease(strokeColor);
+    CGColorSpaceRelease(cs);
+    CFRelease(font);
+}
+
 static void HUDDrawRoundedPillText(CGContextRef ctx,
                                    NSString *text,
                                    CGPoint centerPos,
@@ -253,13 +325,13 @@ void HUDRendererRenderScene(HUDRenderTargetBuffer *buf,
     CGPoint topCenter = CGPointMake(logicalW * 0.5, 0.0);
     (void)logicalH;
 
-    // Top-center Enemy counter ("Enemies: N") slightly shifted downward in bright red
+    // Top-center Enemy counter ("Enemies: N") — clean large red outlined text with no card/box
     NSString *enemyHeader = [NSString stringWithFormat:@"Enemies: %d", (int)scene->playerCount];
-    HUDDrawRoundedPillText(ctx,
-                           enemyHeader,
-                           CGPointMake(logicalW * 0.5, 34.0),
-                           13.5,
-                           1.0, 0.18, 0.24);
+    HUDDrawOutlinedText(ctx,
+                        enemyHeader,
+                        CGPointMake(logicalW * 0.5, 42.0),
+                        19.0,
+                        1.0, 0.16, 0.22);
     BOOL drewAny = YES;
 
     typedef struct {

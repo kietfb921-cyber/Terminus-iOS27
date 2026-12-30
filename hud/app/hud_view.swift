@@ -138,7 +138,7 @@ final class AstraHUDModel: ObservableObject {
     }
 
     func runTestAndDump() {
-        appendLog("[UI] Chạy Test Overlay + Đọc RAM SpringBoard & FF VN...")
+        appendLog("[UI] Đang đọc RAM SpringBoard & FF VN ([RAM-DUMP])...")
         AstraHUDRunDiagnosticsAndTestOverlay()
     }
 
@@ -326,7 +326,7 @@ struct HUDView: View {
             Button {
                 model.runTestAndDump()
             } label: {
-                Label("Test Overlay & Dump RAM ([RAM-DUMP])", systemImage: "stethoscope")
+                Label("Dump RAM & Kiểm Tra Overlay ([RAM-DUMP])", systemImage: "stethoscope")
                     .font(.system(size: 12, weight: .semibold))
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 9)

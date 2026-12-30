@@ -34,7 +34,11 @@ typedef struct {
     NSString * __unsafe_unretained _Nullable resolvedSourceSummary; // internal use only
 
     // Unity C++ Engine internals
-    uint64_t cameraManagerRVA;
+    uint64_t cameraManagerRVA;          // TagManager (0xbfb8c38)
+    uint64_t cameraManagerVecRVA;       // GetCameraManager (0xbece3b0: active cameras vec)
+    uint64_t instanceIdFlagRVA;         // 0xbfb88e8
+    uint64_t instanceIdOpenHashRVA;     // 0x0bfb88e0
+    uint64_t instanceIdTreeRVA;         // 0x0bfb88d8
     uint32_t cameraWorldToCamOffset;
     uint32_t cameraProjectionOffset;
     uint32_t cameraFieldOfViewOffset;
@@ -44,6 +48,8 @@ typedef struct {
 
     // IL2CPP Global Roots
     uint64_t gameFacadeTypeInfoRVA;
+    uint64_t matchGameTypeInfoRVA;      // 0x0b9ffef0 (COW.MatchGame)
+    uint64_t baseGameTypeInfoRVA;       // 0x0b9f4378 (GCommon.BaseGame -> static+0x8 sAllEntities)
     uint32_t il2cppClassStaticFieldsOffset; // 0xb8
     uint32_t il2cppClassNameOffset;         // 0x10
 

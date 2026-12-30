@@ -120,8 +120,87 @@ static BOOL FFSegmentIntersectsOBB(FFVec3 camPos, FFVec3 targetPos, const FFIceW
 
 #pragma mark - IL2CPP Object & Transform Readers
 
+static NSString *FFReadObjClassName(uint64_t obj, const FFGameOffsets *off);
+
 static BOOL FFIsUserPtr(uint64_t p) {
     return p >= 0x100000000ULL && p < 0x0000800000000000ULL && (p & 3ULL) == 0;
+}
+
+static uint32_t FFUnityInstanceHash(int32_t instanceID) {
+    uint32_t u = (uint32_t)instanceID;
+    uint32_t w8 = (u + (u << 12)) + 0x7ed55d16U;
+    w8 = w8 ^ (w8 >> 19);
+    w8 = w8 ^ 0xc761c23cU;
+    w8 = w8 + (w8 << 5);
+    uint32_t w9 = w8 + 0xe9f8cc1dU;
+    uint32_t w10 = 0xaccf6200U + (w8 << 9);
+    w8 = w9 ^ w10;
+    w8 = (w8 + (w8 << 3)) + 0xfd7046c5U;
+    w8 = w8 ^ (w8 >> 16);
+    return w8 ^ 0xb55a4f09U;
+}
+
+static uint64_t FFResolveUnityObjectByInstanceID(const FFTargetProcessInfo *pi,
+                                                 const FFGameOffsets *off,
+                                                 int32_t instanceID) {
+    if (!pi || !pi->unityFrameworkBase || !off || instanceID == 0) return 0;
+    uint8_t flag = off->instanceIdFlagRVA ? FFProcReadU8(pi->unityFrameworkBase + off->instanceIdFlagRVA) : 0;
+    uint32_t h = FFUnityInstanceHash(instanceID);
+    uint32_t wantTag = h & 0xfffffffcU;
+
+    if (flag == 1 && off->instanceIdOpenHashRVA) {
+        uint64_t tbl = FFProcReadU64(pi->unityFrameworkBase + off->instanceIdOpenHashRVA);
+        if (!FFIsUserPtr(tbl)) return 0;
+        uint64_t buckets = FFProcReadU64(tbl);
+        uint32_t mask = FFProcReadU32(tbl + 8);
+        if (!FFIsUserPtr(buckets) || mask == 0) return 0;
+
+        uint32_t byteOff = h & mask;
+        uint32_t step = 0x10;
+        for (int probe = 0; probe < 128; ++probe) {
+            uint64_t entryAddr = buckets + byteOff;
+            uint32_t e[2] = {0};
+            if (!FFProcMemRead(entryAddr, e, sizeof(e))) break;
+            if (e[0] == wantTag && (int32_t)e[1] == instanceID) {
+                return FFProcReadU64(entryAddr + 8);
+            }
+            if ((int32_t)e[0] == -1) break;
+            byteOff = (byteOff + step) & mask;
+            step += 0x10;
+        }
+    } else if (off->instanceIdTreeRVA) {
+        uint64_t tbl = FFProcReadU64(pi->unityFrameworkBase + off->instanceIdTreeRVA);
+        if (!FFIsUserPtr(tbl)) return 0;
+        uint64_t buckets = FFProcReadU64(tbl);
+        uint32_t mask = FFProcReadU32(tbl + 8);
+        if (!FFIsUserPtr(buckets) || mask == 0) return 0;
+
+        uint32_t offUnits = h & mask;
+        uint32_t step = 8;
+        for (int probe = 0; probe < 128; ++probe) {
+            uint64_t entryAddr = buckets + (uint64_t)offUnits * 3ULL;
+            uint32_t e[3] = {0};
+            if (!FFProcMemRead(entryAddr, e, sizeof(e))) break;
+            if (e[0] == wantTag && (int32_t)e[2] == instanceID) {
+                return FFProcReadU64(entryAddr + 0x10);
+            }
+            if ((int32_t)e[0] == -1) break;
+            offUnits = (offUnits + step) & mask;
+            step += 8;
+        }
+    }
+    return 0;
+}
+
+static BOOL FFIsKlassSubclassOf(uint64_t klass, uint64_t targetCls) {
+    if (!FFIsUserPtr(klass) || !FFIsUserPtr(targetCls)) return NO;
+    if (klass == targetCls) return YES;
+    uint8_t kDepth = FFProcReadU8(klass + 0x130);
+    uint8_t tDepth = FFProcReadU8(targetCls + 0x130);
+    if (tDepth == 0 || kDepth < tDepth) return NO;
+    uint64_t th = FFProcReadU64(klass + 0xc8);
+    if (!FFIsUserPtr(th)) return NO;
+    return FFProcReadU64(th + ((uint64_t)tDepth - 1ULL) * 8ULL) == targetCls;
 }
 
 static BOOL FFReadNativeTransformWorldPos(uint64_t nativeTf,
@@ -222,31 +301,73 @@ static BOOL FFIsPlayerObject(uint64_t objPtr, const FFGameOffsets *off) {
     uint64_t klass = FFProcReadU64(objPtr);
     if (!FFIsUserPtr(klass)) return NO;
 
-    static uint64_t sPlayerKlasses[8] = {0};
-    static uint64_t sBadKlasses[16] = {0};
+    static uint64_t sPlayerRootKlass = 0;
+    static uint64_t sPlayerKlasses[24] = {0};
+    static uint64_t sBadKlasses[64] = {0};
     static int sBadNext = 0;
 
-    for (int i = 0; i < 8; ++i) {
+    for (int i = 0; i < 24; ++i) {
         if (sPlayerKlasses[i] == klass) return YES;
     }
-    for (int i = 0; i < 16; ++i) {
+    for (int i = 0; i < 64; ++i) {
         if (sBadKlasses[i] == klass) return NO;
     }
 
     uint64_t namePtr = FFProcReadU64(klass + off->il2cppClassNameOffset);
     char cname[48] = {0};
-    if (FFIsUserPtr(namePtr) && FFProcMemRead(namePtr, cname, sizeof(cname) - 1)) {
-        if (strstr(cname, "Player") != NULL) {
-            for (int i = 0; i < 8; ++i) {
-                if (sPlayerKlasses[i] == 0) {
-                    sPlayerKlasses[i] = klass;
+    if (FFIsUserPtr(namePtr)) {
+        FFProcMemRead(namePtr, cname, sizeof(cname) - 1);
+    }
+
+    if (strstr(cname, "Watching") != NULL) {
+        sBadKlasses[sBadNext & 63] = klass;
+        sBadNext++;
+        return NO;
+    }
+
+    BOOL matched = NO;
+    if (sPlayerRootKlass != 0 && FFIsKlassSubclassOf(klass, sPlayerRootKlass)) {
+        matched = YES;
+    } else if (strstr(cname, "Player") != NULL || strcmp(cname, "AFJJDJHACFN") == 0) {
+        // Walk typeHierarchy up to depth 16 to discover/verify COW.GamePlay.Player cleanly
+        uint8_t depth = FFProcReadU8(klass + 0x130);
+        uint64_t th = (depth > 0 && depth <= 16) ? FFProcReadU64(klass + 0xc8) : 0;
+        if (FFIsUserPtr(th)) {
+            for (uint8_t d = 0; d < depth; ++d) {
+                uint64_t anc = FFProcReadU64(th + (uint64_t)d * 8ULL);
+                if (!FFIsUserPtr(anc)) break;
+                if (anc == sPlayerRootKlass && sPlayerRootKlass != 0) {
+                    matched = YES;
+                    break;
+                }
+                uint64_t apName = FFProcReadU64(anc + off->il2cppClassNameOffset);
+                uint64_t apNs = FFProcReadU64(anc + off->il2cppClassNameOffset + 8);
+                char anm[24] = {0}, ans[24] = {0};
+                if (FFIsUserPtr(apName)) FFProcMemRead(apName, anm, sizeof(anm) - 1);
+                if (FFIsUserPtr(apNs)) FFProcMemRead(apNs, ans, sizeof(ans) - 1);
+                if (strcmp(anm, "Player") == 0 && strcmp(ans, "COW.GamePlay") == 0) {
+                    sPlayerRootKlass = anc;
+                    matched = YES;
                     break;
                 }
             }
-            return YES;
+        } else if (strcmp(cname, "Player") == 0 || strcmp(cname, "PlayerSocial") == 0 ||
+                   strcmp(cname, "PlayerNetwork") == 0 || strcmp(cname, "Player_TrainingHumanTarget") == 0) {
+            matched = YES;
         }
     }
-    sBadKlasses[sBadNext & 15] = klass;
+
+    if (matched) {
+        for (int i = 0; i < 24; ++i) {
+            if (sPlayerKlasses[i] == 0) {
+                sPlayerKlasses[i] = klass;
+                break;
+            }
+        }
+        return YES;
+    }
+
+    sBadKlasses[sBadNext & 63] = klass;
     sBadNext++;
     return NO;
 }
@@ -289,6 +410,7 @@ static void FFCollectPlayersFromList(uint64_t listObj,
 static void FFCollectPlayersFromDict(uint64_t dictObj,
                                      uint32_t entryStride,
                                      uint32_t valOffset,
+                                     int32_t maxScanCount,
                                      const FFGameOffsets *off,
                                      uint64_t *outArr,
                                      int *ioCount,
@@ -296,7 +418,7 @@ static void FFCollectPlayersFromDict(uint64_t dictObj,
     if (!FFIsUserPtr(dictObj) || *ioCount >= maxOut) return;
     uint64_t entries = FFProcReadU64(dictObj + 0x18);
     int32_t count = FFProcReadS32(dictObj + 0x20);
-    if (!FFIsUserPtr(entries) || count <= 0 || count > 256) return;
+    if (!FFIsUserPtr(entries) || count <= 0 || count > maxScanCount) return;
     uint32_t arrLen = FFProcReadU32(entries + 0x18);
     if ((uint32_t)count > arrLen) count = (int32_t)arrLen;
 
@@ -336,44 +458,132 @@ static void FFCollectPlayersFromDict(uint64_t dictObj,
     }
 }
 
+static void FFCollectPlayersFromHashSet(uint64_t setObj,
+                                        const FFGameOffsets *off,
+                                        uint64_t *outArr,
+                                        int *ioCount,
+                                        int maxOut) {
+    if (!FFIsUserPtr(setObj) || *ioCount >= maxOut) return;
+    uint64_t slots = FFProcReadU64(setObj + 0x18);
+    int32_t count = FFProcReadS32(setObj + 0x20);
+    int32_t lastIdx = FFProcReadS32(setObj + 0x24);
+    if (!FFIsUserPtr(slots) || count <= 0) return;
+    uint32_t cap = FFProcReadU32(slots + 0x18);
+    int32_t lim = (lastIdx > count) ? lastIdx : count;
+    if ((uint32_t)lim > cap) lim = (int32_t)cap;
+    if (lim <= 0 || lim > 512) return;
+
+    for (int32_t i = 0; i < lim && *ioCount < maxOut; ++i) {
+        uint64_t sAddr = slots + 0x20 + (uint64_t)i * 16ULL;
+        int32_t hc = FFProcReadS32(sAddr);
+        if (hc < 0) continue;
+        uint64_t val = FFProcReadU64(sAddr + 8);
+        if (!FFIsPlayerObject(val, off)) continue;
+        BOOL dup = NO;
+        for (int j = 0; j < *ioCount; ++j) {
+            if (outArr[j] == val) { dup = YES; break; }
+        }
+        if (!dup) outArr[(*ioCount)++] = val;
+    }
+}
+
 #pragma mark - Camera Resolution & FOV Control
 
 static BOOL gFOVModified = NO;
 static float gOriginalFOV = 60.0f;
 
+static void FFAddUniqueCam(uint64_t *arr, int *cnt, int maxCnt, uint64_t cam) {
+    if (!FFIsUserPtr(cam) || *cnt >= maxCnt) return;
+    for (int i = 0; i < *cnt; ++i) {
+        if (arr[i] == cam) return;
+    }
+    arr[(*cnt)++] = cam;
+}
+
+static int FFScoreNativeCamera(uint64_t cam, const FFGameOffsets *off, BOOL preferredFromCtrl) {
+    if (!FFIsUserPtr(cam)) return -1;
+    float fov = FFProcReadF32(cam + off->cameraFieldOfViewOffset);
+    if (!isfinite(fov) || fov < 15.0f || fov > 135.0f) return -1;
+
+    FFMat4 proj = {0}, w2c = {0};
+    if (!FFProcMemRead(cam + off->cameraProjectionOffset, &proj, sizeof(proj)) ||
+        !FFProcMemRead(cam + off->cameraWorldToCamOffset, &w2c, sizeof(w2c))) {
+        return -1;
+    }
+    if (!isfinite(proj.m[0]) || !isfinite(proj.m[5]) || !isfinite(proj.m[11]) || !isfinite(proj.m[15])) return -1;
+    if (fabsf(proj.m[0]) < 0.05f || fabsf(proj.m[5]) < 0.05f) return -1;
+    if (!isfinite(w2c.m[12]) || !isfinite(w2c.m[13]) || !isfinite(w2c.m[14])) return -1;
+
+    int score = 1;
+    BOOL isPersp = (fabsf(proj.m[15]) < 0.05f && fabsf(proj.m[11] + 1.0f) < 0.15f);
+    if (isPersp) score += 1000;
+    if (FFProcReadU8(cam + 0x39) == 1) score += 200; // Unity Behaviour::m_Enabled
+    if (preferredFromCtrl) score += 50;
+    if (fov >= 35.0f && fov <= 125.0f) score += 25;
+    if (fabsf(w2c.m[12]) + fabsf(w2c.m[13]) + fabsf(w2c.m[14]) > 0.01f) score += 15;
+    return score;
+}
+
 static uint64_t FFFindActiveNativeCamera(const FFTargetProcessInfo *pi,
                                          const FFGameOffsets *off,
-                                         uint64_t matchGame) {
-    // Prefer CameraControllerManager->GameCamera (managed Camera) -> m_CachedPtr (+0x10)
-    if (FFIsUserPtr(matchGame)) {
-        uint64_t camCtrl = FFProcReadU64(matchGame + off->matchGameCamControllerOffset);
-        if (FFIsUserPtr(camCtrl)) {
-            uint64_t mgdCam = FFProcReadU64(camCtrl + off->camControllerGameCameraOffset);
-            if (FFIsUserPtr(mgdCam)) {
-                uint64_t nativeCam = FFProcReadU64(mgdCam + 0x10);
-                if (FFIsUserPtr(nativeCam)) return nativeCam;
-            }
-        }
+                                         uint64_t matchGame,
+                                         uint64_t altGame) {
+    uint64_t cands[48] = {0};
+    int candCount = 0;
+
+    // 1. CameraControllerManager (both primary HAOKEMHFCMJ +0x20 and secondary KDKLNFCKKMI +0x28)
+    uint64_t games[2] = {matchGame, (altGame && altGame != matchGame) ? altGame : 0};
+    for (int gi = 0; gi < 2; ++gi) {
+        uint64_t g = games[gi];
+        if (!FFIsUserPtr(g)) continue;
+        uint64_t camCtrl = FFProcReadU64(g + off->matchGameCamControllerOffset);
+        if (!FFIsUserPtr(camCtrl)) continue;
+        uint64_t mgd1 = FFProcReadU64(camCtrl + off->camControllerGameCameraOffset);
+        uint64_t mgd2 = FFProcReadU64(camCtrl + off->camControllerGameCameraOffset + 8);
+        if (FFIsUserPtr(mgd1)) FFAddUniqueCam(cands, &candCount, 48, FFProcReadU64(mgd1 + 0x10));
+        if (FFIsUserPtr(mgd2)) FFAddUniqueCam(cands, &candCount, 48, FFProcReadU64(mgd2 + 0x10));
     }
-    // Fallback: Unity C++ g_CameraManager vector of Camera*
-    if (off->cameraManagerRVA) {
-        uint64_t mgr = FFProcReadU64(pi->unityFrameworkBase + off->cameraManagerRVA);
+    int ctrlEnd = candCount;
+
+    // 2. Unity C++ GetCameraManager() active cameras vector (0xbece3b0) + InstanceID map (0xbfb88e0/8d8)
+    if (off->cameraManagerVecRVA && pi && pi->unityFrameworkBase) {
+        uint64_t mgr = FFProcReadU64(pi->unityFrameworkBase + off->cameraManagerVecRVA);
         if (FFIsUserPtr(mgr)) {
-            uint64_t begin = FFProcReadU64(mgr);
-            uint64_t end = FFProcReadU64(mgr + 8);
-            if (FFIsUserPtr(begin) && end > begin && (end - begin) <= 256 * 8) {
-                size_t cnt = (size_t)((end - begin) / 8);
-                for (size_t i = 0; i < cnt; ++i) {
-                    uint64_t cam = FFProcReadU64(begin + i * 8);
-                    if (FFIsUserPtr(cam)) {
-                        float fov = FFProcReadF32(cam + off->cameraFieldOfViewOffset);
-                        if (fov >= 20.0f && fov <= 140.0f) return cam;
+            uint64_t vecPtrs[2] = {FFProcReadU64(mgr + 0x10), FFProcReadU64(mgr + 0x38)};
+            uint64_t vecCnts[2] = {FFProcReadU64(mgr + 0x20), FFProcReadU64(mgr + 0x48)};
+            for (int v = 0; v < 2; ++v) {
+                if (!FFIsUserPtr(vecPtrs[v]) || vecCnts[v] == 0 || vecCnts[v] > 64) continue;
+                int32_t ids[64] = {0};
+                if (FFProcMemRead(vecPtrs[v], ids, (size_t)vecCnts[v] * sizeof(int32_t))) {
+                    for (uint64_t i = 0; i < vecCnts[v]; ++i) {
+                        uint64_t cam = FFResolveUnityObjectByInstanceID(pi, off, ids[i]);
+                        FFAddUniqueCam(cands, &candCount, 48, cam);
                     }
                 }
             }
         }
     }
-    return 0;
+
+    uint64_t bestCam = 0;
+    int bestScore = -1;
+    for (int i = 0; i < candCount; ++i) {
+        int s = FFScoreNativeCamera(cands[i], off, i < ctrlEnd);
+        if (s > bestScore) {
+            bestScore = s;
+            bestCam = cands[i];
+        }
+    }
+    return bestCam;
+}
+
+static BOOL FFIsMatchGameObject(uint64_t g, uint64_t matchGameCls, const FFGameOffsets *off) {
+    if (!FFIsUserPtr(g)) return NO;
+    if (FFIsUserPtr(matchGameCls)) {
+        return FFIsKlassSubclassOf(FFProcReadU64(g), matchGameCls);
+    }
+    NSString *cn = FFReadObjClassName(g, off);
+    if ([cn containsString:@"FrontEndGame"] || [cn containsString:@"HotupdaterGame"]) return NO;
+    return [cn containsString:@"MatchGame"] || [cn containsString:@"GamePlay."];
 }
 
 #pragma mark - IceWall Collector
@@ -459,7 +669,7 @@ BOOL FFSceneReadFrame(const FFTargetProcessInfo *procInfo,
     outScene->attached = YES;
     outScene->gamePID = procInfo->pid;
 
-    // 1. Read GameFacade static_fields -> CurrentMatchGame (+0x8, or fallback CurrentGame +0x0)
+    // 1. Read GameFacade static_fields -> CurrentMatchGame (+0x8) or CurrentGame (+0x0, only if MatchGame subclass)
     uint64_t facadeClass = FFProcReadU64(procInfo->unityFrameworkBase + off->gameFacadeTypeInfoRVA);
     if (!FFIsUserPtr(facadeClass)) {
         snprintf(outScene->debugReason, sizeof(outScene->debugReason), "facade=0(%llx)", facadeClass);
@@ -470,15 +680,20 @@ BOOL FFSceneReadFrame(const FFTargetProcessInfo *procInfo,
         snprintf(outScene->debugReason, sizeof(outScene->debugReason), "sf=0(%llx)", staticFields);
         return NO;
     }
-    uint64_t matchGame = FFProcReadU64(staticFields + off->gameFacadeCurrentMatchGameOffset);
-    uint64_t matchObj = FFIsUserPtr(matchGame) ? FFProcReadU64(matchGame + off->matchGameMatchOffset) : 0;
-    if (!FFIsUserPtr(matchObj)) {
-        uint64_t altGame = FFProcReadU64(staticFields);
-        uint64_t altMatch = FFIsUserPtr(altGame) ? FFProcReadU64(altGame + off->matchGameMatchOffset) : 0;
-        if (FFIsUserPtr(altMatch)) {
-            matchGame = altGame;
-            matchObj = altMatch;
-        }
+    uint64_t matchGameCls = off->matchGameTypeInfoRVA
+        ? FFProcReadU64(procInfo->unityFrameworkBase + off->matchGameTypeInfoRVA) : 0;
+    uint64_t curMatchGame = FFProcReadU64(staticFields + off->gameFacadeCurrentMatchGameOffset);
+    uint64_t curGame = FFProcReadU64(staticFields);
+
+    uint64_t matchGame = 0;
+    uint64_t matchObj = 0;
+    if (FFIsMatchGameObject(curMatchGame, matchGameCls, off)) {
+        matchGame = curMatchGame;
+        matchObj = FFProcReadU64(matchGame + off->matchGameMatchOffset);
+    }
+    if (!FFIsUserPtr(matchObj) && FFIsMatchGameObject(curGame, matchGameCls, off)) {
+        matchGame = curGame;
+        matchObj = FFProcReadU64(matchGame + off->matchGameMatchOffset);
     }
     if (!FFIsUserPtr(matchGame) || !FFIsUserPtr(matchObj)) {
         snprintf(outScene->debugReason, sizeof(outScene->debugReason),
@@ -510,7 +725,7 @@ BOOL FFSceneReadFrame(const FFTargetProcessInfo *procInfo,
         }
     }
 
-    uint64_t nativeCam = FFFindActiveNativeCamera(procInfo, off, matchGame);
+    uint64_t nativeCam = FFFindActiveNativeCamera(procInfo, off, matchGame, curGame);
     if (!FFIsUserPtr(nativeCam)) {
         snprintf(outScene->debugReason, sizeof(outScene->debugReason), "nocam");
         return YES;
@@ -568,9 +783,7 @@ BOOL FFSceneReadFrame(const FFTargetProcessInfo *procInfo,
     };
     outScene->cameraPos = camPos;
 
-    // 3. Collect all Player instances & identify LocalPlayer
-    int32_t localTeam = FFIsUserPtr(localPlayer) ? FFProcReadS32(localPlayer + off->playerTeamIndexOffset) : -1;
-
+    // 3. Collect all Player instances across Match, MatchGame.m_ReplicationEntitis & BaseGame.sAllEntities
     uint64_t rawPlayers[FF_MAX_PLAYERS] = {0};
     int rawCount = 0;
     for (uint32_t i = 0; i < off->matchPlayerDictCount; ++i) {
@@ -578,6 +791,7 @@ BOOL FFSceneReadFrame(const FFTargetProcessInfo *procInfo,
         FFCollectPlayersFromDict(dictObj,
                                  off->matchPlayerDictEntryStrides[i],
                                  off->matchPlayerDictValueOffsets[i],
+                                 256,
                                  off,
                                  rawPlayers, &rawCount, FF_MAX_PLAYERS);
     }
@@ -585,6 +799,27 @@ BOOL FFSceneReadFrame(const FFTargetProcessInfo *procInfo,
         uint64_t listObj = FFProcReadU64(matchObj + off->matchPlayerListOffsets[i]);
         FFCollectPlayersFromList(listObj, off, rawPlayers, &rawCount, FF_MAX_PLAYERS);
     }
+    FFCollectPlayersFromHashSet(FFProcReadU64(matchObj + 0x668), off, rawPlayers, &rawCount, FF_MAX_PLAYERS);
+
+    uint64_t repEntDict = FFProcReadU64(matchGame + off->matchGameReplicationEntitiesOffset);
+    FFCollectPlayersFromDict(repEntDict, 0x18, 0x10, 4096, off, rawPlayers, &rawCount, FF_MAX_PLAYERS);
+
+    if (off->baseGameTypeInfoRVA) {
+        uint64_t bgCls = FFProcReadU64(procInfo->unityFrameworkBase + off->baseGameTypeInfoRVA);
+        uint64_t bgSF = FFIsUserPtr(bgCls) ? FFProcReadU64(bgCls + off->il2cppClassStaticFieldsOffset) : 0;
+        uint64_t sAllEnts = FFIsUserPtr(bgSF) ? FFProcReadU64(bgSF + 8) : 0;
+        FFCollectPlayersFromDict(sAllEnts, 0x18, 0x10, 4096, off, rawPlayers, &rawCount, FF_MAX_PLAYERS);
+    }
+
+    if (!FFIsUserPtr(localPlayer) && off->playerIsLocalFlagOffset) {
+        for (int i = 0; i < rawCount; ++i) {
+            if (FFIsUserPtr(rawPlayers[i]) && FFProcReadU8(rawPlayers[i] + off->playerIsLocalFlagOffset)) {
+                localPlayer = rawPlayers[i];
+                break;
+            }
+        }
+    }
+    int32_t localTeam = FFIsUserPtr(localPlayer) ? FFProcReadS32(localPlayer + off->playerTeamIndexOffset) : -1;
     outScene->rawPlayerCount = rawCount;
 
     // 4. Collect active Gloo Walls (IceWalls) for per-bone occlusion testing
@@ -608,11 +843,13 @@ BOOL FFSceneReadFrame(const FFTargetProcessInfo *procInfo,
         BOOL sameTeam = (localTeam > 0 && team == localTeam);
         if (sameTeam) continue;
 
-        int32_t curHP = 0, maxHP = 200;
+        int32_t curHP = 200, maxHP = 200;
         uint64_t priPool = FFProcReadU64(p + off->playerPRIDataPoolOffset);
-        if (!FFReadPRIDataInt32(priPool, 0, off, &curHP) || curHP <= 0) continue;
-        if (!FFReadPRIDataInt32(priPool, 1, off, &maxHP) || maxHP <= 0) maxHP = 200;
-        if (curHP > maxHP && maxHP < 500) maxHP = curHP;
+        if (FFReadPRIDataInt32(priPool, 0, off, &curHP)) {
+            if (curHP <= 0) continue;
+            if (!FFReadPRIDataInt32(priPool, 1, off, &maxHP) || maxHP <= 0) maxHP = 200;
+            if (curHP > maxHP && maxHP < 500) maxHP = curHP;
+        }
 
         // Read root & head world positions (with Component->GameObject->Transform fallback)
         FFVec3 rootWorld = {0}, headWorld = {0};
@@ -857,18 +1094,21 @@ void FFSceneDumpRAM(const FFTargetProcessInfo *procInfo,
           facadeCls, staticFields, curGame, FFReadObjClassName(curGame, off),
           curMatchGame, FFReadObjClassName(curMatchGame, off)]);
 
+    uint64_t matchGameCls = off->matchGameTypeInfoRVA
+        ? FFProcReadU64(procInfo->unityFrameworkBase + off->matchGameTypeInfoRVA) : 0;
     uint64_t cands[2] = {curMatchGame, curGame};
     uint64_t chosenMatch = 0;
     uint64_t chosenGame = 0;
     for (int ci = 0; ci < 2; ++ci) {
         uint64_t g = cands[ci];
         if (!FFIsUserPtr(g) || (ci == 1 && g == cands[0])) continue;
-        uint64_t m = FFProcReadU64(g + off->matchGameMatchOffset);
-        uint64_t cc = FFProcReadU64(g + off->matchGameCamControllerOffset);
-        uint64_t rep = FFProcReadU64(g + off->matchGameReplicationEntitiesOffset);
-        uint64_t lrep = FFProcReadU64(g + off->matchGameReplicationEntitiesOffset + 8);
-        emit([NSString stringWithFormat:@"[RAM-DUMP] GameCand[%d]=%#llx(%@) m_Match=%#llx(%@) camCtrl=%#llx(%@) rep=%#llx lrep=%#llx",
-              ci, g, FFReadObjClassName(g, off), m, FFReadObjClassName(m, off),
+        BOOL isMG = FFIsMatchGameObject(g, matchGameCls, off);
+        uint64_t m = isMG ? FFProcReadU64(g + off->matchGameMatchOffset) : 0;
+        uint64_t cc = isMG ? FFProcReadU64(g + off->matchGameCamControllerOffset) : 0;
+        uint64_t rep = isMG ? FFProcReadU64(g + off->matchGameReplicationEntitiesOffset) : 0;
+        uint64_t lrep = isMG ? FFProcReadU64(g + off->matchGameReplicationEntitiesOffset + 8) : 0;
+        emit([NSString stringWithFormat:@"[RAM-DUMP] GameCand[%d]=%#llx(%@) isMG=%d m_Match=%#llx(%@) camCtrl=%#llx(%@) rep=%#llx lrep=%#llx",
+              ci, g, FFReadObjClassName(g, off), isMG ? 1 : 0, m, FFReadObjClassName(m, off),
               cc, FFReadObjClassName(cc, off), rep, lrep]);
         if (!chosenMatch && FFIsUserPtr(m)) {
             chosenMatch = m;
@@ -879,32 +1119,57 @@ void FFSceneDumpRAM(const FFTargetProcessInfo *procInfo,
         }
     }
 
-    // Camera dump
+    // Camera dump (Controller +0x20/+0x28 + GetCameraManager vector)
     uint64_t ccPtr = FFIsUserPtr(chosenGame) ? FFProcReadU64(chosenGame + off->matchGameCamControllerOffset) : 0;
     uint64_t mgdCam = FFIsUserPtr(ccPtr) ? FFProcReadU64(ccPtr + off->camControllerGameCameraOffset) : 0;
+    uint64_t mgdCam2 = FFIsUserPtr(ccPtr) ? FFProcReadU64(ccPtr + off->camControllerGameCameraOffset + 8) : 0;
     uint64_t natCamFromCtrl = FFIsUserPtr(mgdCam) ? FFProcReadU64(mgdCam + 0x10) : 0;
+    uint64_t natCam2 = FFIsUserPtr(mgdCam2) ? FFProcReadU64(mgdCam2 + 0x10) : 0;
     float natFOV = FFIsUserPtr(natCamFromCtrl) ? FFProcReadF32(natCamFromCtrl + off->cameraFieldOfViewOffset) : -1.0f;
-    emit([NSString stringWithFormat:@"[RAM-DUMP] camCtrl=%#llx mgdCam=%#llx(%@) nativeCam(ctrl)=%#llx fov=%.1f",
-          ccPtr, mgdCam, FFReadObjClassName(mgdCam, off), natCamFromCtrl, natFOV]);
+    emit([NSString stringWithFormat:@"[RAM-DUMP] camCtrl=%#llx cam1=%#llx(%#llx) cam2=%#llx(%#llx) fov=%.1f",
+          ccPtr, natCamFromCtrl, mgdCam, natCam2, mgdCam2, natFOV]);
 
-    if (off->cameraManagerRVA) {
-        uint64_t mgr = FFProcReadU64(procInfo->unityFrameworkBase + off->cameraManagerRVA);
-        uint64_t begin = FFIsUserPtr(mgr) ? FFProcReadU64(mgr) : 0;
-        uint64_t end = FFIsUserPtr(mgr) ? FFProcReadU64(mgr + 8) : 0;
-        size_t cnt = (FFIsUserPtr(begin) && end > begin && (end - begin) <= 256 * 8)
-            ? (size_t)((end - begin) / 8) : 0;
-        emit([NSString stringWithFormat:@"[RAM-DUMP] g_CameraManager=%#llx ptr=%#llx begin=%#llx end=%#llx cnt=%zu",
-              procInfo->unityFrameworkBase + off->cameraManagerRVA, mgr, begin, end, cnt]);
-        for (size_t i = 0; i < cnt && i < 6; ++i) {
-            uint64_t c = FFProcReadU64(begin + i * 8);
-            float fov = FFIsUserPtr(c) ? FFProcReadF32(c + off->cameraFieldOfViewOffset) : -1.0f;
-            FFMat4 w2c = {0}, proj = {0};
-            if (FFIsUserPtr(c)) {
-                FFProcMemRead(c + off->cameraWorldToCamOffset, &w2c, sizeof(w2c));
-                FFProcMemRead(c + off->cameraProjectionOffset, &proj, sizeof(proj));
+    if (off->cameraManagerVecRVA) {
+        uint64_t mgr = FFProcReadU64(procInfo->unityFrameworkBase + off->cameraManagerVecRVA);
+        uint64_t buf1 = FFIsUserPtr(mgr) ? FFProcReadU64(mgr + 0x10) : 0;
+        uint64_t cnt1 = FFIsUserPtr(mgr) ? FFProcReadU64(mgr + 0x20) : 0;
+        uint64_t buf2 = FFIsUserPtr(mgr) ? FFProcReadU64(mgr + 0x38) : 0;
+        uint64_t cnt2 = FFIsUserPtr(mgr) ? FFProcReadU64(mgr + 0x48) : 0;
+        emit([NSString stringWithFormat:@"[RAM-DUMP] CamVec(%#llx)=%#llx v1=(%#llx,%llu) v2=(%#llx,%llu)",
+              off->cameraManagerVecRVA, mgr, buf1, cnt1, buf2, cnt2]);
+        for (int v = 0; v < 2; ++v) {
+            uint64_t b = (v == 0) ? buf1 : buf2;
+            uint64_t c = (v == 0) ? cnt1 : cnt2;
+            if (!FFIsUserPtr(b) || c == 0 || c > 32) continue;
+            int32_t ids[32] = {0};
+            if (FFProcMemRead(b, ids, (size_t)c * sizeof(int32_t))) {
+                for (uint64_t i = 0; i < c && i < 8; ++i) {
+                    uint64_t cam = FFResolveUnityObjectByInstanceID(procInfo, off, ids[i]);
+                    float fov = FFIsUserPtr(cam) ? FFProcReadF32(cam + off->cameraFieldOfViewOffset) : -1.0f;
+                    FFMat4 w2c = {0}, proj = {0};
+                    uint8_t en = FFIsUserPtr(cam) ? FFProcReadU8(cam + 0x39) : 0;
+                    if (FFIsUserPtr(cam)) {
+                        FFProcMemRead(cam + off->cameraWorldToCamOffset, &w2c, sizeof(w2c));
+                        FFProcMemRead(cam + off->cameraProjectionOffset, &proj, sizeof(proj));
+                    }
+                    emit([NSString stringWithFormat:@"[RAM-DUMP]   vec%d[%llu] id=%d cam=%#llx en=%u fov=%.1f p0=%.2f p11=%.2f p15=%.2f t=(%.1f,%.1f,%.1f)",
+                          v, i, ids[i], cam, en, fov, proj.m[0], proj.m[11], proj.m[15], w2c.m[12], w2c.m[13], w2c.m[14]]);
+                }
             }
-            emit([NSString stringWithFormat:@"[RAM-DUMP]   cam[%zu]=%#llx fov=%.1f proj0=%.3f w2c15=%.2f",
-                  i, c, fov, proj.m[0], w2c.m[15]]);
+        }
+    }
+
+    if (off->baseGameTypeInfoRVA) {
+        uint64_t bgCls = FFProcReadU64(procInfo->unityFrameworkBase + off->baseGameTypeInfoRVA);
+        uint64_t bgSF = FFIsUserPtr(bgCls) ? FFProcReadU64(bgCls + off->il2cppClassStaticFieldsOffset) : 0;
+        uint64_t sAllEnts = FFIsUserPtr(bgSF) ? FFProcReadU64(bgSF + 8) : 0;
+        uint64_t ents[FF_MAX_PLAYERS] = {0};
+        int ec = 0;
+        FFCollectPlayersFromDict(sAllEnts, 0x18, 0x10, 4096, off, ents, &ec, FF_MAX_PLAYERS);
+        int32_t totalAll = FFIsUserPtr(sAllEnts) ? FFProcReadS32(sAllEnts + 0x20) : -1;
+        emit([NSString stringWithFormat:@"[RAM-DUMP] BaseGame.sAllEntities=%#llx total=%d players=%d", sAllEnts, totalAll, ec]);
+        for (int i = 0; i < ec && i < 6; ++i) {
+            emit([NSString stringWithFormat:@"[RAM-DUMP]   allP[%d] %@", i, FFSummarizeEntity(ents[i], off)]);
         }
     }
 
