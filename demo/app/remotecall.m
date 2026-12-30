@@ -1066,6 +1066,10 @@ typedef struct {
     // instead of two.
     rc_exception_message pending;
     BOOL havePending;
+    BOOL lastCallFaulted;
+    uint32_t lastFaultExc;
+    uint64_t lastFaultPC;
+    uint64_t lastFaultAddr;
 } rc_session;
 
 static BOOL rc_wait_exception(mach_port_t port, rc_exception_message *exc,
@@ -1230,7 +1234,14 @@ static uint64_t rc_session_call_core(rc_session *s, uint64_t fn,
     s->pending = exc2;
     s->havePending = YES;
     uint64_t ret = exc2.threadState.__x[0];
-    BOOL clean = ((exc2.threadState.__pc & 0xFFFFFFFFFFULL) == RC_FAKE_LR);
+    BOOL clean = (exc2.exception == EXC_BAD_ACCESS) &&
+                 ((exc2.threadState.__pc & 0xFFFFFFFFFFULL) == RC_FAKE_LR);
+    if (!clean) {
+        s->lastCallFaulted = YES;
+        s->lastFaultExc = exc2.exception;
+        s->lastFaultPC = exc2.threadState.__pc;
+        s->lastFaultAddr = exc2.codeSecond;
+    }
     NSLog(@"[rc] call: fn=%#llx ret=%#llx pc=%#llx%s", pc, ret,
           exc2.threadState.__pc, clean ? "" : " (unexpected fault)");
     return ret;
@@ -1827,15 +1838,22 @@ static BOOL RCLegacyOpsSendMsg(void *raw, uint64_t receiver, const char *selecto
                                uint64_t a2, uint64_t a3, uint64_t *result,
                                NSError **error) {
     RCLegacyCustomCtx *ctx = raw;
-    if (!ctx || !ctx->session || !ctx->session->havePending || argCount > 4) {
+    if (!ctx || !ctx->session || !ctx->session->havePending ||
+        ctx->session->lastCallFaulted || argCount > 4) {
         if (error) *error = [NSError errorWithDomain:@"ASTRA.RC" code:11
                                             userInfo:@{NSLocalizedDescriptionKey: @"Invalid Legacy RemoteCall state"}];
         return NO;
     }
     uint64_t r = rc_msg(ctx->session, receiver, selector, (int)argCount, a0, a1, a2, a3);
-    if (!ctx->session->havePending) {
-        if (error) *error = [NSError errorWithDomain:@"ASTRA.RC" code:12
-                                            userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"Legacy msg %s aborted session", selector]}];
+    if (!ctx->session->havePending || ctx->session->lastCallFaulted) {
+        if (error) {
+            NSString *msg = ctx->session->lastCallFaulted
+                ? [NSString stringWithFormat:@"SpringBoard fault at msg %s (exc=%u pc=0x%llx addr=0x%llx)",
+                   selector, ctx->session->lastFaultExc, ctx->session->lastFaultPC, ctx->session->lastFaultAddr]
+                : [NSString stringWithFormat:@"Legacy msg %s aborted session", selector];
+            *error = [NSError errorWithDomain:@"ASTRA.RC" code:12
+                                     userInfo:@{NSLocalizedDescriptionKey: msg}];
+        }
         return NO;
     }
     if (result) *result = r;
@@ -1846,15 +1864,22 @@ static BOOL RCLegacyOpsCallFn(void *raw, uint64_t localFnAddr,
                               unsigned argCount, const uint64_t *args,
                               uint64_t *result, NSError **error) {
     RCLegacyCustomCtx *ctx = raw;
-    if (!ctx || !ctx->session || !ctx->session->havePending || !localFnAddr || argCount > 8) {
+    if (!ctx || !ctx->session || !ctx->session->havePending ||
+        ctx->session->lastCallFaulted || !localFnAddr || argCount > 8) {
         if (error) *error = [NSError errorWithDomain:@"ASTRA.RC" code:13
                                             userInfo:@{NSLocalizedDescriptionKey: @"Invalid Legacy call state"}];
         return NO;
     }
     uint64_t r = rc_session_call(ctx->session, localFnAddr, args, (int)argCount, 8000);
-    if (!ctx->session->havePending) {
-        if (error) *error = [NSError errorWithDomain:@"ASTRA.RC" code:14
-                                            userInfo:@{NSLocalizedDescriptionKey: @"Legacy function call aborted session"}];
+    if (!ctx->session->havePending || ctx->session->lastCallFaulted) {
+        if (error) {
+            NSString *msg = ctx->session->lastCallFaulted
+                ? [NSString stringWithFormat:@"SpringBoard fault at fn=0x%llx (exc=%u pc=0x%llx addr=0x%llx)",
+                   localFnAddr, ctx->session->lastFaultExc, ctx->session->lastFaultPC, ctx->session->lastFaultAddr]
+                : @"Legacy function call aborted session";
+            *error = [NSError errorWithDomain:@"ASTRA.RC" code:14
+                                     userInfo:@{NSLocalizedDescriptionKey: msg}];
+        }
         return NO;
     }
     if (result) *result = r;
@@ -1864,19 +1889,21 @@ static BOOL RCLegacyOpsCallFn(void *raw, uint64_t localFnAddr,
 static BOOL RCLegacyOpsPhasePause(void *raw, NSString *label, NSError **error) {
     (void)label;
     RCLegacyCustomCtx *ctx = raw;
-    if (!ctx || !ctx->session || !ctx->session->havePending) return YES;
+    if (!ctx || !ctx->session || !ctx->session->havePending || ctx->session->lastCallFaulted) {
+        return NO;
+    }
 
     if (krw_uses_socket_carrier() && ctx->difftimeFn && ctx->runLoopFn && ctx->runLoopMode) {
         uint64_t diffArgs[2] = {1, 0};
         rc_session_call(ctx->session, ctx->difftimeFn, diffArgs, 2, 8000);
-        if (!ctx->session->havePending) {
+        if (!ctx->session->havePending || ctx->session->lastCallFaulted) {
             if (error) *error = [NSError errorWithDomain:@"ASTRA.RC" code:15
                                                 userInfo:@{NSLocalizedDescriptionKey: @"Legacy pause difftime failed"}];
             return NO;
         }
         uint64_t rlArgs[2] = {ctx->runLoopMode, 0};
         rc_session_call(ctx->session, ctx->runLoopFn, rlArgs, 2, 8000);
-        if (!ctx->session->havePending) {
+        if (!ctx->session->havePending || ctx->session->lastCallFaulted) {
             if (error) *error = [NSError errorWithDomain:@"ASTRA.RC" code:16
                                                 userInfo:@{NSLocalizedDescriptionKey: @"Legacy runloop pause failed"}];
             return NO;
@@ -1957,6 +1984,7 @@ int rc_run_custom_session(RCSpringBoardSessionBlock setupBlock, NSError **error)
     };
 
     BOOL ok = setupBlock(&ops, error);
+    if (s.lastCallFaulted) ok = NO;
 
     if (s.exPort) {
         if (s.havePending) rc_session_stop(&s, 8000);

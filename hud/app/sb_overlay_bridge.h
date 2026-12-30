@@ -34,6 +34,7 @@ typedef struct {
 /// Initializes SpringBoard windows (overlay canvas, 56x56 floating orb icon, frosted menu)
 /// in a single safe parked RemoteCall session (works on both 39-bit Legacy and 42-bit Duo).
 BOOL SBOverlayStart(FFHUDSettings *ioSettings,
+                    void (^ _Nullable progress)(float pct, NSString *stage),
                     void (^ _Nullable logger)(NSString *line),
                     NSString * _Nullable * _Nullable outError);
 

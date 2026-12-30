@@ -88,6 +88,7 @@ static void AstraEmitLog(NSString *line) {
 }
 
 static void AstraEmitStatus(AstraPhase phase,
+                            float progress,
                             NSString *status,
                             BOOL inMatch,
                             int32_t enemies,
@@ -96,7 +97,7 @@ static void AstraEmitStatus(AstraPhase phase,
     AstraStatusCallback cb = gOnStatus;
     if (cb) {
         dispatch_async(dispatch_get_main_queue(), ^{
-            cb(phase, status, inMatch, enemies, liveFOV, offsetSource);
+            cb(phase, progress, status, inMatch, enemies, liveFOV, offsetSource);
         });
     }
 }
@@ -332,7 +333,7 @@ static void AstraProcessOneTick(void) {
         NSString *offMode = gHasValidOffsets
             ? (gGameOffsets.resolvedSourceSummary ?: (gGameOffsets.fromDynamicResolver ? @"Động" : @"Baseline"))
             : @"Chưa dò";
-        AstraEmitStatus(AstraPhaseRunning, statusMsg, sLastInMatch, sLastEnemies, sLastFOV, offMode);
+        AstraEmitStatus(AstraPhaseRunning, 1.0f, statusMsg, sLastInMatch, sLastEnemies, sLastFOV, offMode);
     }
 }
 
@@ -358,11 +359,11 @@ void AstraHUDLaunch(AstraHUDConfig initialConfig,
             gPaused = NO;
             SBOverlaySetActive(YES);
             AstraStartAudioKeepalive();
-            AstraEmitStatus(AstraPhaseRunning, @"Menu nổi đã hiển thị lại", NO, 0, gSettings.wideCamFOV, @"Sẵn sàng");
+            AstraEmitStatus(AstraPhaseRunning, 1.0f, @"Menu nổi đã hiển thị lại", NO, 0, gSettings.wideCamFOV, @"Sẵn sàng");
             return;
         }
 
-        AstraEmitStatus(AstraPhaseInitializing, @"Đang khởi tạo KRW & giải mã pmap...", NO, 0, gSettings.wideCamFOV, @"Đang chờ");
+        AstraEmitStatus(AstraPhaseInitializing, 0.06f, @"Đang khởi tạo KRW...", NO, 0, gSettings.wideCamFOV, @"Đang chờ");
 
         if (!gKRWReady) {
             AstraEmitLog(@"[KRW] Bắt đầu khởi tạo kernel R/W...");
@@ -372,40 +373,52 @@ void AstraHUDLaunch(AstraHUDConfig initialConfig,
             if (kr != KRWStatusOK || !krw_is_ready()) {
                 NSString *err = krw_last_error() ?: @"krw_init thất bại";
                 AstraEmitLog([NSString stringWithFormat:@"[KRW] Lỗi: %@", err]);
-                AstraEmitStatus(AstraPhaseFailed, err, NO, 0, gSettings.wideCamFOV, @"Lỗi KRW");
+                AstraEmitStatus(AstraPhaseFailed, 0.0f, err, NO, 0, gSettings.wideCamFOV, @"Lỗi KRW");
                 return;
             }
             gKRWReady = YES;
             AstraEmitLog(@"[KRW] Khởi tạo thành công");
         }
 
+        AstraEmitStatus(AstraPhaseInitializing, 0.18f, @"Đang giải mã Kernel Layout & KASLR...", NO, 0, gSettings.wideCamFOV, @"Đang chờ");
         NSString *targetErr = nil;
         if (!RCDemoResolveTarget(&targetErr)) {
             NSString *msg = targetErr ?: @"Không resolve được kernel target";
             AstraEmitLog([NSString stringWithFormat:@"[Target] Lỗi: %@", msg]);
-            AstraEmitStatus(AstraPhaseFailed, msg, NO, 0, gSettings.wideCamFOV, @"Lỗi Layout");
+            if (krw_is_ready()) krw_deinit();
+            gKRWReady = NO;
+            AstraEmitStatus(AstraPhaseFailed, 0.0f, msg, NO, 0, gSettings.wideCamFOV, @"Lỗi Layout");
             return;
         }
         AstraEmitLog([NSString stringWithFormat:@"[Target] %@", AstraHUDDeviceLabel()]);
 
+        AstraEmitStatus(AstraPhaseInitializing, 0.26f, @"Đang xác thực page-table (PMAP)...", NO, 0, gSettings.wideCamFOV, @"Đang chờ");
         NSString *pmErr = nil;
         if (!FFProcMemInit(&pmErr)) {
             NSString *msg = pmErr ?: @"FFProcMemInit thất bại";
             AstraEmitLog([NSString stringWithFormat:@"[PMAP] Lỗi: %@", msg]);
-            AstraEmitStatus(AstraPhaseFailed, msg, NO, 0, gSettings.wideCamFOV, @"Lỗi PMAP");
+            if (krw_is_ready()) krw_deinit();
+            gKRWReady = NO;
+            AstraEmitStatus(AstraPhaseFailed, 0.0f, msg, NO, 0, gSettings.wideCamFOV, @"Lỗi PMAP");
             return;
         }
         AstraEmitLog(@"[PMAP] Đã xác thực page-table & aperture");
 
-        AstraEmitStatus(AstraPhasePreparingSB, @"Đang tạo Icon Nổi & Menu trên SpringBoard...", NO, 0, gSettings.wideCamFOV, @"Chờ Game");
+        AstraEmitStatus(AstraPhasePreparingSB, 0.32f, @"Đang chuẩn bị Icon Nổi & Menu trên SpringBoard...", NO, 0, gSettings.wideCamFOV, @"Chờ Game");
 
         NSString *sbErr = nil;
-        if (!SBOverlayStart(&gSettings, ^(NSString *line) {
+        if (!SBOverlayStart(&gSettings, ^(float pct, NSString *stage) {
+            AstraEmitStatus(AstraPhasePreparingSB, pct, stage, NO, 0, gSettings.wideCamFOV, @"Chờ Game");
+        }, ^(NSString *line) {
             AstraEmitLog(line);
         }, &sbErr)) {
             NSString *msg = sbErr ?: @"Không tạo được overlay trên SpringBoard";
             AstraEmitLog([NSString stringWithFormat:@"[SB] Lỗi: %@", msg]);
-            AstraEmitStatus(AstraPhaseFailed, msg, NO, 0, gSettings.wideCamFOV, @"Lỗi SpringBoard");
+            FFProcMemInvalidateTarget();
+            if (krw_is_ready()) krw_deinit();
+            gKRWReady = NO;
+            AstraEmitLog(@"[KRW] Đã đóng phiên sạch sau khi dừng khởi chạy");
+            AstraEmitStatus(AstraPhaseFailed, 0.0f, msg, NO, 0, gSettings.wideCamFOV, @"Lỗi SpringBoard");
             return;
         }
 
@@ -417,7 +430,7 @@ void AstraHUDLaunch(AstraHUDConfig initialConfig,
         gLoopCounter = 0;
         gLastGamePollTick = 0;
 
-        AstraEmitStatus(AstraPhaseRunning, @"Icon nổi đã bật • Vào Free Fire VN để sử dụng", NO, 0, gSettings.wideCamFOV, @"Chờ Game");
+        AstraEmitStatus(AstraPhaseRunning, 1.0f, @"Icon nổi đã bật • Vào Free Fire VN để sử dụng", NO, 0, gSettings.wideCamFOV, @"Chờ Game");
 
         if (gTickTimer) {
             dispatch_source_cancel(gTickTimer);
@@ -450,11 +463,11 @@ void AstraHUDSetFloatingVisible(BOOL visible) {
         SBOverlaySetActive(visible);
         if (visible) {
             AstraStartAudioKeepalive();
-            AstraEmitStatus(AstraPhaseRunning, @"Menu nổi đã bật", NO, 0, gSettings.wideCamFOV, @"Sẵn sàng");
+            AstraEmitStatus(AstraPhaseRunning, 1.0f, @"Menu nổi đã bật", NO, 0, gSettings.wideCamFOV, @"Sẵn sàng");
         } else {
             SBOverlayPushPNGFrame(nil);
             gLastFrameBlank = YES;
-            AstraEmitStatus(AstraPhasePaused, @"Đã ẩn menu nổi", NO, 0, gSettings.wideCamFOV, @"Tạm ẩn");
+            AstraEmitStatus(AstraPhasePaused, 1.0f, @"Đã ẩn menu nổi", NO, 0, gSettings.wideCamFOV, @"Tạm ẩn");
         }
     });
 }
@@ -477,7 +490,7 @@ void AstraHUDShutdown(void) {
         krw_deinit();
     }
     gKRWReady = NO;
-    AstraEmitStatus(AstraPhaseIdle, @"Đã dừng an toàn", NO, 0, gSettings.wideCamFOV, @"Chưa chạy");
+    AstraEmitStatus(AstraPhaseIdle, 0.0f, @"Đã dừng an toàn", NO, 0, gSettings.wideCamFOV, @"Chưa chạy");
 }
 
 void AstraHUDTriggerRespring(void (^onDone)(BOOL ok, NSString *message)) {

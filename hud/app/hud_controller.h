@@ -26,6 +26,7 @@ typedef NS_ENUM(NSInteger, AstraPhase) {
 };
 
 typedef void (^AstraStatusCallback)(AstraPhase phase,
+                                    float progress,
                                     NSString *status,
                                     BOOL inMatch,
                                     int32_t enemyCount,

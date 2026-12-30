@@ -4,14 +4,17 @@ import UIKit
 
 final class AstraHUDModel: ObservableObject {
     @Published var phase: AstraPhase = .idle
-    @Published var statusText: String = "Đang chuẩn bị khởi chạy..."
-    @Published var deviceLabel: String = "Đang dò Kernel iOS 27..."
+    @Published var progress: Float = 0.0
+    @Published var statusText: String = "Sẵn sàng • Nhấn Khởi Chạy Menu Nổi để bắt đầu"
+    @Published var deviceLabel: String = "Chờ khởi tạo KRW"
     @Published var offsetSource: String = "Động (Metadata Live)"
     @Published var inMatch: Bool = false
     @Published var enemyCount: Int32 = 0
     @Published var liveFOV: Float = 60.0
-    @Published var floatingVisible: Bool = true
-    @Published var logs: [String] = []
+    @Published var floatingVisible: Bool = false
+    @Published var logs: [String] = [
+        "[AstraHUD] Sẵn sàng. Nhấn \"Khởi Chạy Menu Nổi\" khi bạn muốn bật."
+    ]
 
     // Default telemetry presets controlled live from the SpringBoard Floating Menu
     @Published var espEnabled: Bool = true
@@ -23,8 +26,6 @@ final class AstraHUDModel: ObservableObject {
     @Published var showSkeleton: Bool = true
     @Published var wideCamEnabled: Bool = false
     @Published var wideCamFOV: Double = 60.0
-
-    private var didAutoLaunch = false
 
     func makeConfig() -> AstraHUDConfig {
         AstraHUDConfig(
@@ -40,22 +41,17 @@ final class AstraHUDModel: ObservableObject {
         )
     }
 
-    func autoStartIfNeeded() {
-        guard !didAutoLaunch else { return }
-        didAutoLaunch = true
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
-            self?.launchHUD()
-        }
-    }
-
     func launchHUD() {
+        guard phase != .initializing && phase != .preparingSB else { return }
         floatingVisible = true
-        appendLog("[UI] Đang khởi chạy Icon Nổi & Menu...")
+        progress = 0.04
+        appendLog("[UI] Bắt đầu khởi chạy Icon Nổi & Menu...")
         AstraHUDLaunch(
             makeConfig(),
-            { [weak self] phase, status, inMatch, enemies, liveFOV, offSrc in
+            { [weak self] phase, progress, status, inMatch, enemies, liveFOV, offSrc in
                 guard let self = self else { return }
                 self.phase = phase
+                self.progress = progress
                 self.statusText = status
                 self.inMatch = inMatch
                 self.enemyCount = enemies
@@ -91,6 +87,7 @@ final class AstraHUDModel: ObservableObject {
     func shutdownSafely() {
         AstraHUDShutdown()
         phase = .idle
+        progress = 0.0
         floatingVisible = false
         statusText = "Đã tắt sạch • Sẵn sàng khởi chạy lại"
         appendLog("[UI] Đã tắt menu nổi và giải phóng KRW an toàn")
@@ -163,7 +160,6 @@ struct HUDView: View {
             withAnimation(.easeInOut(duration: 2.2).repeatForever(autoreverses: true)) {
                 pulse = true
             }
-            model.autoStartIfNeeded()
         }
     }
 
@@ -217,6 +213,11 @@ struct HUDView: View {
                         .font(.system(size: 15, weight: .bold, design: .rounded))
                     Spacer()
                     if model.phase == .initializing || model.phase == .preparingSB {
+                        Text("\(Int((model.progress * 100).rounded()))%")
+                            .font(.system(size: 13, weight: .bold, design: .monospaced))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(Capsule().fill(.white.opacity(0.20)))
                         ProgressView().tint(.white)
                     } else {
                         Image(systemName: "chevron.right")
@@ -279,7 +280,14 @@ struct HUDView: View {
                     .foregroundColor(.white)
                     .lineLimit(2)
                 Spacer()
-                if model.inMatch {
+                if model.phase == .initializing || model.phase == .preparingSB {
+                    Text("\(Int((model.progress * 100).rounded()))%")
+                        .font(.system(size: 11, weight: .bold, design: .monospaced))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Capsule().fill(Color.cyan.opacity(0.24)))
+                        .foregroundColor(.cyan)
+                } else if model.inMatch {
                     Text("\(model.enemyCount) Địch")
                         .font(.system(size: 11, weight: .bold))
                         .padding(.horizontal, 8)
@@ -287,6 +295,13 @@ struct HUDView: View {
                         .background(Capsule().fill(Color.green.opacity(0.25)))
                         .foregroundColor(.green)
                 }
+            }
+
+            if model.phase == .initializing || model.phase == .preparingSB {
+                ProgressView(value: Double(model.progress), total: 1.0)
+                    .progressViewStyle(.linear)
+                    .tint(Color(red: 0.20, green: 0.88, blue: 1.0))
+                    .animation(.easeOut(duration: 0.2), value: model.progress)
             }
 
             Divider().overlay(.white.opacity(0.08))
@@ -394,10 +409,11 @@ struct HUDView: View {
     }
 
     private var primaryButtonTitle: String {
+        let pct = Int((model.progress * 100).rounded())
         switch model.phase {
         case .idle, .failed: return "Khởi Chạy Menu Nổi"
-        case .initializing: return "Đang khởi tạo KRW..."
-        case .preparingSB: return "Đang gắn Icon Nổi..."
+        case .initializing: return "Đang khởi tạo KRW... \(pct)%"
+        case .preparingSB: return "Đang gắn Icon Nổi... \(pct)%"
         case .running: return model.floatingVisible ? "Menu Nổi Đang Bật • Nhấn Để Ẩn" : "Đang Tạm Ẩn • Nhấn Để Hiện"
         case .paused: return "Hiện Lại Menu Nổi"
         @unknown default: return "Khởi Chạy Menu Nổi"
