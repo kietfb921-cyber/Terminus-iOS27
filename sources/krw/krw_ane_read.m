@@ -5,11 +5,11 @@
 #import <unistd.h>
 
 static const NSUInteger kHostVMInfo64PrimeCalls = 16;
+static const mach_msg_type_number_t kKRWHostVMInfo64Count = 0x68;
+static const size_t kKRWHostVMInfo64Bytes = 0x1a0;
 
-_Static_assert(sizeof(vm_statistics64_data_t) == 0x1a0,
-               "24B156 HOST_VM_INFO64 layout changed");
-_Static_assert(HOST_VM_INFO64_COUNT == 0x68,
-               "24B156 HOST_VM_INFO64 count changed");
+_Static_assert(HOST_VM_INFO64_COUNT <= kKRWHostVMInfo64Count,
+               "HOST_VM_INFO64_COUNT exceeds 0x68");
 
 static BOOL UsesComposedExactWrite(const KRWTarget *target) {
     return target && target->transientZeroWrite;
@@ -24,20 +24,22 @@ static NSData *HostVMInfo64Copy(NSUInteger calls,
                                 kern_return_t *lastReturn,
                                 mach_msg_type_number_t *lastCount) {
     if (calls == 0) calls = 1;
-    vm_statistics64_data_t stats = {0};
+    uint32_t stats[kKRWHostVMInfo64Count] = {0};
+    _Static_assert(sizeof(stats) == kKRWHostVMInfo64Bytes,
+                   "HOST_VM_INFO64 buffer size mismatch");
     kern_return_t result = KERN_FAILURE;
     mach_msg_type_number_t count = 0;
     for (NSUInteger index = 0; index < calls; ++index) {
-        memset(&stats, 0, sizeof(stats));
-        count = HOST_VM_INFO64_COUNT;
+        memset(stats, 0, sizeof(stats));
+        count = kKRWHostVMInfo64Count;
         result = host_statistics64(mach_host_self(), HOST_VM_INFO64,
-                                   (host_info64_t)&stats, &count);
-        if (result != KERN_SUCCESS || count != HOST_VM_INFO64_COUNT) break;
+                                   (host_info64_t)stats, &count);
+        if (result != KERN_SUCCESS || count != kKRWHostVMInfo64Count) break;
     }
     if (lastReturn) *lastReturn = result;
     if (lastCount) *lastCount = count;
-    if (result != KERN_SUCCESS || count != HOST_VM_INFO64_COUNT) return nil;
-    return [NSData dataWithBytes:&stats length:sizeof(stats)];
+    if (result != KERN_SUCCESS || count != kKRWHostVMInfo64Count) return nil;
+    return [NSData dataWithBytes:stats length:sizeof(stats)];
 }
 
 static BOOL NativeReadCarrierMatchesTarget(
