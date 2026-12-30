@@ -679,6 +679,10 @@ static int FFCollectIceWalls(uint64_t matchGame,
     return found;
 }
 
+typedef struct {
+    float x, y, z, w;
+} FFQuat;
+
 static FFQuat FFLookRotationQuat(FFVec3 forward) {
     float fLen = sqrtf(forward.x * forward.x + forward.y * forward.y + forward.z * forward.z);
     if (fLen < 1e-5f) return (FFQuat){0, 0, 0, 1};
