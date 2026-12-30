@@ -55,6 +55,18 @@ jobs:
           CODE_SIGNING_ALLOWED=NO
           clean build
 
+      - name: Build AstraHUD
+        run: >-
+          xcodebuild
+          -project hud/AstraHUD.xcodeproj
+          -scheme AstraHUD
+          -configuration Release
+          -sdk iphoneos
+          -destination 'generic/platform=iOS'
+          -derivedDataPath "$RUNNER_TEMP/AstraHUD"
+          CODE_SIGNING_ALLOWED=NO
+          clean build
+
       - name: Package unsigned IPAs
         run: |
           set -euo pipefail
@@ -72,6 +84,12 @@ jobs:
           ditto -c -k --sequesterRsrc --keepParent \
             "$RUNNER_TEMP/DemoIPA/Payload" artifacts/Demo.ipa
 
+          mkdir -p "$RUNNER_TEMP/AstraHUDIPA/Payload"
+          cp -R "$RUNNER_TEMP/AstraHUD/Build/Products/Release-iphoneos/AstraHUD.app" \
+            "$RUNNER_TEMP/AstraHUDIPA/Payload/"
+          ditto -c -k --sequesterRsrc --keepParent \
+            "$RUNNER_TEMP/AstraHUDIPA/Payload" artifacts/AstraHUD.ipa
+
       - name: Upload Terminus IPA
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
@@ -84,6 +102,13 @@ jobs:
         with:
           name: Demo-unsigned
           path: artifacts/Demo.ipa
+          if-no-files-found: error
+
+      - name: Upload AstraHUD IPA
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: AstraHUD-unsigned
+          path: artifacts/AstraHUD.ipa
           if-no-files-found: error
 
       - name: Publish latest main build
@@ -100,12 +125,12 @@ jobs:
               "repos/$GITHUB_REPOSITORY/git/refs/tags/$release_tag" \
               -f sha="$GITHUB_SHA" -F force=true >/dev/null
             gh release upload "$release_tag" \
-              artifacts/Terminus.ipa artifacts/Demo.ipa --clobber
+              artifacts/Terminus.ipa artifacts/Demo.ipa artifacts/AstraHUD.ipa --clobber
             gh release edit "$release_tag" --target "$GITHUB_SHA" \
               --title "$release_title" --notes "$release_notes" --latest
           else
             gh release create "$release_tag" \
-              artifacts/Terminus.ipa artifacts/Demo.ipa \
+              artifacts/Terminus.ipa artifacts/Demo.ipa artifacts/AstraHUD.ipa \
               --target "$GITHUB_SHA" --title "$release_title" \
               --notes "$release_notes" --latest
           fi

@@ -2596,7 +2596,66 @@ static BOOL RCDuoRunOverlay(
     return YES;
 }
 
+typedef struct {
+    RCDuoPACSigner *signer;
+    uint64_t targetThread;
+    uint64_t targetOriginalOptions;
+    mach_port_t exceptionPort;
+    RCDuoExceptionMessage *pending;
+    BOOL *pendingActive;
+    uint64_t objcMsgSend;
+    uint64_t difftimeFn;
+    uint64_t runLoopFn;
+    uint64_t runLoopMode;
+    krw_log_block_t __unsafe_unretained logger;
+} RCDuoCustomSessionCtx;
+
+static uint64_t RCDuoCustomNSClass(void *raw, const char *name, NSError **error) {
+    RCDuoCustomSessionCtx *c = raw;
+    uint64_t cls = RCDuoClass(c->signer, name);
+    if (!cls && error && !*error) {
+        *error = RCError(10, [NSString stringWithFormat:@"Missing class %s", name]);
+    }
+    return cls;
+}
+
+static uint64_t RCDuoCustomSel(void *raw, const char *name) {
+    RCDuoCustomSessionCtx *c = raw;
+    return RCDuoSelector(c->signer, name);
+}
+
+static BOOL RCDuoCustomSendMsg(void *raw, uint64_t receiver, const char *selector,
+                               unsigned argCount, uint64_t a0, uint64_t a1,
+                               uint64_t a2, uint64_t a3, uint64_t *result,
+                               NSError **error) {
+    RCDuoCustomSessionCtx *c = raw;
+    return RCDuoRemoteMessage(c->signer, c->targetThread, c->targetOriginalOptions,
+                              c->exceptionPort, c->pending, c->pendingActive,
+                              c->objcMsgSend, receiver, selector, argCount,
+                              a0, a1, a2, a3, result, c->logger, error);
+}
+
+static BOOL RCDuoCustomCallFn(void *raw, uint64_t localFnAddr,
+                              unsigned argCount, const uint64_t *args,
+                              uint64_t *result, NSError **error) {
+    RCDuoCustomSessionCtx *c = raw;
+    return RCDuoRemoteDispatch(c->signer, c->targetThread, c->targetOriginalOptions,
+                               c->exceptionPort, c->pending, c->pendingActive,
+                               localFnAddr, args, argCount, NULL, 0, result,
+                               c->logger, error, @"custom-call");
+}
+
+static BOOL RCDuoCustomPhasePause(void *raw, NSString *label, NSError **error) {
+    RCDuoCustomSessionCtx *c = raw;
+    if (!c->difftimeFn || !c->runLoopFn || !c->runLoopMode) return YES;
+    return RCDuoRemotePhasePause(c->signer, c->targetThread, c->targetOriginalOptions,
+                                 c->exceptionPort, c->pending, c->pendingActive,
+                                 1, c->difftimeFn, c->runLoopFn, c->runLoopMode,
+                                 c->logger, error, label ?: @"phase-pause");
+}
+
 static BOOL RCRunDuoRemoteCall(BOOL runOverlay,
+                               RCSpringBoardSessionBlock customSession,
                                void (^progress)(NSInteger),
                                pid_t *remotePID, krw_log_block_t logger,
                                NSError **error) {
@@ -3106,14 +3165,45 @@ static BOOL RCRunDuoRemoteCall(BOOL runOverlay,
         returnException.state.pc, returnException.state.x[0], validReturnTrap);
 
     BOOL pendingActive = YES;
-    BOOL overlayPassed = !runOverlay;
+    BOOL overlayPassed = (!runOverlay && !customSession);
     RCDuoThreadState phaseOriginalState = firstException.state;
-    if (runOverlay && validReturnTrap && observedPID == springBoardPID) {
+    if (customSession && validReturnTrap && observedPID == springBoardPID) {
+        uint64_t objcMsgSend = (uint64_t)(uintptr_t)dlsym(RTLD_DEFAULT, "objc_msgSend");
+        uint64_t difftimeFn = (uint64_t)(uintptr_t)dlsym(RTLD_DEFAULT, "difftime");
+        uint64_t runLoopFn = (uint64_t)(uintptr_t)dlsym(RTLD_DEFAULT, "CFRunLoopRunInMode");
+        void *rlModeSym = dlsym(RTLD_DEFAULT, "kCFRunLoopDefaultMode");
+        uint64_t runLoopMode = rlModeSym ? *(uint64_t *)rlModeSym : 0;
+        if (runLoopMode) {
+            (void)RCDuoTranslateSharedCacheAddress(&pacSigner, runLoopMode, NO, &runLoopMode, NULL, @"rlmode");
+        }
+        RCDuoCustomSessionCtx ctx = {
+            .signer = &pacSigner,
+            .targetThread = targetThread,
+            .targetOriginalOptions = targetOriginalOptions,
+            .exceptionPort = exceptionPort,
+            .pending = &returnException,
+            .pendingActive = &pendingActive,
+            .objcMsgSend = objcMsgSend,
+            .difftimeFn = difftimeFn,
+            .runLoopFn = runLoopFn,
+            .runLoopMode = runLoopMode,
+            .logger = logger,
+        };
+        RCSpringBoardSessionOps ops = {
+            .ctx = &ctx,
+            .nsClass = RCDuoCustomNSClass,
+            .sel = RCDuoCustomSel,
+            .sendMsg = RCDuoCustomSendMsg,
+            .callFn = RCDuoCustomCallFn,
+            .phasePause = RCDuoCustomPhasePause,
+        };
+        overlayPassed = customSession(&ops, &operationError);
+    } else if (runOverlay && validReturnTrap && observedPID == springBoardPID) {
         overlayPassed = RCDuoRunOverlay(
             &pacSigner, targetThread, targetOriginalOptions, exceptionPort,
             &returnException, &pendingActive, progress, logger,
             &operationError);
-    } else if (runOverlay && !operationError) {
+    } else if ((runOverlay || customSession) && !operationError) {
         operationError = RCError(46, [NSString stringWithFormat:
             @"remote getpid preflight returned %d, expected %d",
             observedPID, springBoardPID]);
@@ -3202,9 +3292,9 @@ static BOOL RCRunDuoRemoteCall(BOOL runOverlay,
             springBoardPID]);
         goto cleanup;
     }
-    if (runOverlay && !overlayPassed) {
+    if ((runOverlay || customSession) && !overlayPassed) {
         if (!operationError)
-            operationError = RCError(167, @"Duo RemoteCall overlay failed");
+            operationError = RCError(167, @"Duo RemoteCall session failed");
         goto cleanup;
     }
 
@@ -3327,7 +3417,7 @@ static BOOL RCRunDuoRemoteCall(BOOL runOverlay,
     if (remotePID) *remotePID = observedPID;
     RCLog(logger,
         @"RC DUO PASS function=%@ pid=%d thread=0x%016llx restore=state,fields,task-guard,machine-flags handler=cleared",
-        runOverlay ? @"remote-call" : @"getpid", observedPID,
+        (runOverlay || customSession) ? @"remote-call" : @"getpid", observedPID,
         targetThread);
     success = YES;
 
@@ -3492,7 +3582,7 @@ cleanup:
 
 BOOL krw_duo_remote_call(void (^progress)(NSInteger),
                          krw_log_block_t logger, NSError **error) {
-    return RCRunDuoRemoteCall(YES, progress, NULL, logger, error);
+    return RCRunDuoRemoteCall(YES, nil, progress, NULL, logger, error);
 }
 
 BOOL krw_duo_getpid(pid_t *remotePID,
@@ -3502,5 +3592,15 @@ BOOL krw_duo_getpid(pid_t *remotePID,
         return NO;
     }
     *remotePID = -1;
-    return RCRunDuoRemoteCall(NO, nil, remotePID, logger, error);
+    return RCRunDuoRemoteCall(NO, nil, nil, remotePID, logger, error);
+}
+
+BOOL krw_duo_run_custom_session(RCSpringBoardSessionBlock setupBlock,
+                                krw_log_block_t logger,
+                                NSError **error) {
+    if (!setupBlock) {
+        if (error) *error = RCError(2, @"Custom Duo session requires a setup block");
+        return NO;
+    }
+    return RCRunDuoRemoteCall(NO, setupBlock, nil, NULL, logger, error);
 }

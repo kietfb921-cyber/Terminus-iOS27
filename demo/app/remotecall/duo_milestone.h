@@ -2,6 +2,7 @@
 
 #import "krw.h"
 #import "duo_worker_io.h"
+#import "../rc_session_ops.h"
 
 NS_ASSUME_NONNULL_BEGIN
 
@@ -22,6 +23,11 @@ FOUNDATION_EXPORT BOOL krw_duo_remote_call(
 // not create the visual overlay. `remotePID` receives SpringBoard's PID.
 FOUNDATION_EXPORT BOOL krw_duo_getpid(
     pid_t *remotePID,
+    krw_log_block_t _Nullable logger,
+    NSError **error);
+
+FOUNDATION_EXPORT BOOL krw_duo_run_custom_session(
+    RCSpringBoardSessionBlock setupBlock,
     krw_log_block_t _Nullable logger,
     NSError **error);
 

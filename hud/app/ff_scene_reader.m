@@ -1,0 +1,534 @@
+#import "ff_scene_reader.h"
+#import "ff_proc_mem.h"
+#import <math.h>
+#import <string.h>
+
+typedef struct {
+    float x, y, z, w;
+} FFVec4;
+
+typedef struct {
+    FFVec4 pos;
+    FFVec4 rot;
+    FFVec4 scale;
+} FFTransformNode; // 48 bytes
+
+typedef struct {
+    float m[16];
+} FFMat4;
+
+#define FF_MAX_ICEWALLS 48
+
+typedef struct {
+    FFVec3 center;
+    FFVec4 rot;
+    FFVec3 halfExtents;
+} FFIceWallOBB;
+
+#pragma mark - Math Helpers
+
+static inline FFVec3 FFV3Sub(FFVec3 a, FFVec3 b) {
+    return (FFVec3){a.x - b.x, a.y - b.y, a.z - b.z};
+}
+
+static inline float FFV3Dist(FFVec3 a, FFVec3 b) {
+    FFVec3 d = FFV3Sub(a, b);
+    return sqrtf(d.x * d.x + d.y * d.y + d.z * d.z);
+}
+
+static inline FFVec3 FFRotateByQuat(FFVec4 q, FFVec3 v) {
+    float x2 = q.x + q.x, y2 = q.y + q.y, z2 = q.z + q.z;
+    float xx = q.x * x2, yy = q.y * y2, zz = q.z * z2;
+    float xy = q.x * y2, xz = q.x * z2, yz = q.y * z2;
+    float wx = q.w * x2, wy = q.w * y2, wz = q.w * z2;
+    return (FFVec3){
+        (1.0f - (yy + zz)) * v.x + (xy - wz) * v.y + (xz + wy) * v.z,
+        (xy + wz) * v.x + (1.0f - (xx + zz)) * v.y + (yz - wx) * v.z,
+        (xz - wy) * v.x + (yz + wx) * v.y + (1.0f - (xx + yy)) * v.z,
+    };
+}
+
+static inline FFVec3 FFRotateByQuatConj(FFVec4 q, FFVec3 v) {
+    FFVec4 qc = {-q.x, -q.y, -q.z, q.w};
+    return FFRotateByQuat(qc, v);
+}
+
+static inline FFMat4 FFMat4Mul(const FFMat4 *a, const FFMat4 *b) {
+    // Unity Matrix4x4 is column-major (m[col*4 + row])
+    FFMat4 r = {0};
+    for (int col = 0; col < 4; ++col) {
+        for (int row = 0; row < 4; ++row) {
+            r.m[col * 4 + row] =
+                a->m[0 * 4 + row] * b->m[col * 4 + 0] +
+                a->m[1 * 4 + row] * b->m[col * 4 + 1] +
+                a->m[2 * 4 + row] * b->m[col * 4 + 2] +
+                a->m[3 * 4 + row] * b->m[col * 4 + 3];
+        }
+    }
+    return r;
+}
+
+static BOOL FFProjectWorldToScreen(const FFMat4 *vp,
+                                   FFVec3 world,
+                                   CGSize screenPts,
+                                   CGPoint *outPt,
+                                   float *outClipW) {
+    // Column-major matrix * column vector
+    float cx = vp->m[0] * world.x + vp->m[4] * world.y + vp->m[8]  * world.z + vp->m[12];
+    float cy = vp->m[1] * world.x + vp->m[5] * world.y + vp->m[9]  * world.z + vp->m[13];
+    float cw = vp->m[3] * world.x + vp->m[7] * world.y + vp->m[11] * world.z + vp->m[15];
+    if (outClipW) *outClipW = cw;
+    if (cw < 0.05f) return NO;
+    float invW = 1.0f / cw;
+    float ndcX = cx * invW;
+    float ndcY = cy * invW;
+    // UIKit / CoreGraphics origin is top-left (y down); OpenGL/Unity NDC y is up (+1 top, -1 bottom)
+    CGFloat sx = (ndcX * 0.5f + 0.5f) * screenPts.width;
+    CGFloat sy = (0.5f - ndcY * 0.5f) * screenPts.height;
+    if (!isfinite(sx) || !isfinite(sy)) return NO;
+    if (outPt) *outPt = CGPointMake(sx, sy);
+    return YES;
+}
+
+/// Ray-OBB intersection test: returns YES if segment [camPos -> targetPos] hits the oriented box.
+static BOOL FFSegmentIntersectsOBB(FFVec3 camPos, FFVec3 targetPos, const FFIceWallOBB *obb) {
+    FFVec3 seg = FFV3Sub(targetPos, camPos);
+    FFVec3 relStart = FFRotateByQuatConj(obb->rot, FFV3Sub(camPos, obb->center));
+    FFVec3 relDir = FFRotateByQuatConj(obb->rot, seg);
+
+    float tMin = 0.02f;
+    float tMax = 0.97f;
+    const float *s = &relStart.x;
+    const float *d = &relDir.x;
+    const float *e = &obb->halfExtents.x;
+
+    for (int axis = 0; axis < 3; ++axis) {
+        if (fabsf(d[axis]) < 1e-6f) {
+            if (s[axis] < -e[axis] || s[axis] > e[axis]) return NO;
+        } else {
+            float invD = 1.0f / d[axis];
+            float t1 = (-e[axis] - s[axis]) * invD;
+            float t2 = ( e[axis] - s[axis]) * invD;
+            if (t1 > t2) { float tmp = t1; t1 = t2; t2 = tmp; }
+            if (t1 > tMin) tMin = t1;
+            if (t2 < tMax) tMax = t2;
+            if (tMin > tMax) return NO;
+        }
+    }
+    return tMin <= tMax && tMax >= 0.02f && tMin <= 0.97f;
+}
+
+#pragma mark - IL2CPP Object & Transform Readers
+
+static BOOL FFIsUserPtr(uint64_t p) {
+    return p >= 0x100000000ULL && p < 0x0000800000000000ULL && (p & 3ULL) == 0;
+}
+
+static BOOL FFReadTransformWorldPos(uint64_t objOrTransformPtr,
+                                    const FFGameOffsets *off,
+                                    FFVec3 *outPos) {
+    if (!FFIsUserPtr(objOrTransformPtr)) return NO;
+
+    uint64_t tfPtr = objOrTransformPtr;
+    // Check Il2CppClass->name to handle both GCommon.TransformNode and UnityEngine.Transform seamlessly
+    uint64_t klass = FFProcReadU64(tfPtr);
+    if (!FFIsUserPtr(klass)) return NO;
+    uint64_t namePtr = FFProcReadU64(klass + off->il2cppClassNameOffset);
+    char cname[32] = {0};
+    if (FFIsUserPtr(namePtr)) {
+        FFProcMemRead(namePtr, cname, sizeof(cname) - 1);
+    }
+    if (strcmp(cname, "Transform") != 0) {
+        // TransformNode wraps UnityEngine.Transform at +0x10
+        tfPtr = FFProcReadU64(tfPtr + off->transformNodeTransformOffset);
+        if (!FFIsUserPtr(tfPtr)) return NO;
+    }
+
+    // UnityEngine.Transform->m_CachedPtr (+0x10) -> C++ Unity::Transform
+    uint64_t nativeTf = FFProcReadU64(tfPtr + 0x10);
+    if (!FFIsUserPtr(nativeTf)) return NO;
+
+    uint64_t tfAccess = FFProcReadU64(nativeTf + off->transformDataOffset);
+    int32_t index = FFProcReadS32(nativeTf + off->transformIndexOffset);
+    if (!FFIsUserPtr(tfAccess) || index < 0 || index > 65536) return NO;
+
+    uint64_t matrixArray = FFProcReadU64(tfAccess + 0x18);
+    uint64_t parentArray = FFProcReadU64(tfAccess + 0x20);
+    if (!FFIsUserPtr(matrixArray) || !FFIsUserPtr(parentArray)) return NO;
+
+    FFTransformNode node = {0};
+    if (!FFProcMemRead(matrixArray + (uint64_t)index * sizeof(FFTransformNode), &node, sizeof(node))) {
+        return NO;
+    }
+    FFVec3 pos = {node.pos.x, node.pos.y, node.pos.z};
+    int32_t parentIdx = FFProcReadS32(parentArray + (uint64_t)index * 4ULL);
+
+    for (int depth = 0; depth < 32 && parentIdx >= 0 && parentIdx < 65536; ++depth) {
+        FFTransformNode pnode = {0};
+        if (!FFProcMemRead(matrixArray + (uint64_t)parentIdx * sizeof(FFTransformNode), &pnode, sizeof(pnode))) {
+            break;
+        }
+        FFVec3 scaled = {pos.x * pnode.scale.x, pos.y * pnode.scale.y, pos.z * pnode.scale.z};
+        FFVec3 rotated = FFRotateByQuat(pnode.rot, scaled);
+        pos.x = rotated.x + pnode.pos.x;
+        pos.y = rotated.y + pnode.pos.y;
+        pos.z = rotated.z + pnode.pos.z;
+
+        parentIdx = FFProcReadS32(parentArray + (uint64_t)parentIdx * 4ULL);
+    }
+    if (!isfinite(pos.x) || !isfinite(pos.y) || !isfinite(pos.z)) return NO;
+    *outPos = pos;
+    return YES;
+}
+
+static BOOL FFReadPRIDataInt32(uint64_t priPool, uint32_t keyIndex, const FFGameOffsets *off, int32_t *outVal) {
+    if (!FFIsUserPtr(priPool)) return NO;
+    uint64_t datasArr = FFProcReadU64(priPool + off->priDataPoolDatasOffset);
+    if (!FFIsUserPtr(datasArr)) return NO;
+    uint32_t arrLen = FFProcReadU32(datasArr + 0x18);
+    if (keyIndex >= arrLen || arrLen > 1024) return NO;
+    uint64_t item = FFProcReadU64(datasArr + 0x20 + (uint64_t)keyIndex * 8ULL);
+    if (!FFIsUserPtr(item)) return NO;
+    uint64_t rawField = FFProcReadU64(item + off->priDataValueOffset);
+    if (FFIsUserPtr(rawField)) {
+        // ReplicationDataUnsafe stores pointer to heap int32
+        *outVal = FFProcReadS32(rawField);
+    } else {
+        *outVal = (int32_t)(uint32_t)rawField;
+    }
+    return YES;
+}
+
+static void FFCollectPlayersFromList(uint64_t listObj,
+                                     uint64_t *outArr,
+                                     int *ioCount,
+                                     int maxOut) {
+    if (!FFIsUserPtr(listObj) || *ioCount >= maxOut) return;
+    uint64_t items = FFProcReadU64(listObj + 0x10);
+    int32_t size = FFProcReadS32(listObj + 0x18);
+    if (!FFIsUserPtr(items) || size <= 0 || size > 256) return;
+    uint32_t cap = FFProcReadU32(items + 0x18);
+    if ((uint32_t)size > cap) size = (int32_t)cap;
+
+    for (int32_t i = 0; i < size && *ioCount < maxOut; ++i) {
+        uint64_t p = FFProcReadU64(items + 0x20 + (uint64_t)i * 8ULL);
+        if (!FFIsUserPtr(p)) continue;
+        BOOL dup = NO;
+        for (int j = 0; j < *ioCount; ++j) {
+            if (outArr[j] == p) { dup = YES; break; }
+        }
+        if (!dup) outArr[(*ioCount)++] = p;
+    }
+}
+
+static void FFCollectPlayersFromDict(uint64_t dictObj,
+                                     uint64_t *outArr,
+                                     int *ioCount,
+                                     int maxOut) {
+    if (!FFIsUserPtr(dictObj) || *ioCount >= maxOut) return;
+    uint64_t entries = FFProcReadU64(dictObj + 0x18);
+    int32_t count = FFProcReadS32(dictObj + 0x20);
+    if (!FFIsUserPtr(entries) || count <= 0 || count > 256) return;
+    uint32_t arrLen = FFProcReadU32(entries + 0x18);
+    if ((uint32_t)count > arrLen) count = (int32_t)arrLen;
+
+    // Mono/IL2CPP Dictionary<K, V> Entry size = 24 bytes:
+    // +0x00 int hashCode, +0x04 int next, +0x08 K key (4/8B), +0x10 V value (8B)
+    for (int32_t i = 0; i < count && *ioCount < maxOut; ++i) {
+        uint64_t entryAddr = entries + 0x20 + (uint64_t)i * 24ULL;
+        int32_t hashCode = FFProcReadS32(entryAddr);
+        if (hashCode < 0) continue;
+        uint64_t val = FFProcReadU64(entryAddr + 0x10);
+        if (!FFIsUserPtr(val)) continue;
+        BOOL dup = NO;
+        for (int j = 0; j < *ioCount; ++j) {
+            if (outArr[j] == val) { dup = YES; break; }
+        }
+        if (!dup) outArr[(*ioCount)++] = val;
+    }
+}
+
+#pragma mark - Camera Resolution & FOV Control
+
+static BOOL gFOVModified = NO;
+static float gOriginalFOV = 60.0f;
+
+static uint64_t FFFindActiveNativeCamera(const FFTargetProcessInfo *pi,
+                                         const FFGameOffsets *off,
+                                         uint64_t matchGame) {
+    // Prefer CameraControllerManager->GameCamera (managed Camera) -> m_CachedPtr (+0x10)
+    if (FFIsUserPtr(matchGame)) {
+        uint64_t camCtrl = FFProcReadU64(matchGame + off->matchGameCamControllerOffset);
+        if (FFIsUserPtr(camCtrl)) {
+            uint64_t mgdCam = FFProcReadU64(camCtrl + off->camControllerGameCameraOffset);
+            if (FFIsUserPtr(mgdCam)) {
+                uint64_t nativeCam = FFProcReadU64(mgdCam + 0x10);
+                if (FFIsUserPtr(nativeCam)) return nativeCam;
+            }
+        }
+    }
+    // Fallback: Unity C++ g_CameraManager vector of Camera*
+    if (off->cameraManagerRVA) {
+        uint64_t mgr = FFProcReadU64(pi->unityFrameworkBase + off->cameraManagerRVA);
+        if (FFIsUserPtr(mgr)) {
+            uint64_t begin = FFProcReadU64(mgr);
+            uint64_t end = FFProcReadU64(mgr + 8);
+            if (FFIsUserPtr(begin) && end > begin && (end - begin) <= 256 * 8) {
+                size_t cnt = (size_t)((end - begin) / 8);
+                for (size_t i = 0; i < cnt; ++i) {
+                    uint64_t cam = FFProcReadU64(begin + i * 8);
+                    if (FFIsUserPtr(cam)) {
+                        float fov = FFProcReadF32(cam + off->cameraFieldOfViewOffset);
+                        if (fov >= 20.0f && fov <= 140.0f) return cam;
+                    }
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+#pragma mark - IceWall Collector
+
+static int FFCollectIceWalls(uint64_t matchGame,
+                             const FFGameOffsets *off,
+                             FFIceWallOBB *outWalls,
+                             int maxWalls) {
+    if (!FFIsUserPtr(matchGame) || maxWalls <= 0) return 0;
+    uint64_t repDict = FFProcReadU64(matchGame + off->matchGameReplicationEntitiesOffset);
+    if (!FFIsUserPtr(repDict)) return 0;
+    uint64_t entries = FFProcReadU64(repDict + 0x18);
+    int32_t count = FFProcReadS32(repDict + 0x20);
+    if (!FFIsUserPtr(entries) || count <= 0 || count > 2048) return 0;
+    uint32_t arrLen = FFProcReadU32(entries + 0x18);
+    if ((uint32_t)count > arrLen) count = (int32_t)arrLen;
+
+    int found = 0;
+    for (int32_t i = 0; i < count && found < maxWalls; ++i) {
+        uint64_t entryAddr = entries + 0x20 + (uint64_t)i * 24ULL;
+        int32_t hash = FFProcReadS32(entryAddr);
+        if (hash < 0) continue;
+        uint64_t entity = FFProcReadU64(entryAddr + 0x10);
+        if (!FFIsUserPtr(entity)) continue;
+
+        uint64_t klass = FFProcReadU64(entity);
+        if (!FFIsUserPtr(klass)) continue;
+        uint64_t namePtr = FFProcReadU64(klass + off->il2cppClassNameOffset);
+        char cname[32] = {0};
+        if (!FFIsUserPtr(namePtr) || !FFProcMemRead(namePtr, cname, sizeof(cname) - 1)) continue;
+        if (strstr(cname, "IceWall") == NULL) continue;
+
+        uint64_t lvlWall = FFProcReadU64(entity + off->iceWallLevelIceWallOffset);
+        if (!FFIsUserPtr(lvlWall)) continue;
+
+        FFVec3 pos = {0};
+        FFVec4 rot = {0, 0, 0, 1};
+        if (FFProcMemRead(lvlWall + off->levelIceWallPosOffset, &pos, sizeof(pos)) &&
+            FFProcMemRead(lvlWall + off->levelIceWallRotOffset, &rot, sizeof(rot)) &&
+            isfinite(pos.x) && isfinite(pos.y) && isfinite(pos.z)) {
+            // Standard Free Fire gloo wall collider bounds (~3.4m wide x 2.2m tall x 0.45m thick)
+            outWalls[found].center = (FFVec3){pos.x, pos.y + 1.0f, pos.z};
+            outWalls[found].rot = rot;
+            outWalls[found].halfExtents = (FFVec3){1.75f, 1.15f, 0.30f};
+            found++;
+        }
+    }
+    return found;
+}
+
+#pragma mark - Main Frame Reader
+
+BOOL FFSceneReadFrame(const FFTargetProcessInfo *procInfo,
+                      const FFGameOffsets *off,
+                      const FFHUDSettings *settings,
+                      CGSize screenPts,
+                      FFSceneSnapshot *outScene) {
+    if (!outScene) return NO;
+    memset(outScene, 0, sizeof(*outScene));
+    if (!procInfo || !procInfo->unityFrameworkBase || !off || !off->valid) return NO;
+
+    outScene->attached = YES;
+    outScene->gamePID = procInfo->pid;
+
+    // 1. Read GameFacade static_fields -> CurrentMatchGame
+    uint64_t facadeClass = FFProcReadU64(procInfo->unityFrameworkBase + off->gameFacadeTypeInfoRVA);
+    if (!FFIsUserPtr(facadeClass)) return NO;
+    uint64_t staticFields = FFProcReadU64(facadeClass + off->il2cppClassStaticFieldsOffset);
+    if (!FFIsUserPtr(staticFields)) return NO;
+    uint64_t matchGame = FFProcReadU64(staticFields + off->gameFacadeCurrentMatchGameOffset);
+    if (!FFIsUserPtr(matchGame)) return NO;
+    uint64_t matchObj = FFProcReadU64(matchGame + off->matchGameMatchOffset);
+    if (!FFIsUserPtr(matchObj)) return NO;
+
+    outScene->inMatch = YES;
+
+    // 2. Read Active Camera matrices & handle Wide-Cam FOV slider cleanly
+    uint64_t nativeCam = FFFindActiveNativeCamera(procInfo, off, matchGame);
+    if (!FFIsUserPtr(nativeCam)) return YES;
+
+    float liveFOV = FFProcReadF32(nativeCam + off->cameraFieldOfViewOffset);
+    outScene->currentFOV = liveFOV;
+    if (settings && settings->wideCamEnabled) {
+        if (!gFOVModified && liveFOV >= 25.0f && liveFOV <= 130.0f) {
+            gOriginalFOV = liveFOV;
+            gFOVModified = YES;
+        }
+        float targetFOV = settings->wideCamFOV;
+        if (targetFOV < 40.0f) targetFOV = 40.0f;
+        if (targetFOV > 125.0f) targetFOV = 125.0f;
+        if (fabsf(liveFOV - targetFOV) > 0.25f) {
+            FFProcMemWrite(nativeCam + off->cameraFieldOfViewOffset, &targetFOV, sizeof(targetFOV));
+            uint16_t dirty = 0x0101;
+            FFProcMemWrite(nativeCam + off->cameraDirtyFlagsOffset, &dirty, sizeof(dirty));
+        }
+        outScene->currentFOV = targetFOV;
+    } else if (gFOVModified) {
+        FFProcMemWrite(nativeCam + off->cameraFieldOfViewOffset, &gOriginalFOV, sizeof(gOriginalFOV));
+        uint16_t dirty = 0x0101;
+        FFProcMemWrite(nativeCam + off->cameraDirtyFlagsOffset, &dirty, sizeof(dirty));
+        gFOVModified = NO;
+    }
+
+    FFMat4 worldToCam = {0}, projMat = {0};
+    if (!FFProcMemRead(nativeCam + off->cameraWorldToCamOffset, &worldToCam, sizeof(worldToCam)) ||
+        !FFProcMemRead(nativeCam + off->cameraProjectionOffset, &projMat, sizeof(projMat))) {
+        return YES;
+    }
+    FFMat4 viewProj = FFMat4Mul(&projMat, &worldToCam);
+
+    // Derive camera world position from inverse of WorldToCamera rotation*translation (-R^T * t)
+    FFVec3 camPos = {
+        -(worldToCam.m[0] * worldToCam.m[12] + worldToCam.m[1] * worldToCam.m[13] + worldToCam.m[2] * worldToCam.m[14]),
+        -(worldToCam.m[4] * worldToCam.m[12] + worldToCam.m[5] * worldToCam.m[13] + worldToCam.m[6] * worldToCam.m[14]),
+        -(worldToCam.m[8] * worldToCam.m[12] + worldToCam.m[9] * worldToCam.m[13] + worldToCam.m[10] * worldToCam.m[14]),
+    };
+    outScene->cameraPos = camPos;
+
+    // 3. Collect all Player instances & identify LocalPlayer
+    uint64_t localPlayer = FFProcReadU64(matchObj + off->matchLocalPlayerOffset);
+    int32_t localTeam = FFIsUserPtr(localPlayer) ? FFProcReadS32(localPlayer + off->playerTeamIndexOffset) : -1;
+
+    uint64_t rawPlayers[FF_MAX_PLAYERS] = {0};
+    int rawCount = 0;
+    for (uint32_t i = 0; i < off->matchPlayerDictCount; ++i) {
+        uint64_t dictObj = FFProcReadU64(matchObj + off->matchPlayerDictOffsets[i]);
+        FFCollectPlayersFromDict(dictObj, rawPlayers, &rawCount, FF_MAX_PLAYERS);
+    }
+    for (uint32_t i = 0; i < off->matchPlayerListCount; ++i) {
+        uint64_t listObj = FFProcReadU64(matchObj + off->matchPlayerListOffsets[i]);
+        FFCollectPlayersFromList(listObj, rawPlayers, &rawCount, FF_MAX_PLAYERS);
+    }
+
+    // 4. Collect active Gloo Walls (IceWalls) for per-bone occlusion testing
+    FFIceWallOBB iceWalls[FF_MAX_ICEWALLS];
+    int iceWallCount = 0;
+    if (settings && settings->showSkeleton) {
+        iceWallCount = FFCollectIceWalls(matchGame, off, iceWalls, FF_MAX_ICEWALLS);
+    }
+
+    // 5. Build each visible enemy snapshot
+    int outCount = 0;
+    for (int i = 0; i < rawCount && outCount < FF_MAX_PLAYERS; ++i) {
+        uint64_t p = rawPlayers[i];
+        if (!FFIsUserPtr(p) || p == localPlayer) continue;
+        if (off->playerIsLocalFlagOffset && FFProcReadU8(p + off->playerIsLocalFlagOffset)) continue;
+
+        uint8_t isDead = FFProcReadU8(p + off->attackableIsDeadOffset);
+        uint8_t isReallyDead = FFProcReadU8(p + off->playerIsReallyDeadOffset);
+        if (isDead || isReallyDead) continue;
+
+        int32_t team = FFProcReadS32(p + off->playerTeamIndexOffset);
+        BOOL sameTeam = (localTeam >= 0 && team == localTeam);
+        if (sameTeam) continue;
+
+        int32_t curHP = 0, maxHP = 200;
+        uint64_t priPool = FFProcReadU64(p + off->playerPRIDataPoolOffset);
+        if (!FFReadPRIDataInt32(priPool, 0, off, &curHP) || curHP <= 0) continue;
+        if (!FFReadPRIDataInt32(priPool, 1, off, &maxHP) || maxHP <= 0) maxHP = 200;
+        if (curHP > maxHP && maxHP < 500) maxHP = curHP;
+
+        // Read root & head world positions
+        FFVec3 rootWorld = {0}, headWorld = {0};
+        BOOL hasRoot = FFReadTransformWorldPos(FFProcReadU64(p + off->boneOffsets[FFBoneRoot]), off, &rootWorld);
+        BOOL hasHead = FFReadTransformWorldPos(FFProcReadU64(p + off->boneOffsets[FFBoneHead]), off, &headWorld);
+        if (!hasRoot && !hasHead) continue;
+        if (!hasRoot) rootWorld = (FFVec3){headWorld.x, headWorld.y - 1.65f, headWorld.z};
+        if (!hasHead) headWorld = (FFVec3){rootWorld.x, rootWorld.y + 1.65f, rootWorld.z};
+
+        float dist = FFV3Dist(camPos, rootWorld);
+        if (dist > 600.0f) continue;
+
+        // Engine visibility flag (BitArrayBoolean at +0xb78 -> int32 at +0x10, bit 3 cleared = hidden/occluded)
+        BOOL engineVisible = YES;
+        uint64_t visObj = FFProcReadU64(p + off->playerIsVisibleFlagOffset);
+        if (FFIsUserPtr(visObj)) {
+            uint32_t visMask = FFProcReadU32(visObj + 0x10);
+            engineVisible = (visMask & 0xfffffff7U) != 0;
+        }
+
+        FFPlayerSnapshot snap = {0};
+        snap.playerPtr = p;
+        snap.hp = curHP;
+        snap.maxHp = maxHP;
+        snap.distanceMeters = dist;
+        snap.isTeammate = sameTeam;
+        snap.engineVisible = engineVisible;
+
+        CGPoint headPt = CGPointZero, rootPt = CGPointZero;
+        float headW = 0, rootW = 0;
+        FFVec3 topWorld = {headWorld.x, headWorld.y + 0.22f, headWorld.z};
+        snap.hasHead = FFProjectWorldToScreen(&viewProj, topWorld, screenPts, &headPt, &headW);
+        snap.hasRoot = FFProjectWorldToScreen(&viewProj, rootWorld, screenPts, &rootPt, &rootW);
+        if (!snap.hasHead && !snap.hasRoot) continue;
+        snap.headScreen = headPt;
+        snap.rootScreen = rootPt;
+
+        if (snap.hasHead && snap.hasRoot) {
+            CGFloat boxH = fabs(rootPt.y - headPt.y);
+            if (boxH < 8.0) boxH = 8.0;
+            CGFloat boxW = boxH * 0.54;
+            CGFloat topY = fmin(headPt.y, rootPt.y);
+            CGFloat centerX = (headPt.x + rootPt.x) * 0.5;
+            snap.box2D = CGRectMake(centerX - boxW * 0.5, topY, boxW, boxH);
+            snap.hasBox2D = YES;
+        }
+
+        if (settings && settings->showName) {
+            NSString *nick = FFProcReadIL2CPPString(FFProcReadU64(p + off->playerNickNameOffset), 32);
+            if (nick.length > 0) {
+                strlcpy(snap.name, nick.UTF8String, sizeof(snap.name));
+            } else {
+                strlcpy(snap.name, "Enemy", sizeof(snap.name));
+            }
+        }
+
+        if (settings && settings->showSkeleton) {
+            for (NSUInteger b = 0; b < FFBoneRoot; ++b) {
+                uint32_t boff = off->boneOffsets[b];
+                if (!boff) continue;
+                FFVec3 bpos = {0};
+                if (!FFReadTransformWorldPos(FFProcReadU64(p + boff), off, &bpos)) continue;
+                CGPoint bpt = CGPointZero;
+                float bw = 0;
+                if (FFProjectWorldToScreen(&viewProj, bpos, screenPts, &bpt, &bw)) {
+                    snap.bones[b].valid = YES;
+                    snap.bones[b].screenPos = bpt;
+                    BOOL occluded = !engineVisible;
+                    if (!occluded && iceWallCount > 0) {
+                        for (int w = 0; w < iceWallCount; ++w) {
+                            if (FFSegmentIntersectsOBB(camPos, bpos, &iceWalls[w])) {
+                                occluded = YES;
+                                break;
+                            }
+                        }
+                    }
+                    snap.bones[b].occluded = occluded;
+                }
+            }
+        }
+
+        outScene->players[outCount++] = snap;
+    }
+    outScene->playerCount = outCount;
+    return YES;
+}

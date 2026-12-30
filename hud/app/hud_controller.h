@@ -1,0 +1,57 @@
+#import <Foundation/Foundation.h>
+#import <stdint.h>
+
+NS_ASSUME_NONNULL_BEGIN
+
+typedef struct {
+    BOOL espEnabled;
+    BOOL showLine;
+    BOOL showBox;
+    BOOL showHP;
+    BOOL showName;
+    BOOL showDistance;
+    BOOL showSkeleton;
+    BOOL wideCamEnabled;
+    float wideCamFOV;
+} AstraHUDConfig;
+
+typedef NS_ENUM(NSInteger, AstraPhase) {
+    AstraPhaseIdle = 0,
+    AstraPhaseInitializing = 1,
+    AstraPhasePreparingSB = 2,
+    AstraPhaseRunning = 3,
+    AstraPhasePaused = 4,
+    AstraPhaseFailed = 5,
+};
+
+typedef void (^AstraStatusCallback)(AstraPhase phase,
+                                    NSString *status,
+                                    BOOL inMatch,
+                                    int32_t enemyCount,
+                                    float liveFOV,
+                                    NSString *offsetSource);
+typedef void (^AstraConfigSyncCallback)(AstraHUDConfig updatedConfig);
+typedef void (^AstraLogCallback)(NSString *line);
+
+/// Initializes kernel telemetry + SpringBoard floating icon/menu and starts the 30Hz HUD loop.
+void AstraHUDLaunch(AstraHUDConfig initialConfig,
+                    AstraStatusCallback onStatus,
+                    AstraConfigSyncCallback onConfigSync,
+                    AstraLogCallback onLog);
+
+/// Updates active settings from SwiftUI into the HUD engine & SpringBoard menu.
+void AstraHUDUpdateConfig(AstraHUDConfig config);
+
+/// Shows or hides the SpringBoard floating icon & ESP overlay cleanly without restarting.
+void AstraHUDSetFloatingVisible(BOOL visible);
+
+/// Stops loops, hides overlays, stops background keepalive, and restores KRW safely.
+void AstraHUDShutdown(void);
+
+/// Safely cleans up KRW/overlays and restarts SpringBoard if requested.
+void AstraHUDTriggerRespring(void (^ _Nullable onDone)(BOOL ok, NSString *message));
+
+/// Returns human-readable kernel layout status (39-bit / 42-bit / pending).
+NSString *AstraHUDDeviceLabel(void);
+
+NS_ASSUME_NONNULL_END

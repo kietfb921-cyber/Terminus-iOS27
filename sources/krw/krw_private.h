@@ -25,6 +25,11 @@ FOUNDATION_EXPORT BOOL krw_uses_socket_carrier(void);
 /// without a global process-list address or a device profile.
 FOUNDATION_EXPORT int krw_pid_hash_descriptor(uint64_t *address);
 
+/// Returns runtime kernel addresses of the physical-aperture range count
+/// pointer and range table pointer resolved from the exact kernelcache.
+FOUNDATION_EXPORT int krw_aperture_pointers(uint64_t * _Nullable countPointer,
+                                            uint64_t * _Nullable tablePointer);
+
 typedef struct {
     uint64_t lockReturn;
     int32_t spillFromFP;

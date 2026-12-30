@@ -29,6 +29,34 @@ int krw_pid_hash_descriptor(uint64_t *address) {
     }
 }
 
+int krw_aperture_pointers(uint64_t *countPointer, uint64_t *tablePointer) {
+    NSRecursiveLock *lock = KRWAPILock();
+    [lock lock];
+    @try {
+        KRWContext *context = KRWAPIContext();
+        if (!context.primitiveActive ||
+            context->_target.socketApertureCountPointer == 0 ||
+            context->_target.socketApertureTablePointer == 0) {
+            return KRWAPISetError(KRWStatusNotReady,
+                @"physical-aperture pointers are unavailable");
+        }
+        uint64_t countRuntime = 0, tableRuntime = 0;
+        if (__builtin_add_overflow(context->_target.socketApertureCountPointer,
+                                   context.slide, &countRuntime) ||
+            __builtin_add_overflow(context->_target.socketApertureTablePointer,
+                                   context.slide, &tableRuntime)) {
+            return KRWAPISetError(KRWStatusOutOfRange,
+                @"physical-aperture pointer overflow");
+        }
+        if (countPointer) *countPointer = countRuntime;
+        if (tablePointer) *tablePointer = tableRuntime;
+        KRWAPIClearError();
+        return KRWStatusOK;
+    } @finally {
+        [lock unlock];
+    }
+}
+
 int krw_remotecall_stack_layout(KRWRemoteCallStackLayout *layout) {
     NSRecursiveLock *lock = KRWAPILock();
     [lock lock];

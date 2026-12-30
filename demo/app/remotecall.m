@@ -1798,3 +1798,155 @@ int rc_respring(BOOL (^preReplyCleanup)(void))
     mach_port_destruct(mach_task_self(), s.exPort, 0, 0);
     return 0;
 }
+
+typedef struct {
+    rc_session *session;
+    uint64_t difftimeFn;
+    uint64_t runLoopFn;
+    uint64_t runLoopMode;
+} RCLegacyCustomCtx;
+
+static uint64_t RCLegacyOpsNSClass(void *raw, const char *name, NSError **error) {
+    (void)raw;
+    uint64_t cls = rc_nsclass(name);
+    if (!cls && error && !*error) {
+        *error = [NSError errorWithDomain:@"ASTRA.RC" code:10
+                                 userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"Missing class %s", name]}];
+    }
+    return cls;
+}
+
+static uint64_t RCLegacyOpsSel(void *raw, const char *name) {
+    (void)raw;
+    return rc_sell(name);
+}
+
+static BOOL RCLegacyOpsSendMsg(void *raw, uint64_t receiver, const char *selector,
+                               unsigned argCount, uint64_t a0, uint64_t a1,
+                               uint64_t a2, uint64_t a3, uint64_t *result,
+                               NSError **error) {
+    RCLegacyCustomCtx *ctx = raw;
+    if (!ctx || !ctx->session || !ctx->session->havePending || argCount > 4) {
+        if (error) *error = [NSError errorWithDomain:@"ASTRA.RC" code:11
+                                            userInfo:@{NSLocalizedDescriptionKey: @"Invalid Legacy RemoteCall state"}];
+        return NO;
+    }
+    uint64_t r = rc_msg(ctx->session, receiver, selector, (int)argCount, a0, a1, a2, a3);
+    if (!ctx->session->havePending) {
+        if (error) *error = [NSError errorWithDomain:@"ASTRA.RC" code:12
+                                            userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"Legacy msg %s aborted session", selector]}];
+        return NO;
+    }
+    if (result) *result = r;
+    return YES;
+}
+
+static BOOL RCLegacyOpsCallFn(void *raw, uint64_t localFnAddr,
+                              unsigned argCount, const uint64_t *args,
+                              uint64_t *result, NSError **error) {
+    RCLegacyCustomCtx *ctx = raw;
+    if (!ctx || !ctx->session || !ctx->session->havePending || !localFnAddr || argCount > 8) {
+        if (error) *error = [NSError errorWithDomain:@"ASTRA.RC" code:13
+                                            userInfo:@{NSLocalizedDescriptionKey: @"Invalid Legacy call state"}];
+        return NO;
+    }
+    uint64_t r = rc_session_call(ctx->session, localFnAddr, args, (int)argCount, 8000);
+    if (!ctx->session->havePending) {
+        if (error) *error = [NSError errorWithDomain:@"ASTRA.RC" code:14
+                                            userInfo:@{NSLocalizedDescriptionKey: @"Legacy function call aborted session"}];
+        return NO;
+    }
+    if (result) *result = r;
+    return YES;
+}
+
+static BOOL RCLegacyOpsPhasePause(void *raw, NSString *label, NSError **error) {
+    (void)label;
+    RCLegacyCustomCtx *ctx = raw;
+    if (!ctx || !ctx->session || !ctx->session->havePending ||
+        !ctx->difftimeFn || !ctx->runLoopFn || !ctx->runLoopMode) {
+        return YES;
+    }
+    uint64_t diffArgs[2] = {1, 0};
+    rc_session_call(ctx->session, ctx->difftimeFn, diffArgs, 2, 8000);
+    if (!ctx->session->havePending) {
+        if (error) *error = [NSError errorWithDomain:@"ASTRA.RC" code:15
+                                            userInfo:@{NSLocalizedDescriptionKey: @"Legacy pause difftime failed"}];
+        return NO;
+    }
+    uint64_t rlArgs[2] = {ctx->runLoopMode, 0};
+    rc_session_call(ctx->session, ctx->runLoopFn, rlArgs, 2, 8000);
+    if (!ctx->session->havePending) {
+        if (error) *error = [NSError errorWithDomain:@"ASTRA.RC" code:16
+                                            userInfo:@{NSLocalizedDescriptionKey: @"Legacy runloop pause failed"}];
+        return NO;
+    }
+    return YES;
+}
+
+int rc_run_custom_session(RCSpringBoardSessionBlock setupBlock, NSError **error)
+{
+    if (!setupBlock) return -1;
+    jbinfo_initialize_boot_constants();
+
+    pid_t livePid = RCDemoPIDForName("SpringBoard");
+    uint64_t proc = rc_proc_by_name("SpringBoard");
+    if (!proc || livePid <= 1) {
+        if (error) *error = [NSError errorWithDomain:@"ASTRA.RC" code:1
+                                            userInfo:@{NSLocalizedDescriptionKey: @"SpringBoard process not found"}];
+        return -1;
+    }
+    uint64_t task = proc_task(proc);
+    uint32_t pid = rc32_safe(proc + RC_LAYOUT->proc_pid);
+    uint64_t threads[16];
+    int n = rc_task_threads2(task, threads, 16);
+    uint64_t thread = n > 0 ? threads[0] : 0;
+    uint64_t tro = thread ? rc_tro_of(thread) : 0;
+    if (n < 1 || !tro || pid != (uint32_t)livePid ||
+        RCDemoPIDForName("SpringBoard") != livePid) {
+        if (error) *error = [NSError errorWithDomain:@"ASTRA.RC" code:2
+                                            userInfo:@{NSLocalizedDescriptionKey: @"SpringBoard main thread unavailable"}];
+        return -1;
+    }
+
+    g_rcMsgSend = (uint64_t)(uintptr_t)dlsym(RTLD_DEFAULT, "objc_msgSend");
+    if (!g_rcMsgSend) {
+        if (error) *error = [NSError errorWithDomain:@"ASTRA.RC" code:3
+                                            userInfo:@{NSLocalizedDescriptionKey: @"objc_msgSend lookup failed"}];
+        return -1;
+    }
+
+    rc_session s;
+    if (!rc_session_start(&s, thread, tro, task)) {
+        if (error) *error = [NSError errorWithDomain:@"ASTRA.RC" code:4
+                                            userInfo:@{NSLocalizedDescriptionKey: @"Legacy RemoteCall session start failed"}];
+        return -1;
+    }
+
+    void *rlModeSym = dlsym(RTLD_DEFAULT, "kCFRunLoopDefaultMode");
+    RCLegacyCustomCtx ctx = {
+        .session = &s,
+        .difftimeFn = (uint64_t)(uintptr_t)dlsym(RTLD_DEFAULT, "difftime"),
+        .runLoopFn = (uint64_t)(uintptr_t)dlsym(RTLD_DEFAULT, "CFRunLoopRunInMode"),
+        .runLoopMode = rlModeSym ? *(uint64_t *)rlModeSym : 0,
+    };
+    RCSpringBoardSessionOps ops = {
+        .ctx = &ctx,
+        .nsClass = RCLegacyOpsNSClass,
+        .sel = RCLegacyOpsSel,
+        .sendMsg = RCLegacyOpsSendMsg,
+        .callFn = RCLegacyOpsCallFn,
+        .phasePause = RCLegacyOpsPhasePause,
+    };
+
+    BOOL ok = setupBlock(&ops, error);
+
+    if (s.exPort) {
+        if (s.havePending) rc_session_stop(&s, 8000);
+        if (!g_rcSessionUnsafe) {
+            rc_install_actions(thread, tro, MACH_PORT_NULL);
+        }
+        mach_port_destruct(mach_task_self(), s.exPort, 0, 0);
+    }
+    return ok ? 0 : -1;
+}

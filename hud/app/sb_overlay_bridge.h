@@ -1,0 +1,56 @@
+#import <Foundation/Foundation.h>
+#import <CoreGraphics/CoreGraphics.h>
+#import "ff_scene_reader.h"
+
+NS_ASSUME_NONNULL_BEGIN
+
+typedef NS_ENUM(NSInteger, SBIconPreset) {
+    SBIconPresetTopLeft = 0,
+    SBIconPresetTopRight,
+    SBIconPresetMidLeft,
+    SBIconPresetMidRight,
+};
+
+typedef NS_ENUM(NSInteger, SBOrientationMode) {
+    SBOrientationAuto = 0,
+    SBOrientationLandscapeLeft,
+    SBOrientationLandscapeRight,
+    SBOrientationPortrait,
+};
+
+typedef struct {
+    BOOL isActive;
+    BOOL menuOpen;
+    SBIconPreset iconPreset;
+    SBOrientationMode orientationMode;
+    CGSize logicalScreenSize; // adjusted for current orientation
+    float sliderFOV;          // latest FOV value read from SpringBoard UISlider
+    BOOL sliderFOVChanged;
+    BOOL settingsChanged;
+} SBLiveHUDState;
+
+/// Initializes SpringBoard windows (overlay canvas, 56x56 floating orb icon, frosted menu)
+/// in a single safe parked RemoteCall session (works on both 39-bit Legacy and 42-bit Duo).
+BOOL SBOverlayStart(FFHUDSettings *ioSettings,
+                    void (^ _Nullable logger)(NSString *line),
+                    NSString * _Nullable * _Nullable outError);
+
+/// Shows or hides all HUD windows cleanly (icon + overlay) without restarting the session.
+void SBOverlaySetActive(BOOL active);
+
+/// Pushes a newly rendered PNG frame buffer to SpringBoard's overlay image view.
+/// Pass nil or empty data to clear to transparent.
+void SBOverlayPushPNGFrame(NSData * _Nullable pngData);
+
+/// Polls SpringBoard button/slider events, updates menu labels/toggles/transforms,
+/// and mutates `ioSettings` in place whenever the user interacts with the floating menu.
+void SBOverlayPollAndSync(FFHUDSettings *ioSettings,
+                          BOOL inMatch,
+                          int32_t enemyCount,
+                          NSString *statusSummary,
+                          SBLiveHUDState * _Nullable outState);
+
+/// Resets local handle state (used on respring or termination).
+void SBOverlayResetState(void);
+
+NS_ASSUME_NONNULL_END
