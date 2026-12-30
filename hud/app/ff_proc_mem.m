@@ -772,8 +772,9 @@ static BOOL FFScanPmapForGameModules(const FFTargetProcessInfo *target,
     uint64_t scStart = (uint64_t)(uintptr_t)_dyld_get_shared_cache_range(&scLen);
     uint64_t scEnd = (scStart && scLen > 0x10000000ULL) ? (scStart + (uint64_t)scLen) : 0;
     if (scStart && scEnd) {
-        uint32_t scMagic = FFProcReadU32ForTarget(target, scStart);
-        if (scMagic != 0x646c7964U) { // "dyld"
+        uint32_t scMagic = 0;
+        if (!FFProcMemReadForTarget(target, scStart, &scMagic, sizeof(scMagic)) ||
+            scMagic != 0x646c7964U) { // "dyld"
             scStart = 0;
             scEnd = 0;
         }
