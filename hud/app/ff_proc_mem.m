@@ -6,8 +6,10 @@
 
 #import <mach-o/dyld.h>
 #import <mach-o/loader.h>
+#import <pthread.h>
 #import <stdlib.h>
 #import <string.h>
+#import <strings.h>
 #import <sys/mman.h>
 #import <unistd.h>
 
@@ -52,6 +54,8 @@ static struct {
     uint32_t tlbGen;
     FFTLBEntry tlb[FF_TLB_SIZE];
 } gMem;
+
+static pthread_mutex_t gFFMemLock = PTHREAD_MUTEX_INITIALIZER;
 
 static uint64_t FFCanonicalKernelPtr(uint64_t raw, uint32_t bits) {
     if (bits != 39 && bits != 42) return 0;
@@ -319,9 +323,107 @@ BOOL FFProcMemInit(NSString **outError) {
 }
 
 void FFProcMemInvalidateTarget(void) {
+    pthread_mutex_lock(&gFFMemLock);
     memset(&gMem.target, 0, sizeof(gMem.target));
     gMem.hasTarget = NO;
     gMem.tlbGen++;
+    pthread_mutex_unlock(&gFFMemLock);
+}
+
+static BOOL FFMatchAnyKeyword(const char *procName, NSArray<NSString *> *keywords) {
+    if (!procName || !procName[0]) return NO;
+    if (strcasestr(procName, "freefire") != NULL || strcasestr(procName, "ffvn") != NULL) {
+        return YES;
+    }
+    for (NSString *kw in keywords) {
+        const char *k = kw.UTF8String;
+        if (k && *k && strcasestr(procName, k) != NULL) return YES;
+    }
+    return NO;
+}
+
+static BOOL FFFindGameProcessInKernel(NSArray<NSString *> *keywords,
+                                      pid_t *outPID,
+                                      uint64_t *outProc,
+                                      NSString **outSampleLog) {
+    const RCDemoLayout *layout = RCDemoCurrentLayout();
+    if (!layout || !layout->pid_hash_descriptor || layout->proc_name_count == 0) return NO;
+
+    uint64_t desc = 0;
+    if (!FFKRead64(layout->pid_hash_descriptor, &desc)) return NO;
+    unsigned shift = (unsigned)((desc >> 48) & 0x3f);
+    if (shift < 32 || shift > 63) return NO;
+    uint64_t mask = UINT64_MAX >> shift;
+    if (mask < 7 || mask > 65535 || (mask & (mask + 1)) != 0) return NO;
+
+    uint64_t table = FFPreflightPtr(desc, layout->kernel_va_bits);
+    if (!FFIsPreflightPtr(table, layout->kernel_va_bits)) return NO;
+
+    size_t bucketCount = (size_t)(mask + 1);
+    uint64_t *buckets = calloc(bucketCount, sizeof(uint64_t));
+    if (!buckets) return NO;
+
+    const size_t tableBytes = bucketCount * sizeof(uint64_t);
+    for (size_t off = 0; off < tableBytes; off += 4096) {
+        size_t chunk = (tableBytes - off) > 4096 ? 4096 : (tableBytes - off);
+        krw_kreadbuf(table + off, ((uint8_t *)buckets) + off, chunk);
+    }
+
+    pid_t selfPID = getpid();
+    pid_t matchedPID = -1;
+    uint64_t matchedProc = 0;
+    NSMutableArray<NSString *> *samples = outSampleLog ? [NSMutableArray array] : nil;
+    uint32_t scannedCount = 0;
+
+    for (size_t b = 0; b < bucketCount && matchedPID <= 1; ++b) {
+        uint64_t rawLink = buckets[b];
+        for (unsigned chain = 0; chain < 24 && rawLink; ++chain) {
+            uint64_t link = FFPreflightPtr(rawLink, layout->kernel_va_bits);
+            if (!FFIsPreflightPtr(link, layout->kernel_va_bits) || link < layout->proc_pid_hash_link) break;
+            uint64_t proc = link - layout->proc_pid_hash_link;
+            uint32_t pid = UINT32_MAX;
+            if (krw_kreadbuf(proc + layout->proc_pid, &pid, sizeof(pid)) != KRWStatusOK || pid <= 1 || pid > 99999) break;
+            scannedCount++;
+
+            if ((pid_t)pid != selfPID) {
+                char bestName[64] = {0};
+                for (uint32_t ni = 0; ni < layout->proc_name_count; ++ni) {
+                    char nm[64] = {0};
+                    if (krw_kreadbuf(proc + layout->proc_name[ni], nm, 32) == KRWStatusOK) {
+                        nm[31] = '\0';
+                        if (strlen(nm) > strlen(bestName)) strlcpy(bestName, nm, sizeof(bestName));
+                        if (FFMatchAnyKeyword(nm, keywords)) {
+                            matchedPID = (pid_t)pid;
+                            matchedProc = proc;
+                            break;
+                        }
+                    }
+                }
+                if (matchedPID <= 1 && samples && samples.count < 10 && bestName[0] && pid > 60) {
+                    if (strncmp(bestName, "com.apple.", 10) != 0 &&
+                        strcmp(bestName, "SpringBoard") != 0 &&
+                        strcmp(bestName, "backboardd") != 0) {
+                        [samples addObject:[NSString stringWithFormat:@"%s(%u)", bestName, pid]];
+                    }
+                }
+            }
+            if (matchedPID > 1) break;
+            if (!FFKRead64(link, &rawLink)) break;
+        }
+    }
+    free(buckets);
+
+    if (matchedPID <= 1 && samples && outSampleLog) {
+        *outSampleLog = [NSString stringWithFormat:@"pidhashtbl %u proc (%@)",
+                         scannedCount,
+                         samples.count ? [samples componentsJoinedByString:@", "] : @"chỉ thấy system"];
+    }
+    if (matchedPID > 1) {
+        if (outPID) *outPID = matchedPID;
+        if (outProc) *outProc = matchedProc;
+        return YES;
+    }
+    return NO;
 }
 
 static BOOL FFResolveTargetByNames(NSArray<NSString *> *names,
@@ -332,11 +434,15 @@ static BOOL FFResolveTargetByNames(NSArray<NSString *> *names,
     if (!outInfo) return NO;
 
     pid_t foundPID = -1;
-    for (NSString *name in names) {
-        pid_t p = RCDemoPIDForName(name.UTF8String);
-        if (p > 1) {
-            foundPID = p;
-            break;
+    uint64_t directProc = 0;
+    BOOL isSpringBoard = [names containsObject:@"SpringBoard"];
+    if (isSpringBoard) {
+        foundPID = RCDemoPIDForName("SpringBoard");
+    } else {
+        NSString *sampleLog = nil;
+        if (!FFFindGameProcessInKernel(names, &foundPID, &directProc, &sampleLog)) {
+            if (outError) *outError = sampleLog ?: @"Process not running";
+            return NO;
         }
     }
     if (foundPID <= 1) {
@@ -353,8 +459,8 @@ static BOOL FFResolveTargetByNames(NSArray<NSString *> *names,
         }
     }
 
-    uint64_t proc = 0, task = 0;
-    if (!RCDemoResolveProcByPID(foundPID, &proc, outError) ||
+    uint64_t proc = directProc, task = 0;
+    if ((!proc && !RCDemoResolveProcByPID(foundPID, &proc, outError)) ||
         !RCDemoResolveTaskForProc(proc, &task, outError)) {
         return NO;
     }
@@ -391,16 +497,23 @@ static BOOL FFResolveTargetByNames(NSArray<NSString *> *names,
 BOOL FFProcMemAttachByNames(NSArray<NSString *> *names,
                             FFTargetProcessInfo *outInfo,
                             NSString **outError) {
+    pthread_mutex_lock(&gFFMemLock);
+    FFTargetProcessInfo cachedCopy = gMem.target;
+    BOOL hadTarget = gMem.hasTarget;
+    pthread_mutex_unlock(&gFFMemLock);
+
     FFTargetProcessInfo resolved = {0};
-    if (!FFResolveTargetByNames(names, gMem.hasTarget ? &gMem.target : NULL, &resolved, outError)) {
+    if (!FFResolveTargetByNames(names, hadTarget ? &cachedCopy : NULL, &resolved, outError)) {
         return NO;
     }
+    pthread_mutex_lock(&gFFMemLock);
     if (!gMem.hasTarget || gMem.target.pid != resolved.pid || gMem.target.proc != resolved.proc) {
         gMem.target = resolved;
         gMem.hasTarget = YES;
         gMem.tlbGen++;
     }
     if (outInfo) *outInfo = gMem.target;
+    pthread_mutex_unlock(&gFFMemLock);
     return YES;
 }
 
@@ -417,17 +530,26 @@ static BOOL FFTranslateVAForTarget(const FFTargetProcessInfo *target,
     if (userVA < 0x100000000ULL || userVA >= 0x0000800000000000ULL) return NO;
     uint64_t userPage = userVA & ~kFFPageMask;
     uint32_t slotIdx = (uint32_t)(((userPage >> 14) ^ (uint64_t)target->pid) & (FF_TLB_SIZE - 1));
+    pthread_mutex_lock(&gFFMemLock);
     FFTLBEntry *e = &gMem.tlb[slotIdx];
     if (e->gen == gMem.tlbGen && e->pid == target->pid && e->userPage == userPage) {
         *outKernelVA = e->kernelPage + (userVA & kFFPageMask);
+        pthread_mutex_unlock(&gFFMemLock);
         return YES;
     }
+    uint32_t genSnap = gMem.tlbGen ? gMem.tlbGen : 1;
+    pthread_mutex_unlock(&gFFMemLock);
+
     uint64_t kaddr = 0;
     if (!FFWalkPmap(target->pmapRootVA, userVA, &kaddr)) return NO;
+
+    pthread_mutex_lock(&gFFMemLock);
+    e = &gMem.tlb[slotIdx];
     e->userPage = userPage;
     e->kernelPage = kaddr & ~kFFPageMask;
     e->pid = target->pid;
-    e->gen = gMem.tlbGen ? gMem.tlbGen : 1;
+    e->gen = genSnap;
+    pthread_mutex_unlock(&gFFMemLock);
     *outKernelVA = kaddr;
     return YES;
 }
@@ -616,8 +738,8 @@ BOOL FFProcMemLocateGameModules(FFTargetProcessInfo *info, NSString **outError) 
             !FFKReadPtr(cur + gMem.vmeNextOffset, &next)) break;
         uint64_t span = end > start ? (end - start) : 0;
 
-        // 1. Check Mach-O header for UnityFramework (__TEXT region is typically 50MB - 350MB)
-        if (!ufBase && span >= 0x4000000ULL && span <= 0x20000000ULL) {
+        // 1. Check Mach-O header for UnityFramework (__TEXT region is typically 32MB - 350MB)
+        if (!ufBase && span >= 0x2000000ULL && span <= 0x20000000ULL) {
             uint32_t magic = FFProcReadU32(start);
             if (magic == MH_MAGIC_64) {
                 if (FFCheckMachOIsUnityFramework(start, &ufSize, ufUUID, &hasUUID)) {

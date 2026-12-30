@@ -363,19 +363,38 @@ BOOL FFSceneReadFrame(const FFTargetProcessInfo *procInfo,
     outScene->inMatch = YES;
 
     // 2. Read Active Camera matrices & handle Wide-Cam FOV slider cleanly
+    uint64_t localPlayer = FFProcReadU64(matchObj + off->matchLocalPlayerOffset);
+    uint64_t followCam = 0;
+    uint64_t camCtrl = FFProcReadU64(matchGame + off->matchGameCamControllerOffset);
+    if (FFIsUserPtr(camCtrl) && off->camControllerFollowCamOffset) {
+        followCam = FFProcReadU64(camCtrl + off->camControllerFollowCamOffset);
+    }
+    if (!FFIsUserPtr(followCam) && FFIsUserPtr(localPlayer) && off->playerFollowCamOffset) {
+        followCam = FFProcReadU64(localPlayer + off->playerFollowCamOffset);
+    }
+
     uint64_t nativeCam = FFFindActiveNativeCamera(procInfo, off, matchGame);
     if (!FFIsUserPtr(nativeCam)) return YES;
 
     float liveFOV = FFProcReadF32(nativeCam + off->cameraFieldOfViewOffset);
     outScene->currentFOV = liveFOV;
     if (settings && settings->wideCamEnabled) {
-        if (!gFOVModified && liveFOV >= 25.0f && liveFOV <= 130.0f) {
+        if (!gFOVModified && liveFOV >= 25.0f && liveFOV <= 95.0f) {
             gOriginalFOV = liveFOV;
             gFOVModified = YES;
         }
+        float baseFOV = (gFOVModified && gOriginalFOV >= 35.0f && gOriginalFOV <= 90.0f) ? gOriginalFOV : 60.0f;
         float targetFOV = settings->wideCamFOV;
         if (targetFOV < 40.0f) targetFOV = 40.0f;
         if (targetFOV > 125.0f) targetFOV = 125.0f;
+
+        if (FFIsUserPtr(followCam) && off->followCamFOVOffset) {
+            float desiredDelta = targetFOV - baseFOV;
+            float curDelta = FFProcReadF32(followCam + off->followCamFOVOffset);
+            if (!isfinite(curDelta) || fabsf(curDelta - desiredDelta) > 0.2f) {
+                FFProcMemWrite(followCam + off->followCamFOVOffset, &desiredDelta, sizeof(desiredDelta));
+            }
+        }
         if (fabsf(liveFOV - targetFOV) > 0.25f) {
             FFProcMemWrite(nativeCam + off->cameraFieldOfViewOffset, &targetFOV, sizeof(targetFOV));
             uint16_t dirty = 0x0101;
@@ -383,6 +402,10 @@ BOOL FFSceneReadFrame(const FFTargetProcessInfo *procInfo,
         }
         outScene->currentFOV = targetFOV;
     } else if (gFOVModified) {
+        if (FFIsUserPtr(followCam) && off->followCamFOVOffset) {
+            float zeroDelta = 0.0f;
+            FFProcMemWrite(followCam + off->followCamFOVOffset, &zeroDelta, sizeof(zeroDelta));
+        }
         FFProcMemWrite(nativeCam + off->cameraFieldOfViewOffset, &gOriginalFOV, sizeof(gOriginalFOV));
         uint16_t dirty = 0x0101;
         FFProcMemWrite(nativeCam + off->cameraDirtyFlagsOffset, &dirty, sizeof(dirty));
@@ -405,7 +428,6 @@ BOOL FFSceneReadFrame(const FFTargetProcessInfo *procInfo,
     outScene->cameraPos = camPos;
 
     // 3. Collect all Player instances & identify LocalPlayer
-    uint64_t localPlayer = FFProcReadU64(matchObj + off->matchLocalPlayerOffset);
     int32_t localTeam = FFIsUserPtr(localPlayer) ? FFProcReadS32(localPlayer + off->playerTeamIndexOffset) : -1;
 
     uint64_t rawPlayers[FF_MAX_PLAYERS] = {0};
@@ -438,7 +460,7 @@ BOOL FFSceneReadFrame(const FFTargetProcessInfo *procInfo,
         if (isDead || isReallyDead) continue;
 
         int32_t team = FFProcReadS32(p + off->playerTeamIndexOffset);
-        BOOL sameTeam = (localTeam >= 0 && team == localTeam);
+        BOOL sameTeam = (localTeam > 0 && team == localTeam);
         if (sameTeam) continue;
 
         int32_t curHP = 0, maxHP = 200;

@@ -393,13 +393,29 @@ static BOOL FFInitIL2CPPContext(const FFTargetProcessInfo *pi,
     }
 
     // Locate MetadataRegistration -> fieldOffsets & types table by scanning for tdCount in __DATA_CONST
-    uint64_t tdCntPos = FFFindU64InRange(mr->dataConstStart, mr->dataConstEnd, ctx->tdCount, 8);
-    if (tdCntPos) {
-        uint64_t foPtr = FFProcReadU64(tdCntPos + 8);
-        // Look back for typesCount & types* (typically -0x20 and -0x18 before tdCount)
-        uint64_t typesPtr = FFProcReadU64(tdCntPos - 0x18);
-        if (foPtr >= mr->ufBase) ctx->fieldOffsetsTable = foPtr;
-        if (typesPtr >= mr->ufBase) ctx->typesTable = typesPtr;
+    for (uint64_t cur = mr->dataConstStart; cur + 8 <= mr->dataConstEnd; cur += 65536) {
+        size_t toRead = (size_t)MIN(65536ULL, mr->dataConstEnd - cur);
+        uint8_t *buf = malloc(toRead);
+        if (!buf) break;
+        if (FFProcMemRead(cur, buf, toRead)) {
+            for (size_t i = 0; i + 8 <= toRead; i += 8) {
+                uint64_t v = 0;
+                memcpy(&v, buf + i, 8);
+                if (v == (uint64_t)ctx->tdCount) {
+                    uint64_t pos = cur + i;
+                    uint64_t foPtr = FFProcReadU64(pos + 8);
+                    uint64_t typesPtr = FFProcReadU64(pos - 0x18);
+                    if (foPtr >= mr->ufBase && foPtr < mr->dataEnd &&
+                        typesPtr >= mr->ufBase && typesPtr < mr->dataEnd) {
+                        ctx->fieldOffsetsTable = foPtr;
+                        ctx->typesTable = typesPtr;
+                        break;
+                    }
+                }
+            }
+        }
+        free(buf);
+        if (ctx->fieldOffsetsTable) break;
     }
 
     FFLog(logger, @"IL2CPP: td=%u methods=%u acPtrs=%#llx fieldOffsets=%#llx",
@@ -648,12 +664,13 @@ BOOL FFResolveDynamicOffsets(const FFTargetProcessInfo *procInfo,
 
     uint64_t camSetFovFn = FFFindICallNativeFn(&mr, "UnityEngine.Camera::set_fieldOfView");
     if (camSetFovFn) {
-        uint32_t insns[24] = {0};
+        uint32_t insns[48] = {0};
         if (FFProcMemRead(camSetFovFn, insns, sizeof(insns))) {
-            for (int i = 10; i < 23; ++i) {
+            for (int i = 10; i < 46; ++i) {
                 uint64_t setFovImpl = 0;
                 if (FFDecodeBL(camSetFovFn + i * 4ULL, insns[i], &setFovImpl)) {
                     uint32_t fInsns[64] = {0};
+                    BOOL gotFov = NO;
                     if (FFProcMemRead(setFovImpl, fInsns, sizeof(fInsns))) {
                         for (int k = 0; k < 64; ++k) {
                             uint32_t ins = fInsns[k];
@@ -662,6 +679,7 @@ BOOL FFResolveDynamicOffsets(const FFTargetProcessInfo *procInfo,
                                 uint32_t off = ((ins >> 10) & 0xfffU) * 4U;
                                 if (off >= 0x100 && off <= 0x300) {
                                     outOffsets->cameraFieldOfViewOffset = off;
+                                    gotFov = YES;
                                 }
                             }
                             // strh w*, [x19, #imm] (0x79000000)
@@ -673,7 +691,7 @@ BOOL FFResolveDynamicOffsets(const FFTargetProcessInfo *procInfo,
                             }
                         }
                     }
-                    break;
+                    if (gotFov) break;
                 }
             }
         }

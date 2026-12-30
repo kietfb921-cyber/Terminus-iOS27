@@ -40,10 +40,14 @@ void SBOverlayPushPNGFrame(NSData * _Nullable pngData);
 /// Polls SpringBoard button/slider events, updates menu labels/toggles/transforms,
 /// and mutates `ioSettings` in place whenever the user interacts with the floating menu.
 void SBOverlayPollAndSync(FFHUDSettings *ioSettings,
+                          BOOL gameAttached,
                           BOOL inMatch,
                           int32_t enemyCount,
                           NSString *statusSummary,
                           SBLiveHUDState * _Nullable outState);
+
+/// Returns YES while user is dragging the icon/menu or has the menu open (used for 60 FPS scheduling).
+BOOL SBOverlayIsInteracting(void);
 
 /// Resets local handle state (used on respring or termination).
 void SBOverlayResetState(void);

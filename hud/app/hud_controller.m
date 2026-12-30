@@ -15,11 +15,13 @@
 #import <AVFoundation/AVFoundation.h>
 #import <UIKit/UIKit.h>
 #import <signal.h>
+#import <stdatomic.h>
 #import <stdlib.h>
 #import <string.h>
 #import <unistd.h>
 
 static dispatch_queue_t gWorkQueue = nil;
+static dispatch_queue_t gGameQueue = nil;
 static dispatch_source_t gTickTimer = nil;
 static AVAudioEngine *gAudioEngine = nil;
 static AVAudioPlayerNode *gAudioPlayer = nil;
@@ -29,17 +31,29 @@ static FFHUDSettings gSettings;
 static FFTargetProcessInfo gGameProc;
 static FFGameOffsets gGameOffsets;
 static HUDRenderTargetBuffer gRenderBuf;
-static BOOL gRunning = NO;
-static BOOL gPaused = NO;
-static BOOL gLastFrameBlank = YES;
+static atomic_bool gRunning = false;
+static atomic_bool gPaused = false;
+static atomic_bool gLastFrameBlank = true;
 static uint64_t gLoopCounter = 0;
 static uint64_t gLastGamePollTick = 0;
 static BOOL gKRWReady = NO;
-static BOOL gHasValidOffsets = NO;
+static atomic_bool gHasValidOffsets = false;
 static BOOL gHasMetadataOffsets = NO;
 static int gMetaWaitCount = 0;
 static pid_t gResolvedPID = -1;
 static uint8_t gResolvedUUID[16] = {0};
+
+static atomic_bool gGameAttached = false;
+static atomic_bool gLastInMatch = false;
+static atomic_int gLastEnemies = 0;
+static _Atomic float gLastFOV = 60.0f;
+static _Atomic NSInteger gEffOrientation = 1;
+static _Atomic double gPortraitW = 390.0;
+static _Atomic double gPortraitH = 844.0;
+static _Atomic double gLogicalW = 390.0;
+static _Atomic double gLogicalH = 844.0;
+static atomic_bool gGameTickBusy = false;
+static BOOL gLoggedProcMissOnce = NO;
 
 static AstraStatusCallback gOnStatus = nil;
 static AstraConfigSyncCallback gOnConfigSync = nil;
@@ -188,56 +202,31 @@ static void AstraInstallLifecycleGuards(void) {
 
 #pragma mark - Frame & Telemetry Tick
 
-static void AstraProcessOneTick(void) {
-    if (!gRunning) return;
-    gLoopCounter++;
+static void AstraRunGameTickAsync(void) {
+    if (!atomic_load(&gRunning) || atomic_load(&gPaused)) return;
 
-    // 1. Poll SpringBoard menu events, orientation & push current state
-    SBLiveHUDState sbState = {0};
-    NSString *sbStatusLine = nil;
-    if (gGameProc.pid > 1) {
-        if (!gHasValidOffsets) {
-            sbStatusLine = @"Đang dò offset động...";
-        }
-    } else {
-        sbStatusLine = @"Chờ mở Free Fire VN...";
-    }
+    FFHUDSettings settingsSnap = gSettings;
+    NSInteger effOri = atomic_load(&gEffOrientation);
+    CGSize portraitSz = CGSizeMake(atomic_load(&gPortraitW), atomic_load(&gPortraitH));
+    CGSize logicalSz = CGSizeMake(atomic_load(&gLogicalW), atomic_load(&gLogicalH));
 
-    // Track last scene summary outside static loop
-    static BOOL sLastInMatch = NO;
-    static int32_t sLastEnemies = 0;
-    static float sLastFOV = 60.0f;
-
-    SBOverlayPollAndSync(&gSettings, sLastInMatch, sLastEnemies, sbStatusLine, &sbState);
-
-    if ((sbState.settingsChanged || sbState.sliderFOVChanged) && gOnConfigSync) {
-        AstraHUDConfig updated = AstraFromFFSettings(gSettings);
-        AstraConfigSyncCallback syncCB = gOnConfigSync;
-        dispatch_async(dispatch_get_main_queue(), ^{
-            syncCB(updated);
-        });
-    }
-
-    if (gPaused) {
-        if (!gLastFrameBlank) {
-            SBOverlayPushPNGFrame(nil);
-            gLastFrameBlank = YES;
-        }
-        return;
-    }
-
-    // 2. Attach / re-attach to Free Fire VN when needed (every ~400ms if not yet attached, or waiting for metadata on cold start)
-    BOOL needAttach = (gGameProc.pid <= 1) || !gHasValidOffsets || (!gHasMetadataOffsets && gMetaWaitCount < 25);
-    if (needAttach && (gLoopCounter - gLastGamePollTick) >= 16) {
-        gLastGamePollTick = gLoopCounter;
+    // 1. Attach / re-attach via kernel pidhashtbl (throttled ~1.2s when idle -> <0.2% CPU)
+    BOOL hasOff = atomic_load(&gHasValidOffsets);
+    BOOL needAttach = (gGameProc.pid <= 1) || !hasOff || (!gHasMetadataOffsets && gMetaWaitCount < 25);
+    static uint64_t sLastAttachMs = 0;
+    uint64_t nowMs = (uint64_t)([[NSDate date] timeIntervalSince1970] * 1000.0);
+    uint64_t attachIntervalMs = (gGameProc.pid <= 1) ? 1200 : 400;
+    if (needAttach && (nowMs - sLastAttachMs) >= attachIntervalMs) {
+        sLastAttachMs = nowMs;
         FFTargetProcessInfo candidate = {0};
         NSString *attachErr = nil;
         NSArray<NSString *> *ffNames = @[@"FreeFireVN", @"FreeFire", @"freefireth", @"FreeFireMAX", @"FreeFireTH"];
         if (FFProcMemAttachByNames(ffNames, &candidate, &attachErr)) {
+            gLoggedProcMissOnce = NO;
             if (candidate.pid != gResolvedPID) {
                 FFProcMemInvalidateTarget();
                 FFProcMemAttachByNames(ffNames, &candidate, NULL);
-                gHasValidOffsets = NO;
+                atomic_store(&gHasValidOffsets, false);
                 gHasMetadataOffsets = NO;
                 gMetaWaitCount = 0;
                 gResolvedPID = candidate.pid;
@@ -246,18 +235,19 @@ static void AstraProcessOneTick(void) {
             NSString *modErr = nil;
             if (FFProcMemLocateGameModules(&candidate, &modErr)) {
                 gGameProc = candidate;
+                atomic_store(&gGameAttached, true);
                 BOOL hasMeta = (candidate.globalMetadataAddr != 0);
                 if (!hasMeta) gMetaWaitCount++;
                 BOOL uuidChanged = !candidate.hasUUID || memcmp(gResolvedUUID, candidate.unityFrameworkUUID, 16) != 0;
                 BOOL upgradedMeta = (!gHasMetadataOffsets && hasMeta);
-                if (!gHasValidOffsets || uuidChanged || upgradedMeta) {
+                if (!atomic_load(&gHasValidOffsets) || uuidChanged || upgradedMeta) {
                     if (candidate.hasUUID) memcpy(gResolvedUUID, candidate.unityFrameworkUUID, 16);
                     NSString *offErr = nil;
                     FFPopulateBaselineOffsets(&gGameOffsets);
                     if (FFResolveDynamicOffsets(&gGameProc, &gGameOffsets, ^(NSString *line) {
                         AstraEmitLog(line);
                     }, &offErr)) {
-                        gHasValidOffsets = YES;
+                        atomic_store(&gHasValidOffsets, true);
                         if (hasMeta || gGameOffsets.fromDynamicResolver) {
                             gHasMetadataOffsets = YES;
                         }
@@ -267,88 +257,159 @@ static void AstraProcessOneTick(void) {
                 }
             } else {
                 gGameProc = candidate;
+                atomic_store(&gGameAttached, true);
             }
         } else {
+            if (!gLoggedProcMissOnce && attachErr.length > 0) {
+                gLoggedProcMissOnce = YES;
+                AstraEmitLog([NSString stringWithFormat:@"[Game] Chưa thấy FreeFire: %@", attachErr]);
+            }
             if (gGameProc.pid > 1) {
                 AstraEmitLog(@"[Game] Free Fire VN đã thoát — chờ mở lại...");
             }
             memset(&gGameProc, 0, sizeof(gGameProc));
-            gHasValidOffsets = NO;
+            atomic_store(&gGameAttached, false);
+            atomic_store(&gHasValidOffsets, false);
             gHasMetadataOffsets = NO;
             gMetaWaitCount = 0;
             gResolvedPID = -1;
-            sLastInMatch = NO;
-            sLastEnemies = 0;
+            atomic_store(&gLastInMatch, false);
+            atomic_store(&gLastEnemies, 0);
         }
     }
 
-    // 3. Read scene & update overlay if attached and modules resolved
+    // 2. Read scene & update overlay if attached and modules resolved
     BOOL didDraw = NO;
-    if (gGameProc.pid > 1 && gHasValidOffsets && (gSettings.espEnabled || gSettings.wideCamEnabled)) {
+    if (gGameProc.pid > 1 && atomic_load(&gHasValidOffsets) && (settingsSnap.espEnabled || settingsSnap.wideCamEnabled)) {
         FFSceneSnapshot scene = {0};
-        if (FFSceneReadFrame(&gGameProc, &gGameOffsets, &gSettings, sbState.logicalScreenSize, &scene)) {
-            sLastInMatch = scene.inMatch;
-            sLastEnemies = scene.playerCount;
-            if (scene.currentFOV > 10.0f) sLastFOV = scene.currentFOV;
+        if (FFSceneReadFrame(&gGameProc, &gGameOffsets, &settingsSnap, logicalSz, &scene)) {
+            atomic_store(&gLastInMatch, scene.inMatch ? true : false);
+            atomic_store(&gLastEnemies, scene.playerCount);
+            if (scene.currentFOV > 10.0f) atomic_store(&gLastFOV, scene.currentFOV);
 
-            if (gSettings.espEnabled && scene.inMatch && scene.playerCount > 0) {
-                CGFloat renderScale = (sbState.portraitBounds.width > 500.0) ? 1.25 : 1.5;
-                if (HUDRendererPrepareBuffer(&gRenderBuf, sbState.portraitBounds, renderScale)) {
+            if (settingsSnap.espEnabled && scene.inMatch && scene.playerCount > 0) {
+                CGFloat renderScale = (portraitSz.width > 500.0) ? 1.25 : 1.5;
+                if (HUDRendererPrepareBuffer(&gRenderBuf, portraitSz, renderScale)) {
                     BOOL hasDrawable = NO;
-                    HUDRendererRenderScene(&gRenderBuf, &scene, &gSettings, sbState.effectiveOrientation, &hasDrawable);
+                    HUDRendererRenderScene(&gRenderBuf, &scene, &settingsSnap, effOri, &hasDrawable);
                     if (hasDrawable) {
                         NSData *png = HUDRendererEncodePNG(&gRenderBuf);
                         if (png.length > 0) {
                             SBOverlayPushPNGFrame(png);
-                            gLastFrameBlank = NO;
+                            atomic_store(&gLastFrameBlank, false);
                             didDraw = YES;
                         }
                     }
                 }
             }
         } else {
-            // Game may have exited or transitioned scenes; probe attachment on next check
-            sLastInMatch = NO;
-            sLastEnemies = 0;
-            if ((gLoopCounter - gLastGamePollTick) >= 30) {
-                gLastGamePollTick = gLoopCounter;
+            atomic_store(&gLastInMatch, false);
+            atomic_store(&gLastEnemies, 0);
+            if ((nowMs - sLastAttachMs) >= 1200) {
+                sLastAttachMs = nowMs;
                 FFTargetProcessInfo verify = {0};
                 if (!FFProcMemAttachByNames(@[@"FreeFireVN", @"FreeFire", @"freefireth", @"FreeFireMAX", @"FreeFireTH"], &verify, NULL) ||
                     verify.pid != gGameProc.pid) {
                     memset(&gGameProc, 0, sizeof(gGameProc));
-                    gHasValidOffsets = NO;
+                    atomic_store(&gGameAttached, false);
+                    atomic_store(&gHasValidOffsets, false);
                     gHasMetadataOffsets = NO;
                     gMetaWaitCount = 0;
                     gResolvedPID = -1;
                 }
             }
         }
-    } else if (gGameProc.pid > 1 && gHasValidOffsets) {
-        sLastInMatch = NO;
-        sLastEnemies = 0;
+    } else if (gGameProc.pid > 1 && atomic_load(&gHasValidOffsets)) {
+        atomic_store(&gLastInMatch, false);
+        atomic_store(&gLastEnemies, 0);
     }
 
-    if (!didDraw && !gLastFrameBlank) {
+    if (!didDraw && !atomic_exchange(&gLastFrameBlank, true)) {
         SBOverlayPushPNGFrame(nil);
-        gLastFrameBlank = YES;
     }
 
-    // 4. Periodically update SwiftUI status card (~every 400ms)
-    if ((gLoopCounter % 12) == 0) {
+    // 3. Periodically update SwiftUI status card (~every 500ms)
+    static uint64_t sLastStatusMs = 0;
+    if ((nowMs - sLastStatusMs) >= 500) {
+        sLastStatusMs = nowMs;
+        BOOL inMatch = atomic_load(&gLastInMatch);
+        int32_t enemies = atomic_load(&gLastEnemies);
+        float fov = atomic_load(&gLastFOV);
+        BOOL offOK = atomic_load(&gHasValidOffsets);
         NSString *statusMsg = nil;
         if (gGameProc.pid <= 1) {
             statusMsg = @"Menu nổi đã bật • Hãy mở Free Fire VN";
-        } else if (!gHasValidOffsets) {
+        } else if (!offOK) {
             statusMsg = [NSString stringWithFormat:@"Đã gắn PID %d • Đang giải mã metadata...", (int)gGameProc.pid];
-        } else if (sLastInMatch) {
-            statusMsg = [NSString stringWithFormat:@"Trong trận (PID %d) • %d mục tiêu", (int)gGameProc.pid, (int)sLastEnemies];
+        } else if (inMatch) {
+            statusMsg = [NSString stringWithFormat:@"Trong trận (PID %d) • %d mục tiêu", (int)gGameProc.pid, (int)enemies];
         } else {
             statusMsg = [NSString stringWithFormat:@"Đã gắn PID %d • Sẵn sàng ngoài sảnh", (int)gGameProc.pid];
         }
-        NSString *offMode = gHasValidOffsets
+        NSString *offMode = offOK
             ? (gGameOffsets.resolvedSourceSummary ?: (gGameOffsets.fromDynamicResolver ? @"Động" : @"Baseline"))
             : @"Chưa dò";
-        AstraEmitStatus(AstraPhaseRunning, 1.0f, statusMsg, sLastInMatch, sLastEnemies, sLastFOV, offMode);
+        AstraEmitStatus(AstraPhaseRunning, 1.0f, statusMsg, inMatch, enemies, fov, offMode);
+    }
+}
+
+static void AstraProcessOneTick(void) {
+    if (!atomic_load(&gRunning)) return;
+    gLoopCounter++;
+
+    BOOL attached = atomic_load(&gGameAttached);
+    BOOL inMatch  = atomic_load(&gLastInMatch);
+    int32_t enemies = atomic_load(&gLastEnemies);
+    BOOL interacting = SBOverlayIsInteracting();
+
+    // 60Hz when dragging / menu open / in-match; 30Hz (skip alternate ticks) when completely idle -> cool phone!
+    if (interacting || inMatch || (gLoopCounter & 1) == 0) {
+        SBLiveHUDState sbState = {0};
+        NSString *sbStatusLine = nil;
+        if (attached) {
+            if (!atomic_load(&gHasValidOffsets)) {
+                sbStatusLine = @"Đang dò offset động...";
+            }
+        } else {
+            sbStatusLine = @"Chờ mở Free Fire VN...";
+        }
+
+        SBOverlayPollAndSync(&gSettings, attached, inMatch, enemies, sbStatusLine, &sbState);
+
+        atomic_store(&gEffOrientation, sbState.effectiveOrientation);
+        atomic_store(&gPortraitW, sbState.portraitBounds.width);
+        atomic_store(&gPortraitH, sbState.portraitBounds.height);
+        atomic_store(&gLogicalW, sbState.logicalScreenSize.width);
+        atomic_store(&gLogicalH, sbState.logicalScreenSize.height);
+
+        if ((sbState.settingsChanged || sbState.sliderFOVChanged) && gOnConfigSync) {
+            AstraHUDConfig updated = AstraFromFFSettings(gSettings);
+            AstraConfigSyncCallback syncCB = gOnConfigSync;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                syncCB(updated);
+            });
+        }
+    }
+
+    if (atomic_load(&gPaused)) {
+        if (!atomic_exchange(&gLastFrameBlank, true)) {
+            SBOverlayPushPNGFrame(nil);
+        }
+        return;
+    }
+
+    // Dispatch game attach / scene scan onto gGameQueue so UI dragging NEVER drops below 60 FPS!
+    uint64_t gameDiv = inMatch ? 2 : (attached ? 6 : 60); // 30Hz in-match, 10Hz lobby, ~1s when game not started
+    if ((gLoopCounter % gameDiv) == 1 || !gGameQueue) {
+        if (!gGameQueue) {
+            gGameQueue = dispatch_queue_create("com.astra.hud.game", DISPATCH_QUEUE_SERIAL);
+        }
+        if (!atomic_exchange(&gGameTickBusy, true)) {
+            dispatch_async(gGameQueue, ^{
+                AstraRunGameTickAsync();
+                atomic_store(&gGameTickBusy, false);
+            });
+        }
     }
 }
 
@@ -368,10 +429,13 @@ void AstraHUDLaunch(AstraHUDConfig initialConfig,
     if (!gWorkQueue) {
         gWorkQueue = dispatch_queue_create("com.astra.hud.worker", DISPATCH_QUEUE_SERIAL);
     }
+    if (!gGameQueue) {
+        gGameQueue = dispatch_queue_create("com.astra.hud.game", DISPATCH_QUEUE_SERIAL);
+    }
 
     dispatch_async(gWorkQueue, ^{
-        if (gRunning) {
-            gPaused = NO;
+        if (atomic_load(&gRunning)) {
+            atomic_store(&gPaused, false);
             SBOverlaySetActive(YES);
             AstraStartAudioKeepalive();
             AstraEmitStatus(AstraPhaseRunning, 1.0f, @"Menu nổi đã hiển thị lại", NO, 0, gSettings.wideCamFOV, @"Sẵn sàng");
@@ -439,11 +503,12 @@ void AstraHUDLaunch(AstraHUDConfig initialConfig,
 
         AstraStartAudioKeepalive();
 
-        gRunning = YES;
-        gPaused = NO;
-        gLastFrameBlank = YES;
+        atomic_store(&gRunning, true);
+        atomic_store(&gPaused, false);
+        atomic_store(&gLastFrameBlank, true);
         gLoopCounter = 0;
         gLastGamePollTick = 0;
+        gLoggedProcMissOnce = NO;
 
         AstraEmitStatus(AstraPhaseRunning, 1.0f, @"Icon nổi đã bật • Vào Free Fire VN để sử dụng", NO, 0, gSettings.wideCamFOV, @"Chờ Game");
 
@@ -452,8 +517,8 @@ void AstraHUDLaunch(AstraHUDConfig initialConfig,
             gTickTimer = nil;
         }
         gTickTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, gWorkQueue);
-        uint64_t intervalNs = 25 * NSEC_PER_MSEC; // 40 Hz (smooth drag + responsive ESP)
-        dispatch_source_set_timer(gTickTimer, dispatch_time(DISPATCH_TIME_NOW, intervalNs), intervalNs, 4 * NSEC_PER_MSEC);
+        uint64_t intervalNs = 16 * NSEC_PER_MSEC; // 60 FPS for silky drag + HUD
+        dispatch_source_set_timer(gTickTimer, dispatch_time(DISPATCH_TIME_NOW, intervalNs), intervalNs, 1 * NSEC_PER_MSEC);
         dispatch_source_set_event_handler(gTickTimer, ^{
             AstraProcessOneTick();
         });
@@ -474,22 +539,22 @@ void AstraHUDUpdateConfig(AstraHUDConfig config) {
 void AstraHUDSetFloatingVisible(BOOL visible) {
     if (!gWorkQueue) return;
     dispatch_async(gWorkQueue, ^{
-        gPaused = !visible;
+        atomic_store(&gPaused, visible ? false : true);
         SBOverlaySetActive(visible);
         if (visible) {
             AstraStartAudioKeepalive();
             AstraEmitStatus(AstraPhaseRunning, 1.0f, @"Menu nổi đã bật", NO, 0, gSettings.wideCamFOV, @"Sẵn sàng");
         } else {
             SBOverlayPushPNGFrame(nil);
-            gLastFrameBlank = YES;
+            atomic_store(&gLastFrameBlank, true);
             AstraEmitStatus(AstraPhasePaused, 1.0f, @"Đã ẩn menu nổi", NO, 0, gSettings.wideCamFOV, @"Tạm ẩn");
         }
     });
 }
 
 void AstraHUDShutdown(void) {
-    gRunning = NO;
-    gPaused = YES;
+    atomic_store(&gRunning, false);
+    atomic_store(&gPaused, true);
     if (gTickTimer) {
         dispatch_source_cancel(gTickTimer);
         gTickTimer = nil;
@@ -499,7 +564,10 @@ void AstraHUDShutdown(void) {
     HUDRendererDestroyBuffer(&gRenderBuf);
     FFProcMemInvalidateTarget();
     memset(&gGameProc, 0, sizeof(gGameProc));
-    gHasValidOffsets = NO;
+    atomic_store(&gGameAttached, false);
+    atomic_store(&gHasValidOffsets, false);
+    atomic_store(&gLastInMatch, false);
+    atomic_store(&gLastEnemies, 0);
     gHasMetadataOffsets = NO;
     gMetaWaitCount = 0;
     gResolvedPID = -1;
@@ -514,7 +582,7 @@ void AstraHUDTriggerRespring(void (^onDone)(BOOL ok, NSString *message)) {
     dispatch_queue_t q = gWorkQueue ?: dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
     dispatch_async(q, ^{
         AstraEmitLog(@"[AstraHUD] Đang dọn dẹp trước khi Respring...");
-        gRunning = NO;
+        atomic_store(&gRunning, false);
         if (gTickTimer) {
             dispatch_source_cancel(gTickTimer);
             gTickTimer = nil;

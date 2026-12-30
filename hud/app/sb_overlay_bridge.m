@@ -35,20 +35,25 @@ enum {
     kSBCtrlLastEventBtn    = 0x038, // uint64_t (UIButton *)
     kSBCtrlSliderFOV       = 0x040, // float
     kSBCtrlDeviceOri       = 0x048, // int64_t (`UIInterfaceOrientation`)
-    kSBCtrlIconTargetX     = 0x050, // double
+    kSBCtrlIconTargetX     = 0x050, // double (contiguous 16B X/Y)
     kSBCtrlIconTargetY     = 0x058, // double
     kSBCtrlScratchStatStr  = 0x060, // NSString *
     kSBCtrlScratchFovStr   = 0x068, // NSString *
     kSBCtrlScratchNum      = 0x070, // NSNumber *
-    kSBCtrlMenuTargetX     = 0x078, // double
     kSBCtrlBadgeStrBase    = 0x080, // 8 x uint64_t (NSString *)
     kSBCtrlBadgeColorBase  = 0x0C0, // 8 x uint64_t (UIColor *)
-    kSBCtrlMenuTargetY     = 0x100, // double
-    kSBCtrlWinRotRad       = 0x108, // double
+    kSBCtrlMenuTargetX     = 0x100, // double (contiguous 16B X/Y)
+    kSBCtrlMenuTargetY     = 0x108, // double
     kSBCtrlIconPanState    = 0x110, // int64_t
     kSBCtrlIconPanPt       = 0x118, // double x, double y (16 bytes)
     kSBCtrlMenuPanState    = 0x128, // int64_t
     kSBCtrlMenuPanPt       = 0x130, // double x, double y (16 bytes)
+    kSBCtrlWinRotRad       = 0x140, // double
+    kSBCtrlMenuWinW        = 0x148, // double
+    kSBCtrlMenuWinH        = 0x150, // double
+    kSBCtrlMenuCardX       = 0x158, // double
+    kSBCtrlMenuCardY       = 0x160, // double
+    kSBCtrlOriColBase      = 0x168, // 3 x uint64_t (UIColor *)
     kSBCtrlStatusCStr      = 0x200, // char[128]
     kSBCtrlFovCStr         = 0x280, // char[64]
     kSBCtrlTempCStr        = 0x300, // char[256]
@@ -75,6 +80,8 @@ static struct {
     uint64_t offStrVA;
     uint64_t greenColorVA;
     uint64_t mutedColorVA;
+    uint64_t oriIdleColorVA;
+    uint64_t oriActiveColorVA;
 
     // Cached KVC keyPath strings (created once and retained in keepAlive)
     uint64_t kBW, kBH, kPX, kPY, kRotZ, kCornerRadius, kBorderWidth;
@@ -85,6 +92,8 @@ static struct {
     uint64_t lastHandledEventCount;
     BOOL menuOpen;
     SBOrientationMode orientationMode;
+    SBOrientationMode lastSyncedOriMode;
+    BOOL hasSyncedOriMode;
     CGPoint iconPos;
     CGPoint menuPos;
     BOOL draggingIcon;
@@ -92,6 +101,7 @@ static struct {
     CGPoint iconDragOffset;
     CGPoint menuDragOffset;
     double lastAppliedRot;
+    NSInteger lastEffOri;
     float lastObservedSliderFOV;
     float lastDisplayedFOV;
     FFHUDSettings lastSyncedSettings;
@@ -657,15 +667,18 @@ static BOOL SBRunSetupInSpringBoard(const RCSpringBoardSessionOps *ops,
     uint64_t rowBgCol  = SBMakeColorRGBA(ops, colorCls, cgSpace, cgColorCreateFn, cgColorReleaseFn, 0.56, 0.56, 0.58, 0.24, keepAlive, NULL, error);
     uint64_t borderCol = SBMakeColorRGBA(ops, colorCls, cgSpace, cgColorCreateFn, cgColorReleaseFn, 0.20, 0.78, 0.98, 0.75, keepAlive, &borderCGCol, error);
     uint64_t closeBg   = SBMakeColorRGBA(ops, colorCls, cgSpace, cgColorCreateFn, cgColorReleaseFn, 1.00, 0.23, 0.19, 0.85, keepAlive, NULL, error);
-    uint64_t presetBg  = SBMakeColorRGBA(ops, colorCls, cgSpace, cgColorCreateFn, cgColorReleaseFn, 0.20, 0.78, 0.98, 0.24, keepAlive, NULL, error);
+    uint64_t presetBg  = SBMakeColorRGBA(ops, colorCls, cgSpace, cgColorCreateFn, cgColorReleaseFn, 0.20, 0.78, 0.98, 0.22, keepAlive, NULL, error);
+    uint64_t activeBg  = SBMakeColorRGBA(ops, colorCls, cgSpace, cgColorCreateFn, cgColorReleaseFn, 0.20, 0.78, 0.98, 0.65, keepAlive, NULL, error);
     if (cgColorSpaceReleaseFn) {
         ops->callFn(ops->ctx, cgColorSpaceReleaseFn, 1, &cgSpace, NULL, error);
     }
     SB_CHECK(clearCol && whiteCol && cyanCol && greenCol && grayCol &&
-             cardBg && iconBg && rowBgCol && borderCol && borderCGCol && closeBg && presetBg);
+             cardBg && iconBg && rowBgCol && borderCol && borderCGCol && closeBg && presetBg && activeBg);
 
     gSB.greenColorVA = greenCol;
     gSB.mutedColorVA = grayCol;
+    gSB.oriIdleColorVA = presetBg;
+    gSB.oriActiveColorVA = activeBg;
     SB_CHECK((gSB.onStrVA  = SBMakeStr(ops, strCls, keepAlive, "● BẬT", error)) != 0);
     SB_CHECK((gSB.offStrVA = SBMakeStr(ops, strCls, keepAlive, "○ TẮT", error)) != 0);
 
@@ -741,6 +754,7 @@ static BOOL SBRunSetupInSpringBoard(const RCSpringBoardSessionOps *ops,
     SB_CHECK(SBSetLayerBoundsAndPos(ops, iconWin, cfNumberCreateFn, keepAlive, numCache, 44.0, 120.0, 56.0, 56.0, error));
 
     SB_CHECK(ops->sendMsg(ops->ctx, viewCls, "new", 0, 0, 0, 0, 0, &iconCard, error) && iconCard);
+    SB_CHECK(SBKeep(ops, keepAlive, iconCard, error));
     SB_CHECK(ops->sendMsg(ops->ctx, iconCard, "setBackgroundColor:", 1, iconBg, 0, 0, 0, NULL, error));
     SB_CHECK(SBSetLayerBoundsAndPos(ops, iconCard, cfNumberCreateFn, keepAlive, numCache, 28.0, 28.0, 56.0, 56.0, error));
     SB_CHECK(SBSetViewCornerAndBorder(ops, iconCard, cfNumberCreateFn, keepAlive, numCache, 28.0, 1.6, borderCGCol, error));
@@ -812,6 +826,7 @@ static BOOL SBRunSetupInSpringBoard(const RCSpringBoardSessionOps *ops,
     SB_CHECK(SBSetLayerBoundsAndPos(ops, menuWin, cfNumberCreateFn, keepAlive, numCache, portW * 0.5, portH * 0.5, menuW, menuH, error));
 
     SB_CHECK(ops->sendMsg(ops->ctx, viewCls, "new", 0, 0, 0, 0, 0, &menuCard, error) && menuCard);
+    SB_CHECK(SBKeep(ops, keepAlive, menuCard, error));
     SB_CHECK(ops->sendMsg(ops->ctx, menuCard, "setBackgroundColor:", 1, cardBg, 0, 0, 0, NULL, error));
     SB_CHECK(SBSetLayerBoundsAndPos(ops, menuCard, cfNumberCreateFn, keepAlive, numCache, menuW * 0.5, menuH * 0.5, menuW, menuH, error));
     SB_CHECK(SBSetViewCornerAndBorder(ops, menuCard, cfNumberCreateFn, keepAlive, numCache, 20.0, 1.3, borderCGCol, error));
@@ -983,7 +998,7 @@ static BOOL SBRunSetupInSpringBoard(const RCSpringBoardSessionOps *ops,
         uint64_t b = 0;
         SB_CHECK(ops->sendMsg(ops->ctx, btnCls, "new", 0, 0, 0, 0, 0, &b, error) && b);
         SB_CHECK(SBKeep(ops, keepAlive, b, error));
-        SB_CHECK(ops->sendMsg(ops->ctx, b, "setBackgroundColor:", 1, presetBg, 0, 0, 0, NULL, error));
+        SB_CHECK(ops->sendMsg(ops->ctx, b, "setBackgroundColor:", 1, (i == 0) ? activeBg : presetBg, 0, 0, 0, NULL, error));
         SB_CHECK(ops->sendMsg(ops->ctx, b, "setTitle:forState:", 2, SBMakeStr(ops, strCls, 0, kOriTitles[i], error), 0, 0, 0, NULL, error));
         SB_CHECK(ops->sendMsg(ops->ctx, b, "setTitleColor:forState:", 2, whiteCol, 0, 0, 0, NULL, error));
         if (fontTiny && setFontSel) {
@@ -998,22 +1013,27 @@ static BOOL SBRunSetupInSpringBoard(const RCSpringBoardSessionOps *ops,
                               eventQueue, addObjSel, (uint64_t)UIControlEventTouchUpInside, 0, NULL, error));
         SB_CHECK(ops->sendMsg(ops->ctx, menuCard, "addSubview:", 1, b, 0, 0, 0, NULL, error));
         gSB.oriBtnVA[i] = b;
+        uint64_t oriCol = (i == 0) ? activeBg : presetBg;
+        SB_CHECK(FFProcMemWriteForTarget(&gSB.target, gSB.ctrlVA + kSBCtrlOriColBase + (uint64_t)i * 8, &oriCol, 8));
     }
 
     SB_LOG(@"[SB] 4/5 Đã dựng Menu kéo thả trên SpringBoard");
     if (ops->phasePause) SB_CHECK(ops->phasePause(ops->ctx, @"astra-phase-3", error));
 
     // 10. Initialize shared control slots cleanly (overlayWin starts hidden=YES + non-hit-testable)
-    SB_PROG(0.92f, @"Đang gắn đồng bộ dữ liệu ESP & kéo thả 40Hz...");
+    SB_PROG(0.92f, @"Đang gắn đồng bộ dữ liệu ESP & kéo thả 60Hz...");
     uint8_t bTrue = 1, bFalse = 0;
     uint64_t zeroLen = 0;
     const char *initStatusCStr = "Chờ mở Free Fire VN...";
     double initIconX = 44.0, initIconY = 120.0;
     double initMenuX = portW * 0.5, initMenuY = portH * 0.5;
     double initRot = 0.0;
+    double initWinW = menuW, initWinH = menuH;
+    double initCardX = menuW * 0.5, initCardY = menuH * 0.5;
     gSB.iconPos = CGPointMake(initIconX, initIconY);
     gSB.menuPos = CGPointMake(initMenuX, initMenuY);
     gSB.lastAppliedRot = 0.0;
+    gSB.lastEffOri = 1;
 
     SB_CHECK(FFProcMemWriteForTarget(&gSB.target, gSB.ctrlVA + kSBCtrlActiveBufLen, &zeroLen, 8));
     SB_CHECK(FFProcMemWriteForTarget(&gSB.target, gSB.ctrlVA + kSBCtrlMenuHidden, &bTrue, 1));
@@ -1024,6 +1044,10 @@ static BOOL SBRunSetupInSpringBoard(const RCSpringBoardSessionOps *ops,
     SB_CHECK(FFProcMemWriteForTarget(&gSB.target, gSB.ctrlVA + kSBCtrlMenuTargetX, &initMenuX, sizeof(double)));
     SB_CHECK(FFProcMemWriteForTarget(&gSB.target, gSB.ctrlVA + kSBCtrlMenuTargetY, &initMenuY, sizeof(double)));
     SB_CHECK(FFProcMemWriteForTarget(&gSB.target, gSB.ctrlVA + kSBCtrlWinRotRad, &initRot, sizeof(double)));
+    SB_CHECK(FFProcMemWriteForTarget(&gSB.target, gSB.ctrlVA + kSBCtrlMenuWinW, &initWinW, sizeof(double)));
+    SB_CHECK(FFProcMemWriteForTarget(&gSB.target, gSB.ctrlVA + kSBCtrlMenuWinH, &initWinH, sizeof(double)));
+    SB_CHECK(FFProcMemWriteForTarget(&gSB.target, gSB.ctrlVA + kSBCtrlMenuCardX, &initCardX, sizeof(double)));
+    SB_CHECK(FFProcMemWriteForTarget(&gSB.target, gSB.ctrlVA + kSBCtrlMenuCardY, &initCardY, sizeof(double)));
     SB_CHECK(FFProcMemWriteForTarget(&gSB.target, gSB.ctrlVA + kSBCtrlStatusCStr, initStatusCStr, strlen(initStatusCStr) + 1));
     SB_CHECK(FFProcMemWriteForTarget(&gSB.target, gSB.ctrlVA + kSBCtrlFovCStr, fovInitBuf, strlen(fovInitBuf) + 1));
     float initSliderFov = initialSettings.wideCamFOV;
@@ -1087,18 +1111,26 @@ static BOOL SBRunSetupInSpringBoard(const RCSpringBoardSessionOps *ops,
     SB_CHECK(SBAppendSlotArgSetter(ops, invCls, tickOps, keepAlive, iconWin, "setHidden:", gSB.ctrlVA + kSBCtrlIconHidden, 2, error));
     SB_CHECK(SBAppendSlotArgSetter(ops, invCls, tickOps, keepAlive, overlayWin, "setHidden:", gSB.ctrlVA + kSBCtrlOverlayHidden, 2, error));
 
-    uint64_t iconLayer = 0, menuLayer = 0;
+    uint64_t iconLayer = 0, iconCardLayer = 0, menuLayer = 0, menuCardLayer = 0;
     SB_CHECK(ops->sendMsg(ops->ctx, iconWin, "layer", 0, 0, 0, 0, 0, &iconLayer, error) && iconLayer);
+    SB_CHECK(ops->sendMsg(ops->ctx, iconCard, "layer", 0, 0, 0, 0, 0, &iconCardLayer, error) && iconCardLayer);
     SB_CHECK(ops->sendMsg(ops->ctx, menuWin, "layer", 0, 0, 0, 0, 0, &menuLayer, error) && menuLayer);
+    SB_CHECK(ops->sendMsg(ops->ctx, menuCard, "layer", 0, 0, 0, 0, 0, &menuCardLayer, error) && menuCardLayer);
     SB_CHECK(SBKeep(ops, keepAlive, iconLayer, error));
+    SB_CHECK(SBKeep(ops, keepAlive, iconCardLayer, error));
     SB_CHECK(SBKeep(ops, keepAlive, menuLayer, error));
+    SB_CHECK(SBKeep(ops, keepAlive, menuCardLayer, error));
 
     SB_CHECK(SBAppendDoubleLayerKeyPathUpdater(ops, invCls, numCls, tickOps, keepAlive, iconLayer, gSB.kPX, gSB.ctrlVA + kSBCtrlIconTargetX, gSB.ctrlVA + kSBCtrlScratchNum, error));
     SB_CHECK(SBAppendDoubleLayerKeyPathUpdater(ops, invCls, numCls, tickOps, keepAlive, iconLayer, gSB.kPY, gSB.ctrlVA + kSBCtrlIconTargetY, gSB.ctrlVA + kSBCtrlScratchNum, error));
-    SB_CHECK(SBAppendDoubleLayerKeyPathUpdater(ops, invCls, numCls, tickOps, keepAlive, iconLayer, gSB.kRotZ, gSB.ctrlVA + kSBCtrlWinRotRad, gSB.ctrlVA + kSBCtrlScratchNum, error));
+    SB_CHECK(SBAppendDoubleLayerKeyPathUpdater(ops, invCls, numCls, tickOps, keepAlive, iconCardLayer, gSB.kRotZ, gSB.ctrlVA + kSBCtrlWinRotRad, gSB.ctrlVA + kSBCtrlScratchNum, error));
     SB_CHECK(SBAppendDoubleLayerKeyPathUpdater(ops, invCls, numCls, tickOps, keepAlive, menuLayer, gSB.kPX, gSB.ctrlVA + kSBCtrlMenuTargetX, gSB.ctrlVA + kSBCtrlScratchNum, error));
     SB_CHECK(SBAppendDoubleLayerKeyPathUpdater(ops, invCls, numCls, tickOps, keepAlive, menuLayer, gSB.kPY, gSB.ctrlVA + kSBCtrlMenuTargetY, gSB.ctrlVA + kSBCtrlScratchNum, error));
-    SB_CHECK(SBAppendDoubleLayerKeyPathUpdater(ops, invCls, numCls, tickOps, keepAlive, menuLayer, gSB.kRotZ, gSB.ctrlVA + kSBCtrlWinRotRad, gSB.ctrlVA + kSBCtrlScratchNum, error));
+    SB_CHECK(SBAppendDoubleLayerKeyPathUpdater(ops, invCls, numCls, tickOps, keepAlive, menuLayer, gSB.kBW, gSB.ctrlVA + kSBCtrlMenuWinW, gSB.ctrlVA + kSBCtrlScratchNum, error));
+    SB_CHECK(SBAppendDoubleLayerKeyPathUpdater(ops, invCls, numCls, tickOps, keepAlive, menuLayer, gSB.kBH, gSB.ctrlVA + kSBCtrlMenuWinH, gSB.ctrlVA + kSBCtrlScratchNum, error));
+    SB_CHECK(SBAppendDoubleLayerKeyPathUpdater(ops, invCls, numCls, tickOps, keepAlive, menuCardLayer, gSB.kPX, gSB.ctrlVA + kSBCtrlMenuCardX, gSB.ctrlVA + kSBCtrlScratchNum, error));
+    SB_CHECK(SBAppendDoubleLayerKeyPathUpdater(ops, invCls, numCls, tickOps, keepAlive, menuCardLayer, gSB.kPY, gSB.ctrlVA + kSBCtrlMenuCardY, gSB.ctrlVA + kSBCtrlScratchNum, error));
+    SB_CHECK(SBAppendDoubleLayerKeyPathUpdater(ops, invCls, numCls, tickOps, keepAlive, menuCardLayer, gSB.kRotZ, gSB.ctrlVA + kSBCtrlWinRotRad, gSB.ctrlVA + kSBCtrlScratchNum, error));
 
     SB_CHECK(SBAppendPanReader(ops, invCls, tickOps, keepAlive, panIcon, overlayWin, gSB.ctrlVA + kSBCtrlIconPanState, gSB.ctrlVA + kSBCtrlIconPanPt, error));
     SB_CHECK(SBAppendPanReader(ops, invCls, tickOps, keepAlive, panMenu, overlayWin, gSB.ctrlVA + kSBCtrlMenuPanState, gSB.ctrlVA + kSBCtrlMenuPanPt, error));
@@ -1106,10 +1138,14 @@ static BOOL SBRunSetupInSpringBoard(const RCSpringBoardSessionOps *ops,
     SB_CHECK(SBAppendGetterToSlot(ops, invCls, tickOps, keepAlive, eventQueue, "count", gSB.ctrlVA + kSBCtrlEventCount, error));
     SB_CHECK(SBAppendGetterToSlot(ops, invCls, tickOps, keepAlive, eventQueue, "lastObject", gSB.ctrlVA + kSBCtrlLastEventBtn, error));
     SB_CHECK(SBAppendGetterToSlot(ops, invCls, tickOps, keepAlive, fovSlider, "value", gSB.ctrlVA + kSBCtrlSliderFOV, error));
-    uint64_t oriSel = ops->sel(ops->ctx, "interfaceOrientation");
-    if (oriSel) {
+    uint64_t actOriSel = ops->sel(ops->ctx, "activeInterfaceOrientation");
+    uint64_t canActOri = 0;
+    if (actOriSel && ops->sendMsg(ops->ctx, app, "respondsToSelector:", 1, actOriSel, 0, 0, 0, &canActOri, error) && (canActOri & 0xff)) {
+        SB_CHECK(SBAppendGetterToSlot(ops, invCls, tickOps, keepAlive, app, "activeInterfaceOrientation", gSB.ctrlVA + kSBCtrlDeviceOri, error));
+    } else {
+        uint64_t oriSel = ops->sel(ops->ctx, "interfaceOrientation");
         uint64_t canOri = 0;
-        if (ops->sendMsg(ops->ctx, windowScene, "respondsToSelector:", 1, oriSel, 0, 0, 0, &canOri, error) && (canOri & 0xff)) {
+        if (oriSel && ops->sendMsg(ops->ctx, windowScene, "respondsToSelector:", 1, oriSel, 0, 0, 0, &canOri, error) && (canOri & 0xff)) {
             SB_CHECK(SBAppendGetterToSlot(ops, invCls, tickOps, keepAlive, windowScene, "interfaceOrientation", gSB.ctrlVA + kSBCtrlDeviceOri, error));
         }
     }
@@ -1144,6 +1180,10 @@ static BOOL SBRunSetupInSpringBoard(const RCSpringBoardSessionOps *ops,
         SB_CHECK(SBAppendSlotArgSetter(ops, invCls, tickOps, keepAlive, badgeLblVA[i], "setTextColor:",
                                        gSB.ctrlVA + kSBCtrlBadgeColorBase + (uint64_t)i * 8, 2, error));
     }
+    for (int i = 0; i < 3; ++i) {
+        SB_CHECK(SBAppendSlotArgSetter(ops, invCls, tickOps, keepAlive, gSB.oriBtnVA[i], "setBackgroundColor:",
+                                       gSB.ctrlVA + kSBCtrlOriColBase + (uint64_t)i * 8, 2, error));
+    }
 
     if (ops->phasePause) SB_CHECK(ops->phasePause(ops->ctx, @"astra-phase-4", error));
 
@@ -1160,8 +1200,8 @@ static BOOL SBRunSetupInSpringBoard(const RCSpringBoardSessionOps *ops,
     SB_CHECK(ops->sendMsg(ops->ctx, masterInv, "invoke", 0, 0, 0, 0, 0, NULL, error));
 
     SB_CHECK(atofFn != 0);
-    char timerRateBuf[16] = "0.025";
-    SB_CHECK(FFProcMemWriteForTarget(&gSB.target, gSB.ctrlVA + kSBCtrlTempCStr, timerRateBuf, sizeof("0.025")));
+    char timerRateBuf[16] = "0.016";
+    SB_CHECK(FFProcMemWriteForTarget(&gSB.target, gSB.ctrlVA + kSBCtrlTempCStr, timerRateBuf, sizeof("0.016")));
     uint64_t rateArg = gSB.ctrlVA + kSBCtrlTempCStr;
     SB_CHECK(ops->callFn(ops->ctx, atofFn, 1, &rateArg, NULL, error));
 
@@ -1339,15 +1379,19 @@ void SBOverlayPushPNGFrame(NSData *pngData) {
     }
 }
 
-static NSInteger SBResolveEffectiveOrientation(SBOrientationMode mode, int64_t uiOri) {
-    static NSInteger sLastKnownOri = 3; // Default LandscapeLeft for Free Fire
+static NSInteger SBResolveEffectiveOrientation(SBOrientationMode mode, int64_t uiOri, BOOL gameAttached) {
+    static NSInteger sLastKnownLandOri = 3; // Default Landscape (notch left) for Free Fire
     if (mode == SBOrientationLandscapeLeft) return 3;
     if (mode == SBOrientationLandscapeRight) return 4;
     if (mode == SBOrientationPortrait) return 1;
-    if (uiOri == 3 || uiOri == 4 || uiOri == 1) {
-        sLastKnownOri = (NSInteger)uiOri;
+    if (uiOri == 3 || uiOri == 4) {
+        sLastKnownLandOri = (NSInteger)uiOri;
+        return (NSInteger)uiOri;
     }
-    return sLastKnownOri;
+    if (gameAttached) {
+        return sLastKnownLandOri;
+    }
+    return 1;
 }
 
 static void SBSyncAllBadges(const FFHUDSettings *s) {
@@ -1365,7 +1409,21 @@ static void SBSyncAllBadges(const FFHUDSettings *s) {
     FFProcMemWriteForTarget(&gSB.target, gSB.ctrlVA + kSBCtrlBadgeColorBase, cols, sizeof(cols));
 }
 
+static void SBSyncOriButtons(SBOrientationMode mode) {
+    if (!gSB.ctrlVA) return;
+    uint64_t cols[3];
+    for (int i = 0; i < 3; ++i) {
+        cols[i] = ((NSInteger)mode == i) ? gSB.oriActiveColorVA : gSB.oriIdleColorVA;
+    }
+    FFProcMemWriteForTarget(&gSB.target, gSB.ctrlVA + kSBCtrlOriColBase, cols, sizeof(cols));
+}
+
+BOOL SBOverlayIsInteracting(void) {
+    return gSB.started && (gSB.draggingIcon || gSB.draggingMenu || gSB.menuOpen);
+}
+
 void SBOverlayPollAndSync(FFHUDSettings *ioSettings,
+                          BOOL gameAttached,
                           BOOL inMatch,
                           int32_t enemyCount,
                           NSString *statusSummary,
@@ -1383,15 +1441,22 @@ void SBOverlayPollAndSync(FFHUDSettings *ioSettings,
     BOOL settingsChanged = NO;
     BOOL sliderChanged = NO;
 
-    uint64_t evCount = 0;
-    uint64_t lastBtn = 0;
+    uint8_t stateBlock[0x110] = {0};
+    if (!FFProcMemReadForTarget(&gSB.target, gSB.ctrlVA + kSBCtrlEventCount, stateBlock, sizeof(stateBlock))) {
+        return;
+    }
+    uint64_t evCount = 0, lastBtn = 0;
     float sliderFOV = ioSettings->wideCamFOV;
-    int64_t devOri = 0;
-
-    FFProcMemReadForTarget(&gSB.target, gSB.ctrlVA + kSBCtrlEventCount, &evCount, sizeof(evCount));
-    FFProcMemReadForTarget(&gSB.target, gSB.ctrlVA + kSBCtrlLastEventBtn, &lastBtn, sizeof(lastBtn));
-    FFProcMemReadForTarget(&gSB.target, gSB.ctrlVA + kSBCtrlSliderFOV, &sliderFOV, sizeof(sliderFOV));
-    FFProcMemReadForTarget(&gSB.target, gSB.ctrlVA + kSBCtrlDeviceOri, &devOri, sizeof(devOri));
+    int64_t devOri = 0, iconPanState = 0, menuPanState = 0;
+    double iconPanXY[2] = {0}, menuPanXY[2] = {0};
+    memcpy(&evCount,      stateBlock + (kSBCtrlEventCount   - kSBCtrlEventCount), sizeof(evCount));
+    memcpy(&lastBtn,      stateBlock + (kSBCtrlLastEventBtn - kSBCtrlEventCount), sizeof(lastBtn));
+    memcpy(&sliderFOV,    stateBlock + (kSBCtrlSliderFOV    - kSBCtrlEventCount), sizeof(sliderFOV));
+    memcpy(&devOri,       stateBlock + (kSBCtrlDeviceOri    - kSBCtrlEventCount), sizeof(devOri));
+    memcpy(&iconPanState, stateBlock + (kSBCtrlIconPanState - kSBCtrlEventCount), sizeof(iconPanState));
+    memcpy(iconPanXY,     stateBlock + (kSBCtrlIconPanPt    - kSBCtrlEventCount), sizeof(iconPanXY));
+    memcpy(&menuPanState, stateBlock + (kSBCtrlMenuPanState - kSBCtrlEventCount), sizeof(menuPanState));
+    memcpy(menuPanXY,     stateBlock + (kSBCtrlMenuPanPt    - kSBCtrlEventCount), sizeof(menuPanXY));
 
     if (isfinite(sliderFOV) && sliderFOV >= 50.0f && sliderFOV <= 115.0f &&
         fabsf(sliderFOV - gSB.lastObservedSliderFOV) >= 0.4f) {
@@ -1438,13 +1503,6 @@ void SBOverlayPollAndSync(FFHUDSettings *ioSettings,
         }
     }
 
-    int64_t iconPanState = 0, menuPanState = 0;
-    double iconPanXY[2] = {0}, menuPanXY[2] = {0};
-    FFProcMemReadForTarget(&gSB.target, gSB.ctrlVA + kSBCtrlIconPanState, &iconPanState, sizeof(iconPanState));
-    FFProcMemReadForTarget(&gSB.target, gSB.ctrlVA + kSBCtrlIconPanPt, iconPanXY, sizeof(iconPanXY));
-    FFProcMemReadForTarget(&gSB.target, gSB.ctrlVA + kSBCtrlMenuPanState, &menuPanState, sizeof(menuPanState));
-    FFProcMemReadForTarget(&gSB.target, gSB.ctrlVA + kSBCtrlMenuPanPt, menuPanXY, sizeof(menuPanXY));
-
     CGFloat portW = gSB.portraitBounds.width > 0 ? gSB.portraitBounds.width : 390.0;
     CGFloat portH = gSB.portraitBounds.height > 0 ? gSB.portraitBounds.height : 844.0;
 
@@ -1460,12 +1518,13 @@ void SBOverlayPollAndSync(FFHUDSettings *ioSettings,
             }
             gSB.iconDragOffset = CGPointMake(dx, dy);
         }
-        double nx = fmax(28.0, fmin(portW - 28.0, iconPanXY[0] + gSB.iconDragOffset.x));
-        double ny = fmax(48.0, fmin(portH - 36.0, iconPanXY[1] + gSB.iconDragOffset.y));
-        if (fabs(nx - gSB.iconPos.x) > 0.2 || fabs(ny - gSB.iconPos.y) > 0.2) {
-            gSB.iconPos = CGPointMake(nx, ny);
-            FFProcMemWriteForTarget(&gSB.target, gSB.ctrlVA + kSBCtrlIconTargetX, &nx, sizeof(double));
-            FFProcMemWriteForTarget(&gSB.target, gSB.ctrlVA + kSBCtrlIconTargetY, &ny, sizeof(double));
+        double nxy[2] = {
+            fmax(28.0, fmin(portW - 28.0, iconPanXY[0] + gSB.iconDragOffset.x)),
+            fmax(48.0, fmin(portH - 36.0, iconPanXY[1] + gSB.iconDragOffset.y)),
+        };
+        if (fabs(nxy[0] - gSB.iconPos.x) > 0.1 || fabs(nxy[1] - gSB.iconPos.y) > 0.1) {
+            gSB.iconPos = CGPointMake(nxy[0], nxy[1]);
+            FFProcMemWriteForTarget(&gSB.target, gSB.ctrlVA + kSBCtrlIconTargetX, nxy, sizeof(nxy));
         }
     } else {
         gSB.draggingIcon = NO;
@@ -1483,15 +1542,22 @@ void SBOverlayPollAndSync(FFHUDSettings *ioSettings,
             }
             gSB.menuDragOffset = CGPointMake(dx, dy);
         }
-        double nx = fmax(76.0, fmin(portW - 76.0, menuPanXY[0] + gSB.menuDragOffset.x));
-        double ny = fmax(96.0, fmin(portH - 96.0, menuPanXY[1] + gSB.menuDragOffset.y));
-        if (fabs(nx - gSB.menuPos.x) > 0.2 || fabs(ny - gSB.menuPos.y) > 0.2) {
-            gSB.menuPos = CGPointMake(nx, ny);
-            FFProcMemWriteForTarget(&gSB.target, gSB.ctrlVA + kSBCtrlMenuTargetX, &nx, sizeof(double));
-            FFProcMemWriteForTarget(&gSB.target, gSB.ctrlVA + kSBCtrlMenuTargetY, &ny, sizeof(double));
+        double nxy[2] = {
+            fmax(76.0, fmin(portW - 76.0, menuPanXY[0] + gSB.menuDragOffset.x)),
+            fmax(96.0, fmin(portH - 96.0, menuPanXY[1] + gSB.menuDragOffset.y)),
+        };
+        if (fabs(nxy[0] - gSB.menuPos.x) > 0.1 || fabs(nxy[1] - gSB.menuPos.y) > 0.1) {
+            gSB.menuPos = CGPointMake(nxy[0], nxy[1]);
+            FFProcMemWriteForTarget(&gSB.target, gSB.ctrlVA + kSBCtrlMenuTargetX, nxy, sizeof(nxy));
         }
     } else {
         gSB.draggingMenu = NO;
+    }
+
+    if (!gSB.hasSyncedOriMode || gSB.lastSyncedOriMode != gSB.orientationMode) {
+        gSB.lastSyncedOriMode = gSB.orientationMode;
+        gSB.hasSyncedOriMode = YES;
+        SBSyncOriButtons(gSB.orientationMode);
     }
 
     if (!gSB.hasSyncedSettings ||
@@ -1523,11 +1589,20 @@ void SBOverlayPollAndSync(FFHUDSettings *ioSettings,
         FFProcMemWriteForTarget(&gSB.target, gSB.ctrlVA + kSBCtrlStatusCStr, sbuf, strlen(sbuf) + 1);
     }
 
-    NSInteger effOri = SBResolveEffectiveOrientation(gSB.orientationMode, devOri);
+    NSInteger effOri = SBResolveEffectiveOrientation(gSB.orientationMode, devOri, gameAttached);
     double targetRot = (effOri == 3) ? M_PI_2 : ((effOri == 4) ? -M_PI_2 : 0.0);
-    if (fabs(targetRot - gSB.lastAppliedRot) > 0.01) {
+    if (effOri != gSB.lastEffOri || fabs(targetRot - gSB.lastAppliedRot) > 0.01) {
+        gSB.lastEffOri = effOri;
         gSB.lastAppliedRot = targetRot;
+        BOOL isLand = (effOri == 3 || effOri == 4);
+        double winGeo[4] = {
+            isLand ? 304.0 : 356.0,
+            isLand ? 356.0 : 304.0,
+            isLand ? 152.0 : 178.0,
+            isLand ? 178.0 : 152.0,
+        };
         FFProcMemWriteForTarget(&gSB.target, gSB.ctrlVA + kSBCtrlWinRotRad, &targetRot, sizeof(double));
+        FFProcMemWriteForTarget(&gSB.target, gSB.ctrlVA + kSBCtrlMenuWinW, winGeo, sizeof(winGeo));
     }
     CGSize logicalSz = (effOri == 3 || effOri == 4)
         ? CGSizeMake(gSB.portraitBounds.height, gSB.portraitBounds.width)
