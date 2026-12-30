@@ -36,6 +36,8 @@ static uint64_t gLoopCounter = 0;
 static uint64_t gLastGamePollTick = 0;
 static BOOL gKRWReady = NO;
 static BOOL gHasValidOffsets = NO;
+static BOOL gHasMetadataOffsets = NO;
+static int gMetaWaitCount = 0;
 static pid_t gResolvedPID = -1;
 static uint8_t gResolvedUUID[16] = {0};
 
@@ -224,25 +226,31 @@ static void AstraProcessOneTick(void) {
         return;
     }
 
-    // 2. Attach / re-attach to Free Fire VN when needed (every ~400ms if not yet attached, or on PID exit)
-    BOOL needAttach = (gGameProc.pid <= 1) || !gHasValidOffsets;
-    if (needAttach && (gLoopCounter - gLastGamePollTick) >= 12) {
+    // 2. Attach / re-attach to Free Fire VN when needed (every ~400ms if not yet attached, or waiting for metadata on cold start)
+    BOOL needAttach = (gGameProc.pid <= 1) || !gHasValidOffsets || (!gHasMetadataOffsets && gMetaWaitCount < 25);
+    if (needAttach && (gLoopCounter - gLastGamePollTick) >= 16) {
         gLastGamePollTick = gLoopCounter;
         FFTargetProcessInfo candidate = {0};
         NSString *attachErr = nil;
-        if (FFProcMemAttachByNames(@[@"FreeFireVN", @"FreeFire", @"FreeFireMAX"], &candidate, &attachErr)) {
+        NSArray<NSString *> *ffNames = @[@"FreeFireVN", @"FreeFire", @"freefireth", @"FreeFireMAX", @"FreeFireTH"];
+        if (FFProcMemAttachByNames(ffNames, &candidate, &attachErr)) {
             if (candidate.pid != gResolvedPID) {
                 FFProcMemInvalidateTarget();
-                FFProcMemAttachByNames(@[@"FreeFireVN", @"FreeFire", @"FreeFireMAX"], &candidate, NULL);
+                FFProcMemAttachByNames(ffNames, &candidate, NULL);
                 gHasValidOffsets = NO;
+                gHasMetadataOffsets = NO;
+                gMetaWaitCount = 0;
                 gResolvedPID = candidate.pid;
                 AstraEmitLog([NSString stringWithFormat:@"[Game] Phát hiện Free Fire PID %d", (int)candidate.pid]);
             }
             NSString *modErr = nil;
             if (FFProcMemLocateGameModules(&candidate, &modErr)) {
                 gGameProc = candidate;
+                BOOL hasMeta = (candidate.globalMetadataAddr != 0);
+                if (!hasMeta) gMetaWaitCount++;
                 BOOL uuidChanged = !candidate.hasUUID || memcmp(gResolvedUUID, candidate.unityFrameworkUUID, 16) != 0;
-                if (!gHasValidOffsets || uuidChanged) {
+                BOOL upgradedMeta = (!gHasMetadataOffsets && hasMeta);
+                if (!gHasValidOffsets || uuidChanged || upgradedMeta) {
                     if (candidate.hasUUID) memcpy(gResolvedUUID, candidate.unityFrameworkUUID, 16);
                     NSString *offErr = nil;
                     FFPopulateBaselineOffsets(&gGameOffsets);
@@ -250,6 +258,9 @@ static void AstraProcessOneTick(void) {
                         AstraEmitLog(line);
                     }, &offErr)) {
                         gHasValidOffsets = YES;
+                        if (hasMeta || gGameOffsets.fromDynamicResolver) {
+                            gHasMetadataOffsets = YES;
+                        }
                         AstraEmitLog([NSString stringWithFormat:@"[Offsets] Sẵn sàng (%@)",
                                       gGameOffsets.resolvedSourceSummary ?: @"Dynamic"]);
                     }
@@ -263,6 +274,8 @@ static void AstraProcessOneTick(void) {
             }
             memset(&gGameProc, 0, sizeof(gGameProc));
             gHasValidOffsets = NO;
+            gHasMetadataOffsets = NO;
+            gMetaWaitCount = 0;
             gResolvedPID = -1;
             sLastInMatch = NO;
             sLastEnemies = 0;
@@ -300,10 +313,12 @@ static void AstraProcessOneTick(void) {
             if ((gLoopCounter - gLastGamePollTick) >= 30) {
                 gLastGamePollTick = gLoopCounter;
                 FFTargetProcessInfo verify = {0};
-                if (!FFProcMemAttachByNames(@[@"FreeFireVN", @"FreeFire", @"FreeFireMAX"], &verify, NULL) ||
+                if (!FFProcMemAttachByNames(@[@"FreeFireVN", @"FreeFire", @"freefireth", @"FreeFireMAX", @"FreeFireTH"], &verify, NULL) ||
                     verify.pid != gGameProc.pid) {
                     memset(&gGameProc, 0, sizeof(gGameProc));
                     gHasValidOffsets = NO;
+                    gHasMetadataOffsets = NO;
+                    gMetaWaitCount = 0;
                     gResolvedPID = -1;
                 }
             }
@@ -437,7 +452,7 @@ void AstraHUDLaunch(AstraHUDConfig initialConfig,
             gTickTimer = nil;
         }
         gTickTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, gWorkQueue);
-        uint64_t intervalNs = 33 * NSEC_PER_MSEC; // ~30 FPS
+        uint64_t intervalNs = 25 * NSEC_PER_MSEC; // 40 Hz (smooth drag + responsive ESP)
         dispatch_source_set_timer(gTickTimer, dispatch_time(DISPATCH_TIME_NOW, intervalNs), intervalNs, 4 * NSEC_PER_MSEC);
         dispatch_source_set_event_handler(gTickTimer, ^{
             AstraProcessOneTick();
@@ -485,6 +500,8 @@ void AstraHUDShutdown(void) {
     FFProcMemInvalidateTarget();
     memset(&gGameProc, 0, sizeof(gGameProc));
     gHasValidOffsets = NO;
+    gHasMetadataOffsets = NO;
+    gMetaWaitCount = 0;
     gResolvedPID = -1;
     if (krw_is_ready()) {
         krw_deinit();

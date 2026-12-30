@@ -4,13 +4,6 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
-typedef NS_ENUM(NSInteger, SBIconPreset) {
-    SBIconPresetTopLeft = 0,
-    SBIconPresetTopRight,
-    SBIconPresetMidLeft,
-    SBIconPresetMidRight,
-};
-
 typedef NS_ENUM(NSInteger, SBOrientationMode) {
     SBOrientationAuto = 0,
     SBOrientationLandscapeLeft,
@@ -21,7 +14,6 @@ typedef NS_ENUM(NSInteger, SBOrientationMode) {
 typedef struct {
     BOOL isActive;
     BOOL menuOpen;
-    SBIconPreset iconPreset;
     SBOrientationMode orientationMode;
     NSInteger effectiveOrientation; // 1 = Portrait, 3 = LandscapeLeft, 4 = LandscapeRight
     CGSize portraitBounds;          // base Portrait dimensions (W < H)
