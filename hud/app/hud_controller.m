@@ -46,14 +46,14 @@ static dispatch_source_t gSigHupSrc = nil;
 
 static FFHUDSettings AstraToFFSettings(AstraHUDConfig c) {
     FFHUDSettings s = {
-        .espEnabled = c.espEnabled,
-        .showLine = c.showLine,
-        .showBox = c.showBox,
-        .showHP = c.showHP,
-        .showName = c.showName,
-        .showDistance = c.showDistance,
-        .showSkeleton = c.showSkeleton,
-        .wideCamEnabled = c.wideCamEnabled,
+        .espEnabled = (BOOL)c.espEnabled,
+        .showLine = (BOOL)c.showLine,
+        .showBox = (BOOL)c.showBox,
+        .showHP = (BOOL)c.showHP,
+        .showName = (BOOL)c.showName,
+        .showDistance = (BOOL)c.showDistance,
+        .showSkeleton = (BOOL)c.showSkeleton,
+        .wideCamEnabled = (BOOL)c.wideCamEnabled,
         .wideCamFOV = c.wideCamFOV,
     };
     return s;
@@ -61,14 +61,14 @@ static FFHUDSettings AstraToFFSettings(AstraHUDConfig c) {
 
 static AstraHUDConfig AstraFromFFSettings(FFHUDSettings s) {
     AstraHUDConfig c = {
-        .espEnabled = s.espEnabled,
-        .showLine = s.showLine,
-        .showBox = s.showBox,
-        .showHP = s.showHP,
-        .showName = s.showName,
-        .showDistance = s.showDistance,
-        .showSkeleton = s.showSkeleton,
-        .wideCamEnabled = s.wideCamEnabled,
+        .espEnabled = s.espEnabled != NO,
+        .showLine = s.showLine != NO,
+        .showBox = s.showBox != NO,
+        .showHP = s.showHP != NO,
+        .showName = s.showName != NO,
+        .showDistance = s.showDistance != NO,
+        .showSkeleton = s.showSkeleton != NO,
+        .wideCamEnabled = s.wideCamEnabled != NO,
         .wideCamFOV = s.wideCamFOV,
     };
     return c;

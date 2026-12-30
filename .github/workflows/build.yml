@@ -31,30 +31,6 @@ jobs:
           xcodebuild -version
           xcodebuild -showsdks
 
-      - name: Build Terminus
-        run: >-
-          xcodebuild
-          -project Terminus.xcodeproj
-          -scheme Terminus
-          -configuration Release
-          -sdk iphoneos
-          -destination 'generic/platform=iOS'
-          -derivedDataPath "$RUNNER_TEMP/Terminus"
-          CODE_SIGNING_ALLOWED=NO
-          clean build
-
-      - name: Build Demo
-        run: >-
-          xcodebuild
-          -project demo/Demo.xcodeproj
-          -scheme Demo
-          -configuration Release
-          -sdk iphoneos
-          -destination 'generic/platform=iOS'
-          -derivedDataPath "$RUNNER_TEMP/Demo"
-          CODE_SIGNING_ALLOWED=NO
-          clean build
-
       - name: Build AstraHUD
         run: >-
           xcodebuild
@@ -67,42 +43,15 @@ jobs:
           CODE_SIGNING_ALLOWED=NO
           clean build
 
-      - name: Package unsigned IPAs
+      - name: Package unsigned AstraHUD IPA
         run: |
           set -euo pipefail
           mkdir -p artifacts
-
-          mkdir -p "$RUNNER_TEMP/TerminusIPA/Payload"
-          cp -R "$RUNNER_TEMP/Terminus/Build/Products/Release-iphoneos/Terminus.app" \
-            "$RUNNER_TEMP/TerminusIPA/Payload/"
-          ditto -c -k --sequesterRsrc --keepParent \
-            "$RUNNER_TEMP/TerminusIPA/Payload" artifacts/Terminus.ipa
-
-          mkdir -p "$RUNNER_TEMP/DemoIPA/Payload"
-          cp -R "$RUNNER_TEMP/Demo/Build/Products/Release-iphoneos/Demo.app" \
-            "$RUNNER_TEMP/DemoIPA/Payload/"
-          ditto -c -k --sequesterRsrc --keepParent \
-            "$RUNNER_TEMP/DemoIPA/Payload" artifacts/Demo.ipa
-
           mkdir -p "$RUNNER_TEMP/AstraHUDIPA/Payload"
           cp -R "$RUNNER_TEMP/AstraHUD/Build/Products/Release-iphoneos/AstraHUD.app" \
             "$RUNNER_TEMP/AstraHUDIPA/Payload/"
           ditto -c -k --sequesterRsrc --keepParent \
             "$RUNNER_TEMP/AstraHUDIPA/Payload" artifacts/AstraHUD.ipa
-
-      - name: Upload Terminus IPA
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: Terminus-unsigned
-          path: artifacts/Terminus.ipa
-          if-no-files-found: error
-
-      - name: Upload Demo IPA
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: Demo-unsigned
-          path: artifacts/Demo.ipa
-          if-no-files-found: error
 
       - name: Upload AstraHUD IPA
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -118,19 +67,21 @@ jobs:
           set -euo pipefail
           release_tag=main-latest
           release_title="Latest main build"
-          release_notes="Unsigned IPAs built from main commit [$GITHUB_SHA]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/commit/$GITHUB_SHA)."
+          release_notes="Unsigned AstraHUD IPA built from main commit [$GITHUB_SHA]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/commit/$GITHUB_SHA)."
 
           if gh release view "$release_tag" >/dev/null 2>&1; then
             gh api --method PATCH \
               "repos/$GITHUB_REPOSITORY/git/refs/tags/$release_tag" \
               -f sha="$GITHUB_SHA" -F force=true >/dev/null
+            gh release delete-asset "$release_tag" Terminus.ipa -y >/dev/null 2>&1 || true
+            gh release delete-asset "$release_tag" Demo.ipa -y >/dev/null 2>&1 || true
             gh release upload "$release_tag" \
-              artifacts/Terminus.ipa artifacts/Demo.ipa artifacts/AstraHUD.ipa --clobber
+              artifacts/AstraHUD.ipa --clobber
             gh release edit "$release_tag" --target "$GITHUB_SHA" \
               --title "$release_title" --notes "$release_notes" --latest
           else
             gh release create "$release_tag" \
-              artifacts/Terminus.ipa artifacts/Demo.ipa artifacts/AstraHUD.ipa \
+              artifacts/AstraHUD.ipa \
               --target "$GITHUB_SHA" --title "$release_title" \
               --notes "$release_notes" --latest
           fi

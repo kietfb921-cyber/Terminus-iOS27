@@ -1,17 +1,18 @@
 #import <Foundation/Foundation.h>
+#import <stdbool.h>
 #import <stdint.h>
 
 NS_ASSUME_NONNULL_BEGIN
 
 typedef struct {
-    BOOL espEnabled;
-    BOOL showLine;
-    BOOL showBox;
-    BOOL showHP;
-    BOOL showName;
-    BOOL showDistance;
-    BOOL showSkeleton;
-    BOOL wideCamEnabled;
+    bool espEnabled;
+    bool showLine;
+    bool showBox;
+    bool showHP;
+    bool showName;
+    bool showDistance;
+    bool showSkeleton;
+    bool wideCamEnabled;
     float wideCamFOV;
 } AstraHUDConfig;
 
