@@ -296,15 +296,32 @@ static BOOL FFReadComponentWorldPos(uint64_t componentPtr,
     return FFReadNativeTransformWorldPos(nativeTf, off, outPos);
 }
 
-static BOOL FFIsPlayerObject(uint64_t objPtr, const FFGameOffsets *off) {
+static BOOL FFIsPlayerObject(uint64_t objPtr,
+                             uint64_t playerRootCls,
+                             pid_t gamePID,
+                             const FFGameOffsets *off) {
     if (!FFIsUserPtr(objPtr)) return NO;
     uint64_t klass = FFProcReadU64(objPtr);
     if (!FFIsUserPtr(klass)) return NO;
 
+    static pid_t sCachedPID = -1;
     static uint64_t sPlayerRootKlass = 0;
     static uint64_t sPlayerKlasses[24] = {0};
     static uint64_t sBadKlasses[64] = {0};
     static int sBadNext = 0;
+
+    if (gamePID != sCachedPID) {
+        sCachedPID = gamePID;
+        sPlayerRootKlass = 0;
+        memset(sPlayerKlasses, 0, sizeof(sPlayerKlasses));
+        memset(sBadKlasses, 0, sizeof(sBadKlasses));
+        sBadNext = 0;
+    }
+    if (FFIsUserPtr(playerRootCls) && sPlayerRootKlass != playerRootCls) {
+        sPlayerRootKlass = playerRootCls;
+        memset(sBadKlasses, 0, sizeof(sBadKlasses));
+        sBadNext = 0;
+    }
 
     for (int i = 0; i < 24; ++i) {
         if (sPlayerKlasses[i] == klass) return YES;
@@ -319,41 +336,39 @@ static BOOL FFIsPlayerObject(uint64_t objPtr, const FFGameOffsets *off) {
         FFProcMemRead(namePtr, cname, sizeof(cname) - 1);
     }
 
-    if (strstr(cname, "Watching") != NULL) {
+    if (cname[0] && strstr(cname, "Watching") != NULL) {
         sBadKlasses[sBadNext & 63] = klass;
         sBadNext++;
         return NO;
     }
 
     BOOL matched = NO;
-    if (sPlayerRootKlass != 0 && FFIsKlassSubclassOf(klass, sPlayerRootKlass)) {
-        matched = YES;
-    } else if (strstr(cname, "Player") != NULL || strcmp(cname, "AFJJDJHACFN") == 0) {
-        // Walk typeHierarchy up to depth 16 to discover/verify COW.GamePlay.Player cleanly
-        uint8_t depth = FFProcReadU8(klass + 0x130);
-        uint64_t th = (depth > 0 && depth <= 16) ? FFProcReadU64(klass + 0xc8) : 0;
-        if (FFIsUserPtr(th)) {
-            for (uint8_t d = 0; d < depth; ++d) {
-                uint64_t anc = FFProcReadU64(th + (uint64_t)d * 8ULL);
-                if (!FFIsUserPtr(anc)) break;
-                if (anc == sPlayerRootKlass && sPlayerRootKlass != 0) {
-                    matched = YES;
-                    break;
+    if (FFIsUserPtr(sPlayerRootKlass)) {
+        // Pure RAM IL2CPP typeHierarchy pointer check — never fails when global-metadata string pages are paged out!
+        matched = FFIsKlassSubclassOf(klass, sPlayerRootKlass);
+    } else if (cname[0]) {
+        if (strstr(cname, "Player") != NULL || strcmp(cname, "AFJJDJHACFN") == 0) {
+            uint8_t depth = FFProcReadU8(klass + 0x130);
+            uint64_t th = (depth > 0 && depth <= 16) ? FFProcReadU64(klass + 0xc8) : 0;
+            if (FFIsUserPtr(th)) {
+                for (uint8_t d = 0; d < depth; ++d) {
+                    uint64_t anc = FFProcReadU64(th + (uint64_t)d * 8ULL);
+                    if (!FFIsUserPtr(anc)) break;
+                    uint64_t apName = FFProcReadU64(anc + off->il2cppClassNameOffset);
+                    uint64_t apNs = FFProcReadU64(anc + off->il2cppClassNameOffset + 8);
+                    char anm[24] = {0}, ans[24] = {0};
+                    if (FFIsUserPtr(apName)) FFProcMemRead(apName, anm, sizeof(anm) - 1);
+                    if (FFIsUserPtr(apNs)) FFProcMemRead(apNs, ans, sizeof(ans) - 1);
+                    if (strcmp(anm, "Player") == 0 && strcmp(ans, "COW.GamePlay") == 0) {
+                        sPlayerRootKlass = anc;
+                        matched = YES;
+                        break;
+                    }
                 }
-                uint64_t apName = FFProcReadU64(anc + off->il2cppClassNameOffset);
-                uint64_t apNs = FFProcReadU64(anc + off->il2cppClassNameOffset + 8);
-                char anm[24] = {0}, ans[24] = {0};
-                if (FFIsUserPtr(apName)) FFProcMemRead(apName, anm, sizeof(anm) - 1);
-                if (FFIsUserPtr(apNs)) FFProcMemRead(apNs, ans, sizeof(ans) - 1);
-                if (strcmp(anm, "Player") == 0 && strcmp(ans, "COW.GamePlay") == 0) {
-                    sPlayerRootKlass = anc;
-                    matched = YES;
-                    break;
-                }
+            } else if (strcmp(cname, "Player") == 0 || strcmp(cname, "PlayerSocial") == 0 ||
+                       strcmp(cname, "PlayerNetwork") == 0 || strcmp(cname, "Player_TrainingHumanTarget") == 0) {
+                matched = YES;
             }
-        } else if (strcmp(cname, "Player") == 0 || strcmp(cname, "PlayerSocial") == 0 ||
-                   strcmp(cname, "PlayerNetwork") == 0 || strcmp(cname, "Player_TrainingHumanTarget") == 0) {
-            matched = YES;
         }
     }
 
@@ -367,8 +382,11 @@ static BOOL FFIsPlayerObject(uint64_t objPtr, const FFGameOffsets *off) {
         return YES;
     }
 
-    sBadKlasses[sBadNext & 63] = klass;
-    sBadNext++;
+    // Only cache negative result when we had authoritative type info (never blacklist on paged-out name read)
+    if (FFIsUserPtr(sPlayerRootKlass) || cname[0] != 0) {
+        sBadKlasses[sBadNext & 63] = klass;
+        sBadNext++;
+    }
     return NO;
 }
 
@@ -385,6 +403,8 @@ static BOOL FFReadPRIDataInt32(uint64_t priPool, uint32_t keyIndex, const FFGame
 }
 
 static void FFCollectPlayersFromList(uint64_t listObj,
+                                     uint64_t playerRootCls,
+                                     pid_t gamePID,
                                      const FFGameOffsets *off,
                                      uint64_t *outArr,
                                      int *ioCount,
@@ -398,7 +418,7 @@ static void FFCollectPlayersFromList(uint64_t listObj,
 
     for (int32_t i = 0; i < size && *ioCount < maxOut; ++i) {
         uint64_t p = FFProcReadU64(items + 0x20 + (uint64_t)i * 8ULL);
-        if (!FFIsPlayerObject(p, off)) continue;
+        if (!FFIsPlayerObject(p, playerRootCls, gamePID, off)) continue;
         BOOL dup = NO;
         for (int j = 0; j < *ioCount; ++j) {
             if (outArr[j] == p) { dup = YES; break; }
@@ -411,6 +431,8 @@ static void FFCollectPlayersFromDict(uint64_t dictObj,
                                      uint32_t entryStride,
                                      uint32_t valOffset,
                                      int32_t maxScanCount,
+                                     uint64_t playerRootCls,
+                                     pid_t gamePID,
                                      const FFGameOffsets *off,
                                      uint64_t *outArr,
                                      int *ioCount,
@@ -431,7 +453,7 @@ static void FFCollectPlayersFromDict(uint64_t dictObj,
         int32_t hashCode = FFProcReadS32(entryAddr);
         if (hashCode < 0) continue;
         uint64_t val = FFProcReadU64(entryAddr + voff);
-        if (!FFIsPlayerObject(val, off)) continue;
+        if (!FFIsPlayerObject(val, playerRootCls, gamePID, off)) continue;
         BOOL dup = NO;
         for (int j = 0; j < *ioCount; ++j) {
             if (outArr[j] == val) { dup = YES; break; }
@@ -448,7 +470,7 @@ static void FFCollectPlayersFromDict(uint64_t dictObj,
             int32_t hashCode = FFProcReadS32(entryAddr);
             if (hashCode < 0) continue;
             uint64_t val = FFProcReadU64(entryAddr + 0x20);
-            if (!FFIsPlayerObject(val, off)) continue;
+            if (!FFIsPlayerObject(val, playerRootCls, gamePID, off)) continue;
             BOOL dup = NO;
             for (int j = 0; j < *ioCount; ++j) {
                 if (outArr[j] == val) { dup = YES; break; }
@@ -459,6 +481,8 @@ static void FFCollectPlayersFromDict(uint64_t dictObj,
 }
 
 static void FFCollectPlayersFromHashSet(uint64_t setObj,
+                                        uint64_t playerRootCls,
+                                        pid_t gamePID,
                                         const FFGameOffsets *off,
                                         uint64_t *outArr,
                                         int *ioCount,
@@ -478,7 +502,7 @@ static void FFCollectPlayersFromHashSet(uint64_t setObj,
         int32_t hc = FFProcReadS32(sAddr);
         if (hc < 0) continue;
         uint64_t val = FFProcReadU64(sAddr + 8);
-        if (!FFIsPlayerObject(val, off)) continue;
+        if (!FFIsPlayerObject(val, playerRootCls, gamePID, off)) continue;
         BOOL dup = NO;
         for (int j = 0; j < *ioCount; ++j) {
             if (outArr[j] == val) { dup = YES; break; }
@@ -672,10 +696,19 @@ BOOL FFSceneReadFrame(const FFTargetProcessInfo *procInfo,
     // 1. Read GameFacade static_fields -> CurrentMatchGame (+0x8) or CurrentGame (+0x0, only if MatchGame subclass)
     uint64_t facadeClass = FFProcReadU64(procInfo->unityFrameworkBase + off->gameFacadeTypeInfoRVA);
     if (!FFIsUserPtr(facadeClass)) {
+        FFProcMemFlushTLB();
+        facadeClass = FFProcReadU64(procInfo->unityFrameworkBase + off->gameFacadeTypeInfoRVA);
+    }
+    if (!FFIsUserPtr(facadeClass)) {
         snprintf(outScene->debugReason, sizeof(outScene->debugReason), "facade=0(%llx)", facadeClass);
         return NO;
     }
     uint64_t staticFields = FFProcReadU64(facadeClass + off->il2cppClassStaticFieldsOffset);
+    if (!FFIsUserPtr(staticFields)) {
+        FFProcMemFlushTLB();
+        facadeClass = FFProcReadU64(procInfo->unityFrameworkBase + off->gameFacadeTypeInfoRVA);
+        staticFields = FFIsUserPtr(facadeClass) ? FFProcReadU64(facadeClass + off->il2cppClassStaticFieldsOffset) : 0;
+    }
     if (!FFIsUserPtr(staticFields)) {
         snprintf(outScene->debugReason, sizeof(outScene->debugReason), "sf=0(%llx)", staticFields);
         return NO;
@@ -784,6 +817,8 @@ BOOL FFSceneReadFrame(const FFTargetProcessInfo *procInfo,
     outScene->cameraPos = camPos;
 
     // 3. Collect all Player instances across Match, MatchGame.m_ReplicationEntitis & BaseGame.sAllEntities
+    uint64_t playerRootCls = off->playerTypeInfoRVA
+        ? FFProcReadU64(procInfo->unityFrameworkBase + off->playerTypeInfoRVA) : 0;
     uint64_t rawPlayers[FF_MAX_PLAYERS] = {0};
     int rawCount = 0;
     for (uint32_t i = 0; i < off->matchPlayerDictCount; ++i) {
@@ -792,23 +827,23 @@ BOOL FFSceneReadFrame(const FFTargetProcessInfo *procInfo,
                                  off->matchPlayerDictEntryStrides[i],
                                  off->matchPlayerDictValueOffsets[i],
                                  256,
-                                 off,
+                                 playerRootCls, procInfo->pid, off,
                                  rawPlayers, &rawCount, FF_MAX_PLAYERS);
     }
     for (uint32_t i = 0; i < off->matchPlayerListCount; ++i) {
         uint64_t listObj = FFProcReadU64(matchObj + off->matchPlayerListOffsets[i]);
-        FFCollectPlayersFromList(listObj, off, rawPlayers, &rawCount, FF_MAX_PLAYERS);
+        FFCollectPlayersFromList(listObj, playerRootCls, procInfo->pid, off, rawPlayers, &rawCount, FF_MAX_PLAYERS);
     }
-    FFCollectPlayersFromHashSet(FFProcReadU64(matchObj + 0x668), off, rawPlayers, &rawCount, FF_MAX_PLAYERS);
+    FFCollectPlayersFromHashSet(FFProcReadU64(matchObj + 0x668), playerRootCls, procInfo->pid, off, rawPlayers, &rawCount, FF_MAX_PLAYERS);
 
     uint64_t repEntDict = FFProcReadU64(matchGame + off->matchGameReplicationEntitiesOffset);
-    FFCollectPlayersFromDict(repEntDict, 0x18, 0x10, 4096, off, rawPlayers, &rawCount, FF_MAX_PLAYERS);
+    FFCollectPlayersFromDict(repEntDict, 0x18, 0x10, 4096, playerRootCls, procInfo->pid, off, rawPlayers, &rawCount, FF_MAX_PLAYERS);
 
     if (off->baseGameTypeInfoRVA) {
         uint64_t bgCls = FFProcReadU64(procInfo->unityFrameworkBase + off->baseGameTypeInfoRVA);
         uint64_t bgSF = FFIsUserPtr(bgCls) ? FFProcReadU64(bgCls + off->il2cppClassStaticFieldsOffset) : 0;
         uint64_t sAllEnts = FFIsUserPtr(bgSF) ? FFProcReadU64(bgSF + 8) : 0;
-        FFCollectPlayersFromDict(sAllEnts, 0x18, 0x10, 4096, off, rawPlayers, &rawCount, FF_MAX_PLAYERS);
+        FFCollectPlayersFromDict(sAllEnts, 0x18, 0x10, 4096, playerRootCls, procInfo->pid, off, rawPlayers, &rawCount, FF_MAX_PLAYERS);
     }
 
     if (!FFIsUserPtr(localPlayer) && off->playerIsLocalFlagOffset) {
@@ -1159,15 +1194,18 @@ void FFSceneDumpRAM(const FFTargetProcessInfo *procInfo,
         }
     }
 
+    uint64_t playerRootCls = off->playerTypeInfoRVA
+        ? FFProcReadU64(procInfo->unityFrameworkBase + off->playerTypeInfoRVA) : 0;
     if (off->baseGameTypeInfoRVA) {
         uint64_t bgCls = FFProcReadU64(procInfo->unityFrameworkBase + off->baseGameTypeInfoRVA);
         uint64_t bgSF = FFIsUserPtr(bgCls) ? FFProcReadU64(bgCls + off->il2cppClassStaticFieldsOffset) : 0;
         uint64_t sAllEnts = FFIsUserPtr(bgSF) ? FFProcReadU64(bgSF + 8) : 0;
         uint64_t ents[FF_MAX_PLAYERS] = {0};
         int ec = 0;
-        FFCollectPlayersFromDict(sAllEnts, 0x18, 0x10, 4096, off, ents, &ec, FF_MAX_PLAYERS);
+        FFCollectPlayersFromDict(sAllEnts, 0x18, 0x10, 4096, playerRootCls, procInfo->pid, off, ents, &ec, FF_MAX_PLAYERS);
         int32_t totalAll = FFIsUserPtr(sAllEnts) ? FFProcReadS32(sAllEnts + 0x20) : -1;
-        emit([NSString stringWithFormat:@"[RAM-DUMP] BaseGame.sAllEntities=%#llx total=%d players=%d", sAllEnts, totalAll, ec]);
+        emit([NSString stringWithFormat:@"[RAM-DUMP] BaseGame.sAllEntities=%#llx total=%d players=%d playerCls=%#llx",
+              sAllEnts, totalAll, ec, playerRootCls]);
         for (int i = 0; i < ec && i < 6; ++i) {
             emit([NSString stringWithFormat:@"[RAM-DUMP]   allP[%d] %@", i, FFSummarizeEntity(ents[i], off)]);
         }

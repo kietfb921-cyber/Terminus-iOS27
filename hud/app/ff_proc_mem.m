@@ -373,6 +373,14 @@ void FFProcMemInvalidateTarget(void) {
     memset(&gMem.target, 0, sizeof(gMem.target));
     gMem.hasTarget = NO;
     gMem.tlbGen++;
+    if (gMem.tlbGen == 0) gMem.tlbGen = 1;
+    pthread_mutex_unlock(&gFFMemLock);
+}
+
+void FFProcMemFlushTLB(void) {
+    pthread_mutex_lock(&gFFMemLock);
+    gMem.tlbGen++;
+    if (gMem.tlbGen == 0) gMem.tlbGen = 1;
     pthread_mutex_unlock(&gFFMemLock);
 }
 

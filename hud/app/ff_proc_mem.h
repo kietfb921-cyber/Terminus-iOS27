@@ -26,6 +26,9 @@ BOOL FFProcMemInit(NSString * _Nullable * _Nullable outError);
 /// Resets cached target process and page-table translations.
 void FFProcMemInvalidateTarget(void);
 
+/// Flushes cached user->kernel 16KB page translations so remapped/recycled heap pages are re-walked.
+void FFProcMemFlushTLB(void);
+
 /// Attaches (read-only via kernel pmap) to a running process by name or bundle executable.
 BOOL FFProcMemAttachByNames(NSArray<NSString *> *names,
                             FFTargetProcessInfo *outInfo,

@@ -50,6 +50,7 @@ typedef struct {
     uint64_t gameFacadeTypeInfoRVA;
     uint64_t matchGameTypeInfoRVA;      // 0x0b9ffef0 (COW.MatchGame)
     uint64_t baseGameTypeInfoRVA;       // 0x0b9f4378 (GCommon.BaseGame -> static+0x8 sAllEntities)
+    uint64_t playerTypeInfoRVA;         // 0x0ba02268 (COW.GamePlay.Player)
     uint32_t il2cppClassStaticFieldsOffset; // 0xb8
     uint32_t il2cppClassNameOffset;         // 0x10
 

@@ -355,6 +355,12 @@ static void AstraRunGameTickAsync(void) {
     }
 
     // 2. Read scene & update overlay if attached and modules resolved
+    static uint64_t sLastTLBFlushMs = 0;
+    if ((nowMs - sLastTLBFlushMs) >= 500) {
+        sLastTLBFlushMs = nowMs;
+        FFProcMemFlushTLB();
+    }
+    static uint64_t sMatchEnterMs = 0;
     BOOL didDraw = NO;
     if (gGameProc.pid > 1 && atomic_load(&gHasValidOffsets) && (settingsSnap.espEnabled || settingsSnap.wideCamEnabled)) {
         FFSceneSnapshot scene = {0};
@@ -365,14 +371,15 @@ static void AstraRunGameTickAsync(void) {
             if (scene.currentFOV > 10.0f) atomic_store(&gLastFOV, scene.currentFOV);
             AstraUpdateSceneDebug(scene.debugReason, scene.rawPlayerCount, YES);
             if (!atomic_exchange(&gDidAutoDumpMatch, true)) {
+                sMatchEnterMs = nowMs;
                 AstraEmitLog(@"[RAM-DUMP] AUTO #2 (Vào trận):");
                 FFSceneDumpRAM(&gGameProc, &gGameOffsets, ^(NSString *line) {
                     AstraEmitLog(line);
                 });
-            } else if ((scene.rawPlayerCount > 0 && scene.playerCount == 0 && strcmp(scene.debugReason, "nocam") != 0) ||
+            } else if ((scene.playerCount == 0 && sMatchEnterMs > 0 && (nowMs - sMatchEnterMs) >= 3500) ||
                        strcmp(scene.debugReason, "nocam") == 0) {
                 if (!atomic_exchange(&gDidAutoDumpZeroEnemies, true)) {
-                    AstraEmitLog(@"[RAM-DUMP] AUTO #3 (Chẩn đoán trong trận):");
+                    AstraEmitLog(@"[RAM-DUMP] AUTO #3 (Sau 3.5s trong trận, enemies=0):");
                     FFSceneDumpRAM(&gGameProc, &gGameOffsets, ^(NSString *line) {
                         AstraEmitLog(line);
                     });

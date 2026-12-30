@@ -54,40 +54,38 @@ static void HUDDrawOutlinedText(CGContextRef ctx,
 
     CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
     CGFloat fgComps[4] = {textR, textG, textB, 1.0};
-    CGFloat strokeComps[4] = {0.0, 0.0, 0.0, 0.92};
+    CGFloat outComps[4] = {0.0, 0.0, 0.0, 0.92};
     CGColorRef fgColor = CGColorCreate(cs, fgComps);
-    CGColorRef strokeColor = CGColorCreate(cs, strokeComps);
+    CGColorRef outColor = CGColorCreate(cs, outComps);
 
-    NSDictionary *strokeAttrs = @{
+    NSDictionary *outAttrs = @{
         (__bridge NSString *)kCTFontAttributeName: (__bridge id)font,
-        (__bridge NSString *)kCTForegroundColorAttributeName: (__bridge id)strokeColor,
-        (__bridge NSString *)kCTStrokeColorAttributeName: (__bridge id)strokeColor,
-        (__bridge NSString *)kCTStrokeWidthAttributeName: @(6.0),
+        (__bridge NSString *)kCTForegroundColorAttributeName: (__bridge id)outColor,
     };
     NSDictionary *fgAttrs = @{
         (__bridge NSString *)kCTFontAttributeName: (__bridge id)font,
         (__bridge NSString *)kCTForegroundColorAttributeName: (__bridge id)fgColor,
     };
 
-    CFAttributedStringRef strokeAttrStr = CFAttributedStringCreate(
-        kCFAllocatorDefault, (__bridge CFStringRef)text, (__bridge CFDictionaryRef)strokeAttrs);
+    CFAttributedStringRef outAttrStr = CFAttributedStringCreate(
+        kCFAllocatorDefault, (__bridge CFStringRef)text, (__bridge CFDictionaryRef)outAttrs);
     CFAttributedStringRef fgAttrStr = CFAttributedStringCreate(
         kCFAllocatorDefault, (__bridge CFStringRef)text, (__bridge CFDictionaryRef)fgAttrs);
-    if (!strokeAttrStr || !fgAttrStr) {
-        if (strokeAttrStr) CFRelease(strokeAttrStr);
+    if (!outAttrStr || !fgAttrStr) {
+        if (outAttrStr) CFRelease(outAttrStr);
         if (fgAttrStr) CFRelease(fgAttrStr);
         CGColorRelease(fgColor);
-        CGColorRelease(strokeColor);
+        CGColorRelease(outColor);
         CGColorSpaceRelease(cs);
         CFRelease(font);
         return;
     }
 
-    CTLineRef strokeLine = CTLineCreateWithAttributedString(strokeAttrStr);
+    CTLineRef outLine = CTLineCreateWithAttributedString(outAttrStr);
     CTLineRef fgLine = CTLineCreateWithAttributedString(fgAttrStr);
-    CFRelease(strokeAttrStr);
+    CFRelease(outAttrStr);
     CFRelease(fgAttrStr);
-    if (strokeLine && fgLine) {
+    if (outLine && fgLine) {
         CGFloat ascent = 0.0, descent = 0.0, leading = 0.0;
         double lineWidth = CTLineGetTypographicBounds(fgLine, &ascent, &descent, &leading);
         CGFloat textX = centerPos.x - (CGFloat)lineWidth * 0.5;
@@ -95,16 +93,22 @@ static void HUDDrawOutlinedText(CGContextRef ctx,
 
         CGContextSaveGState(ctx);
         CGContextSetTextMatrix(ctx, CGAffineTransformMakeScale(1.0, -1.0));
-        CGContextSetTextPosition(ctx, textX, baselineY);
-        CTLineDraw(strokeLine, ctx);
+        static const CGFloat kOff[8][2] = {
+            {-1.2, 0.0}, {1.2, 0.0}, {0.0, -1.2}, {0.0, 1.2},
+            {-1.0, -1.0}, {1.0, -1.0}, {-1.0, 1.0}, {1.0, 1.0},
+        };
+        for (int i = 0; i < 8; ++i) {
+            CGContextSetTextPosition(ctx, textX + kOff[i][0], baselineY + kOff[i][1]);
+            CTLineDraw(outLine, ctx);
+        }
         CGContextSetTextPosition(ctx, textX, baselineY);
         CTLineDraw(fgLine, ctx);
         CGContextRestoreGState(ctx);
     }
-    if (strokeLine) CFRelease(strokeLine);
+    if (outLine) CFRelease(outLine);
     if (fgLine) CFRelease(fgLine);
     CGColorRelease(fgColor);
-    CGColorRelease(strokeColor);
+    CGColorRelease(outColor);
     CGColorSpaceRelease(cs);
     CFRelease(font);
 }
@@ -329,8 +333,8 @@ void HUDRendererRenderScene(HUDRenderTargetBuffer *buf,
     NSString *enemyHeader = [NSString stringWithFormat:@"Enemies: %d", (int)scene->playerCount];
     HUDDrawOutlinedText(ctx,
                         enemyHeader,
-                        CGPointMake(logicalW * 0.5, 42.0),
-                        19.0,
+                        CGPointMake(logicalW * 0.5, 44.0),
+                        21.0,
                         1.0, 0.16, 0.22);
     BOOL drewAny = YES;
 

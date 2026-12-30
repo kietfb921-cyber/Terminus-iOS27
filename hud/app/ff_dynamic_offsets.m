@@ -32,6 +32,7 @@ void FFPopulateBaselineOffsets(FFGameOffsets *o) {
     o->gameFacadeTypeInfoRVA = 0x0b9fb3c0ULL;
     o->matchGameTypeInfoRVA = 0x0b9ffef0ULL;
     o->baseGameTypeInfoRVA = 0x0b9f4378ULL;
+    o->playerTypeInfoRVA = 0x0ba02268ULL;
     o->il2cppClassStaticFieldsOffset = 0xb8;
     o->il2cppClassNameOffset = 0x10;
 
@@ -697,7 +698,7 @@ static NSString *FFCachePathForUUID(const uint8_t uuid[16]) {
     NSMutableString *hex = [NSMutableString stringWithCapacity:32];
     for (int i = 0; i < 16; ++i) [hex appendFormat:@"%02x", uuid[i]];
     NSString *docs = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents"];
-    return [docs stringByAppendingPathComponent:[NSString stringWithFormat:@"ff_offsets_v4_%@.plist", hex]];
+    return [docs stringByAppendingPathComponent:[NSString stringWithFormat:@"ff_offsets_v5_%@.plist", hex]];
 }
 
 static BOOL FFLoadCachedOffsets(const uint8_t uuid[16], FFGameOffsets *outOffsets) {
@@ -1007,6 +1008,39 @@ BOOL FFResolveDynamicOffsets(const FFTargetProcessInfo *procInfo,
                         }
                     }
                 }
+            }
+        }
+
+        if (playerTid != UINT32_MAX) {
+            uint64_t playerCctor = FFFindACMethodAddr(&ctx, mr.ufBase, playerTid, ".cctor", 0);
+            if (playerCctor) {
+                uint32_t *insns = calloc(512, sizeof(uint32_t));
+                if (insns && FFProcMemRead(playerCctor, insns, 512 * sizeof(uint32_t))) {
+                    uint64_t regSlot[32] = {0};
+                    for (int i = 0; i < 510; ++i) {
+                        uint64_t tiSlot = 0;
+                        uint32_t reg = 0;
+                        if (FFDecodeADRPAdd(playerCctor + (uint64_t)i * 4ULL, insns[i], insns[i + 1], &tiSlot, &reg) &&
+                            tiSlot >= mr.dataStart && reg < 31) {
+                            regSlot[reg] = tiSlot;
+                        }
+                        uint32_t ins = insns[i];
+                        if ((ins & 0xffc00000U) == 0xf9400000U) {
+                            uint32_t rd = ins & 0x1fU;
+                            uint32_t rn = (ins >> 5) & 0x1fU;
+                            uint32_t imm = ((ins >> 10) & 0xfffU) * 8U;
+                            if (imm == 0 && rd < 31 && rn < 31 && regSlot[rn] >= mr.dataStart) {
+                                regSlot[rd] = regSlot[rn];
+                            } else if (imm == outOffsets->il2cppClassStaticFieldsOffset &&
+                                       rn < 31 && regSlot[rn] >= mr.dataStart) {
+                                outOffsets->playerTypeInfoRVA = regSlot[rn] - mr.ufBase;
+                                FFLog(logger, @"Dynamic Player_TypeInfo RVA = %#llx", outOffsets->playerTypeInfoRVA);
+                                break;
+                            }
+                        }
+                    }
+                }
+                free(insns);
             }
         }
 
