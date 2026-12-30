@@ -7,6 +7,7 @@
 #import "rc_compat.h"
 #import "remotecall.h"
 #import "duo_milestone.h"
+#import "duo_worker_io.h"
 
 #import <UIKit/UIKit.h>
 #import <dlfcn.h>
@@ -1206,7 +1207,7 @@ BOOL SBOverlayStart(FFHUDSettings *ioSettings,
     gSB.hasSyncedSettings = YES;
 
     NSString *attachErr = nil;
-    if (!FFProcMemAttachSpringBoard(&gSB.target, &attachErr)) {
+    if (!FFProcMemAttachHandle(@[@"SpringBoard"], &gSB.target, &attachErr)) {
         if (outError) *outError = attachErr ?: @"Không attach được pmap của SpringBoard";
         return NO;
     }
@@ -1221,16 +1222,18 @@ BOOL SBOverlayStart(FFHUDSettings *ioSettings,
             if (outError) *outError = @"Duo RemoteCall không hỗ trợ trên cấu hình kernel hiện tại";
             return NO;
         }
-        RCDuoWorkerIO *workerIO = calloc(1, sizeof(RCDuoWorkerIO));
-        if (!workerIO) {
-            if (outError) *outError = @"OOM allocating Duo worker IO";
-            return NO;
-        }
+        static dispatch_once_t duoWorkerOnce;
+        dispatch_once(&duoWorkerOnce, ^{
+            RCDuoWorkerIOPrepareLocalToken();
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                RCDuoWorkerIOServer();
+            });
+        });
+        RCDuoWorkerIO workerIO = {.fd = -1};
         NSError *wErr = nil;
-        if (!RCDuoWorkerIOConnect(workerIO, logger, &wErr) ||
-            !krw_duo_attach_worker_io(workerIO, &wErr)) {
-            RCDuoWorkerIOClose(workerIO);
-            free(workerIO);
+        if (!RCDuoWorkerIOConnect(&workerIO, NULL, &wErr) ||
+            !krw_duo_attach_worker_io(&workerIO, &wErr)) {
+            RCDuoWorkerIOClose(&workerIO);
             if (outError) *outError = wErr.localizedDescription ?: @"Không kết nối được Duo worker";
             return NO;
         }
@@ -1238,8 +1241,7 @@ BOOL SBOverlayStart(FFHUDSettings *ioSettings,
             return SBRunSetupInSpringBoard(ops, snapshotSettings, logger, blkErr);
         }, logger, &rcErr);
         krw_duo_detach_worker_io();
-        RCDuoWorkerIOClose(workerIO);
-        free(workerIO);
+        RCDuoWorkerIOClose(&workerIO);
     } else if (targetMode == RCDemoTargetLegacy) {
         if (!rc_compat_init()) {
             if (outError) *outError = @"Legacy layout compatibility init failed (rc_compat_init)";
