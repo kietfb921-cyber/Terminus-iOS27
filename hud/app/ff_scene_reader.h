@@ -15,7 +15,12 @@ typedef struct {
     BOOL showDistance;
     BOOL showSkeleton;
     BOOL wideCamEnabled;
-    float wideCamFOV; // e.g. 50.0 .. 115.0 (default 60.0)
+    float wideCamFOV;     // 50.0 .. 115.0 (default 60.0)
+    BOOL aimEnabled;      // memory aim lock
+    BOOL showAimFov;      // draw centered FOV circle
+    float aimFovRadius;   // screen points radius: 40.0 .. 260.0 (default 110.0)
+    int32_t aimBone;      // 0 = Head, 1 = Neck, 2 = Belly/Spine
+    int32_t aimTrigger;   // 0 = Always, 1 = Fire, 2 = Scope, 3 = Fire+Scope (default 3)
 } FFHUDSettings;
 
 typedef struct {
@@ -53,7 +58,9 @@ typedef struct {
     BOOL attached;
     pid_t gamePID;
     int32_t playerCount;
+    int32_t totalEnemyCount;
     int32_t rawPlayerCount;
+    BOOL aimLocked;
     FFVec3 cameraPos;
     float currentFOV;
     FFPlayerSnapshot players[FF_MAX_PLAYERS];

@@ -15,6 +15,11 @@ typedef struct {
     bool showSkeleton;
     bool wideCamEnabled;
     float wideCamFOV;
+    bool aimEnabled;
+    bool showAimFov;
+    float aimFovRadius;
+    int32_t aimBone;
+    int32_t aimTrigger;
 } AstraHUDConfig;
 
 typedef NS_ENUM(NSInteger, AstraPhase) {

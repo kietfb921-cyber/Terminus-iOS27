@@ -33,6 +33,11 @@ final class AstraHUDModel: ObservableObject {
     @Published var showSkeleton: Bool = true
     @Published var wideCamEnabled: Bool = false
     @Published var wideCamFOV: Double = 60.0
+    @Published var aimEnabled: Bool = false
+    @Published var showAimFov: Bool = true
+    @Published var aimFovRadius: Double = 110.0
+    @Published var aimBone: Int32 = 0
+    @Published var aimTrigger: Int32 = 3
 
     func makeConfig() -> AstraHUDConfig {
         AstraHUDConfig(
@@ -45,7 +50,12 @@ final class AstraHUDModel: ObservableObject {
             showDistance: showDistance,
             showSkeleton: showSkeleton,
             wideCamEnabled: wideCamEnabled,
-            wideCamFOV: Float(wideCamFOV)
+            wideCamFOV: Float(wideCamFOV),
+            aimEnabled: aimEnabled,
+            showAimFov: showAimFov,
+            aimFovRadius: Float(aimFovRadius),
+            aimBone: aimBone,
+            aimTrigger: aimTrigger
         )
     }
 
@@ -80,6 +90,11 @@ final class AstraHUDModel: ObservableObject {
                 self.showSkeleton = updated.showSkeleton
                 self.wideCamEnabled = updated.wideCamEnabled
                 self.wideCamFOV = Double(updated.wideCamFOV)
+                self.aimEnabled = updated.aimEnabled
+                self.showAimFov = updated.showAimFov
+                self.aimFovRadius = Double(updated.aimFovRadius)
+                self.aimBone = updated.aimBone
+                self.aimTrigger = updated.aimTrigger
             },
             { [weak self] line in
                 self?.appendLog(line)

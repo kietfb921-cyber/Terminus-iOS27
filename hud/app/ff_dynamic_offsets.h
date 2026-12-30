@@ -84,6 +84,11 @@ typedef struct {
     uint32_t playerIsVisibleFlagOffset;         // +0xb78
     uint32_t playerIsLocalFlagOffset;           // decoded from IsLocalPlayer()
     uint32_t playerFollowCamOffset;             // +0x710
+    uint32_t playerAimRotationOffset;           // +0x5c8 (Quaternion aim rotation)
+    uint32_t playerCurrentAimRotOffset;         // +0x1c94 (Quaternion m_CurrentAimRotation)
+    uint32_t playerIsFiringOffset;              // +0x5ec (bool firing state)
+    uint32_t playerLastFireTimeOffset;          // +0x19ec (float LastFireBtnDownTime)
+    uint32_t followCamRotationOffset;           // +0x150 (Quaternion on FollowCamera)
 
     // TransformNode wrapper
     uint32_t transformNodeTransformOffset;      // +0x10

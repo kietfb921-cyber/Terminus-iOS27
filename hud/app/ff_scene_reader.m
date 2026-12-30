@@ -679,6 +679,68 @@ static int FFCollectIceWalls(uint64_t matchGame,
     return found;
 }
 
+static FFQuat FFLookRotationQuat(FFVec3 forward) {
+    float fLen = sqrtf(forward.x * forward.x + forward.y * forward.y + forward.z * forward.z);
+    if (fLen < 1e-5f) return (FFQuat){0, 0, 0, 1};
+    FFVec3 z = {forward.x / fLen, forward.y / fLen, forward.z / fLen};
+    // Unity left-handed: right = normalize(cross(up(0,1,0), z))
+    FFVec3 x = {z.z, 0.0f, -z.x};
+    float xLen = sqrtf(x.x * x.x + x.z * x.z);
+    if (xLen < 1e-5f) {
+        x = (FFVec3){1.0f, 0.0f, 0.0f};
+    } else {
+        x.x /= xLen; x.z /= xLen;
+    }
+    // up = cross(z, x)
+    FFVec3 y = {
+        z.y * x.z - z.z * x.y,
+        z.z * x.x - z.x * x.z,
+        z.x * x.y - z.y * x.x
+    };
+    float m00 = x.x, m01 = y.x, m02 = z.x;
+    float m10 = x.y, m11 = y.y, m12 = z.y;
+    float m20 = x.z, m21 = y.z, m22 = z.z;
+    float trace = m00 + m11 + m22;
+    FFQuat q;
+    if (trace > 0.0f) {
+        float s = sqrtf(trace + 1.0f) * 2.0f;
+        q.w = 0.25f * s;
+        q.x = (m21 - m12) / s;
+        q.y = (m02 - m20) / s;
+        q.z = (m10 - m01) / s;
+    } else if (m00 > m11 && m00 > m22) {
+        float s = sqrtf(1.0f + m00 - m11 - m22) * 2.0f;
+        q.w = (m21 - m12) / s;
+        q.x = 0.25f * s;
+        q.y = (m01 + m10) / s;
+        q.z = (m02 + m20) / s;
+    } else if (m11 > m22) {
+        float s = sqrtf(1.0f + m11 - m00 - m22) * 2.0f;
+        q.w = (m02 - m20) / s;
+        q.x = (m01 + m10) / s;
+        q.y = 0.25f * s;
+        q.z = (m12 + m21) / s;
+    } else {
+        float s = sqrtf(1.0f + m22 - m00 - m11) * 2.0f;
+        q.w = (m10 - m01) / s;
+        q.x = (m02 + m20) / s;
+        q.y = (m12 + m21) / s;
+        q.z = 0.25f * s;
+    }
+    float qn = sqrtf(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w);
+    if (qn > 1e-5f) { q.x /= qn; q.y /= qn; q.z /= qn; q.w /= qn; }
+    return q;
+}
+
+static BOOL FFWriteAimQuatIfValid(uint64_t addr, FFQuat q) {
+    if (!FFIsUserPtr(addr)) return NO;
+    FFQuat cur = {0};
+    if (!FFProcMemRead(addr, &cur, sizeof(cur))) return NO;
+    float normSq = cur.x * cur.x + cur.y * cur.y + cur.z * cur.z + cur.w * cur.w;
+    if (!isfinite(normSq) || normSq < 0.75f || normSq > 1.25f) return NO;
+    return FFProcMemWrite(addr, &q, sizeof(q));
+}
+
 #pragma mark - Main Frame Reader
 
 BOOL FFSceneReadFrame(const FFTargetProcessInfo *procInfo,
@@ -865,9 +927,16 @@ BOOL FFSceneReadFrame(const FFTargetProcessInfo *procInfo,
         iceWallCount = FFCollectIceWalls(matchGame, off, iceWalls, FF_MAX_ICEWALLS);
     }
 
-    // 5. Build each visible enemy snapshot
+    // 5. Build each enemy snapshot (count ALL alive enemies even behind camera + pick best aim target inside FOV)
     int outCount = 0;
-    for (int i = 0; i < rawCount && outCount < FF_MAX_PLAYERS; ++i) {
+    int totalEnemies = 0;
+    BOOL hasAimCandidate = NO;
+    float bestAimDist2D = (settings && settings->aimFovRadius >= 40.0f) ? settings->aimFovRadius : 110.0f;
+    FFVec3 bestAimWorld = {0};
+    CGPoint screenCenter = CGPointMake(screenPts.width * 0.5, screenPts.height * 0.5);
+    int32_t aimBoneMode = settings ? settings->aimBone : 0;
+
+    for (int i = 0; i < rawCount; ++i) {
         uint64_t p = rawPlayers[i];
         if (!FFIsUserPtr(p) || p == localPlayer) continue;
         if (off->playerIsLocalFlagOffset && FFProcReadU8(p + off->playerIsLocalFlagOffset)) continue;
@@ -911,6 +980,9 @@ BOOL FFSceneReadFrame(const FFTargetProcessInfo *procInfo,
         float dist = FFV3Dist(camPos, rootWorld);
         if (dist > 600.0f) continue;
 
+        // Count every valid alive enemy in the match (including behind camera!)
+        totalEnemies++;
+
         // Engine visibility flag (`BitArrayBoolean::get`: mode==1 ? mask!=0 : mask==0xffffffff)
         BOOL engineVisible = YES;
         uint64_t visObj = FFProcReadU64(p + off->playerIsVisibleFlagOffset);
@@ -919,6 +991,40 @@ BOOL FFSceneReadFrame(const FFTargetProcessInfo *procInfo,
             uint32_t visMode = FFProcReadU32(visObj + 0x18);
             engineVisible = (visMode == 1) ? (visMask != 0) : (visMask == 0xffffffffU);
         }
+
+        // Evaluate Aimbot target bone inside FOV circle (0=Head, 1=Neck, 2=Belly/Spine)
+        if (settings && settings->aimEnabled) {
+            FFVec3 aimPos = headWorld;
+            if (aimBoneMode == 1) {
+                FFVec3 neckPos = {0};
+                if (FFReadTransformWorldPos(FFProcReadU64(p + off->boneOffsets[FFBoneNeck]), off, &neckPos)) {
+                    aimPos = neckPos;
+                } else {
+                    aimPos = (FFVec3){headWorld.x, headWorld.y - 0.16f, headWorld.z};
+                }
+            } else if (aimBoneMode == 2) {
+                FFVec3 bellyPos = {0};
+                if (FFReadTransformWorldPos(FFProcReadU64(p + off->boneOffsets[FFBoneSpine]), off, &bellyPos)) {
+                    aimPos = bellyPos;
+                } else {
+                    aimPos = (FFVec3){rootWorld.x, rootWorld.y + 1.05f, rootWorld.z};
+                }
+            }
+            CGPoint aimScreen = CGPointZero;
+            float aimW = 0;
+            if (FFProjectWorldToScreen(&viewProj, aimPos, screenPts, &aimScreen, &aimW)) {
+                float dx = (float)(aimScreen.x - screenCenter.x);
+                float dy = (float)(aimScreen.y - screenCenter.y);
+                float d2d = sqrtf(dx * dx + dy * dy);
+                if (d2d <= bestAimDist2D) {
+                    bestAimDist2D = d2d;
+                    bestAimWorld = aimPos;
+                    hasAimCandidate = YES;
+                }
+            }
+        }
+
+        if (outCount >= FF_MAX_PLAYERS) continue;
 
         FFPlayerSnapshot snap = {0};
         snap.playerPtr = p;
@@ -983,6 +1089,66 @@ BOOL FFSceneReadFrame(const FFTargetProcessInfo *procInfo,
         outScene->players[outCount++] = snap;
     }
     outScene->playerCount = outCount;
+    outScene->totalEnemyCount = totalEnemies;
+
+    // 6. Tight Memory Aim Lock (writes LookRotation Quaternion to Player + FollowCamera when trigger matches)
+    if (settings && settings->aimEnabled && hasAimCandidate && FFIsUserPtr(localPlayer)) {
+        static float sLastFireBtnTime = 0.0f;
+        static CFAbsoluteTime sFireActiveUntil = 0.0;
+        BOOL isFiring = NO;
+        BOOL isSighting = NO;
+
+        if (off->playerIsFiringOffset) {
+            if (FFProcReadU8(localPlayer + off->playerIsFiringOffset) != 0 ||
+                FFProcReadU8(localPlayer + off->playerIsFiringOffset + 2) != 0) {
+                isFiring = YES;
+            }
+        }
+        if (off->playerLastFireTimeOffset) {
+            float curFireT = FFProcReadF32(localPlayer + off->playerLastFireTimeOffset);
+            if (isfinite(curFireT) && curFireT > 0.01f && fabsf(curFireT - sLastFireBtnTime) > 0.001f) {
+                sLastFireBtnTime = curFireT;
+                sFireActiveUntil = CFAbsoluteTimeGetCurrent() + 0.28;
+            }
+            if (CFAbsoluteTimeGetCurrent() < sFireActiveUntil) {
+                isFiring = YES;
+            }
+        }
+        uint64_t localPriPool = FFProcReadU64(localPlayer + off->playerPRIDataPoolOffset);
+        int32_t sightVal = 0;
+        if (FFReadPRIDataInt32(localPriPool, 15, off, &sightVal) && sightVal != 0) {
+            isSighting = YES;
+        }
+
+        BOOL shouldAim = NO;
+        switch (settings->aimTrigger) {
+            case 0: shouldAim = YES; break;                     // Always
+            case 1: shouldAim = isFiring; break;                // Fire only
+            case 2: shouldAim = isSighting; break;              // Scope only
+            default: shouldAim = (isFiring || isSighting); break; // Fire + Scope (default)
+        }
+
+        if (shouldAim) {
+            FFVec3 aimDir = {
+                bestAimWorld.x - camPos.x,
+                bestAimWorld.y - camPos.y,
+                bestAimWorld.z - camPos.z
+            };
+            FFQuat targetQ = FFLookRotationQuat(aimDir);
+            BOOL wrote = NO;
+            if (off->playerAimRotationOffset) {
+                wrote |= FFWriteAimQuatIfValid(localPlayer + off->playerAimRotationOffset, targetQ);
+            }
+            if (off->playerCurrentAimRotOffset) {
+                wrote |= FFWriteAimQuatIfValid(localPlayer + off->playerCurrentAimRotOffset, targetQ);
+            }
+            if (FFIsUserPtr(followCam) && off->followCamRotationOffset) {
+                wrote |= FFWriteAimQuatIfValid(followCam + off->followCamRotationOffset, targetQ);
+            }
+            outScene->aimLocked = wrote;
+        }
+    }
+
     snprintf(outScene->debugReason, sizeof(outScene->debugReason), "ok(r=%d)", rawCount);
     return YES;
 }

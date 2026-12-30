@@ -86,6 +86,11 @@ static FFHUDSettings AstraToFFSettings(AstraHUDConfig c) {
         .showSkeleton = (BOOL)c.showSkeleton,
         .wideCamEnabled = (BOOL)c.wideCamEnabled,
         .wideCamFOV = c.wideCamFOV,
+        .aimEnabled = (BOOL)c.aimEnabled,
+        .showAimFov = (BOOL)c.showAimFov,
+        .aimFovRadius = (c.aimFovRadius >= 40.0f && c.aimFovRadius <= 260.0f) ? c.aimFovRadius : 110.0f,
+        .aimBone = (c.aimBone >= 0 && c.aimBone <= 2) ? c.aimBone : 0,
+        .aimTrigger = (c.aimTrigger >= 0 && c.aimTrigger <= 3) ? c.aimTrigger : 3,
     };
     return s;
 }
@@ -102,6 +107,11 @@ static AstraHUDConfig AstraFromFFSettings(FFHUDSettings s) {
         .showSkeleton = s.showSkeleton != NO,
         .wideCamEnabled = s.wideCamEnabled != NO,
         .wideCamFOV = s.wideCamFOV,
+        .aimEnabled = s.aimEnabled != NO,
+        .showAimFov = s.showAimFov != NO,
+        .aimFovRadius = s.aimFovRadius,
+        .aimBone = s.aimBone,
+        .aimTrigger = s.aimTrigger,
     };
     return c;
 }
@@ -364,12 +374,13 @@ static void AstraRunGameTickAsync(void) {
     }
     static uint64_t sMatchEnterMs = 0;
     BOOL didDraw = NO;
-    if (gGameProc.pid > 1 && atomic_load(&gHasValidOffsets) && (settingsSnap.espEnabled || settingsSnap.wideCamEnabled)) {
+    if (gGameProc.pid > 1 && atomic_load(&gHasValidOffsets) &&
+        (settingsSnap.espEnabled || settingsSnap.wideCamEnabled || settingsSnap.aimEnabled || settingsSnap.showAimFov)) {
         FFSceneSnapshot scene = {0};
         if (FFSceneReadFrame(&gGameProc, &gGameOffsets, &settingsSnap, logicalSz, &scene) && scene.inMatch) {
             atomic_store(&gMatchMissCount, 0);
             atomic_store(&gLastInMatch, true);
-            atomic_store(&gLastEnemies, scene.playerCount);
+            atomic_store(&gLastEnemies, scene.totalEnemyCount);
             if (scene.currentFOV > 10.0f) atomic_store(&gLastFOV, scene.currentFOV);
             AstraUpdateSceneDebug(scene.debugReason, scene.rawPlayerCount, YES);
             if (!atomic_exchange(&gDidAutoDumpMatch, true)) {
@@ -378,7 +389,7 @@ static void AstraRunGameTickAsync(void) {
                 FFSceneDumpRAM(&gGameProc, &gGameOffsets, ^(NSString *line) {
                     AstraEmitLog(line);
                 });
-            } else if ((scene.playerCount == 0 && sMatchEnterMs > 0 && (nowMs - sMatchEnterMs) >= 3500) ||
+            } else if ((scene.totalEnemyCount == 0 && sMatchEnterMs > 0 && (nowMs - sMatchEnterMs) >= 3500) ||
                        strcmp(scene.debugReason, "nocam") == 0) {
                 if (!atomic_exchange(&gDidAutoDumpZeroEnemies, true)) {
                     AstraEmitLog(@"[RAM-DUMP] AUTO #3 (Sau 3.5s trong trận, enemies=0):");
@@ -388,7 +399,7 @@ static void AstraRunGameTickAsync(void) {
                 }
             }
 
-            if (settingsSnap.espEnabled) {
+            if (settingsSnap.espEnabled || settingsSnap.showAimFov) {
                 CGFloat renderScale = (portraitSz.width > 500.0) ? 1.5 : 2.0;
                 if (HUDRendererPrepareBuffer(&gRenderBuf, portraitSz, renderScale)) {
                     BOOL hasDrawable = NO;

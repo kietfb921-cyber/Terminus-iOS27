@@ -292,7 +292,7 @@ void HUDRendererRenderScene(HUDRenderTargetBuffer *buf,
 
     memset(buf->pixels, 0, buf->byteCount);
 
-    if (!settings || !settings->espEnabled || !scene || !scene->inMatch) {
+    if (!settings || (!settings->espEnabled && !settings->showAimFov) || !scene || !scene->inMatch) {
         return;
     }
 
@@ -315,16 +315,41 @@ void HUDRendererRenderScene(HUDRenderTargetBuffer *buf,
     }
 
     CGPoint topCenter = CGPointMake(logicalW * 0.5, 0.0);
-    (void)logicalH;
+    BOOL drewAny = NO;
 
-    // Top-center Enemy counter ("Enemies: N") — clean large red outlined text with no card/box
-    NSString *enemyHeader = [NSString stringWithFormat:@"Enemies: %d", (int)scene->playerCount];
+    // Centered Aim FOV Circle (crisp Retina ring; highlights crimson-amber while locked)
+    if (settings->showAimFov) {
+        CGFloat radius = fmax(40.0, fmin(260.0, (CGFloat)settings->aimFovRadius));
+        CGRect fovRect = CGRectMake(logicalW * 0.5 - radius, logicalH * 0.5 - radius, radius * 2.0, radius * 2.0);
+        CGContextSetRGBStrokeColor(ctx, 0.0, 0.0, 0.0, 0.35);
+        CGContextSetLineWidth(ctx, 2.0);
+        CGContextStrokeEllipseInRect(ctx, fovRect);
+
+        if (scene->aimLocked) {
+            CGContextSetRGBStrokeColor(ctx, 1.0, 0.24, 0.30, 0.92);
+        } else {
+            CGContextSetRGBStrokeColor(ctx, 1.0, 1.0, 1.0, 0.78);
+        }
+        CGContextSetLineWidth(ctx, 1.1);
+        CGContextStrokeEllipseInRect(ctx, fovRect);
+        drewAny = YES;
+    }
+
+    if (!settings->espEnabled) {
+        CGContextRestoreGState(ctx);
+        if (outHasDrawableContent) *outHasDrawableContent = drewAny;
+        return;
+    }
+
+    // Top-center Enemy counter ("Enemies: N") — counts ALL alive enemies (including behind camera)
+    int32_t displayTotal = scene->totalEnemyCount > 0 ? scene->totalEnemyCount : scene->playerCount;
+    NSString *enemyHeader = [NSString stringWithFormat:@"Enemies: %d", (int)displayTotal];
     HUDDrawOutlinedText(ctx,
                         enemyHeader,
                         CGPointMake(logicalW * 0.5, 44.0),
                         21.0,
                         1.0, 0.16, 0.22);
-    BOOL drewAny = YES;
+    drewAny = YES;
 
     typedef struct {
         FFBoneSlot a;
