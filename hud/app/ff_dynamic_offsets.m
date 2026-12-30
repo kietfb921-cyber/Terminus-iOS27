@@ -104,7 +104,21 @@ static BOOL FFParseMachORanges(uint64_t ufBase, FFMachORanges *r) {
     if (!cmds) return NO;
     BOOL ok = FFProcMemRead(ufBase + sizeof(hdr), cmds, hdr.sizeofcmds);
     if (ok) {
+        uint64_t slide = ufBase;
         uint32_t off = 0;
+        for (uint32_t i = 0; i < hdr.ncmds && off + 8 <= hdr.sizeofcmds; ++i) {
+            const struct load_command *lc = (const struct load_command *)(cmds + off);
+            if (lc->cmdsize < 8 || off + lc->cmdsize > hdr.sizeofcmds) break;
+            if (lc->cmd == LC_SEGMENT_64 && lc->cmdsize >= sizeof(struct segment_command_64)) {
+                const struct segment_command_64 *seg = (const struct segment_command_64 *)lc;
+                if (strcmp(seg->segname, "__TEXT") == 0) {
+                    slide = ufBase - seg->vmaddr;
+                    break;
+                }
+            }
+            off += lc->cmdsize;
+        }
+        off = 0;
         for (uint32_t i = 0; i < hdr.ncmds && off + 8 <= hdr.sizeofcmds; ++i) {
             const struct load_command *lc = (const struct load_command *)(cmds + off);
             if (lc->cmdsize < 8 || off + lc->cmdsize > hdr.sizeofcmds) break;
@@ -114,18 +128,18 @@ static BOOL FFParseMachORanges(uint64_t ufBase, FFMachORanges *r) {
                 if (strcmp(seg->segname, "__TEXT") == 0) {
                     for (uint32_t s = 0; s < seg->nsects; ++s) {
                         if (strncmp(secs[s].sectname, "__text", 16) == 0) {
-                            r->textStart = ufBase + secs[s].addr;
+                            r->textStart = slide + secs[s].addr;
                             r->textEnd = r->textStart + secs[s].size;
                         } else if (strncmp(secs[s].sectname, "__cstring", 16) == 0) {
-                            r->cstringStart = ufBase + secs[s].addr;
+                            r->cstringStart = slide + secs[s].addr;
                             r->cstringEnd = r->cstringStart + secs[s].size;
                         }
                     }
                 } else if (strcmp(seg->segname, "__DATA_CONST") == 0) {
-                    r->dataConstStart = ufBase + seg->vmaddr;
+                    r->dataConstStart = slide + seg->vmaddr;
                     r->dataConstEnd = r->dataConstStart + seg->vmsize;
                 } else if (strcmp(seg->segname, "__DATA") == 0) {
-                    r->dataStart = ufBase + seg->vmaddr;
+                    r->dataStart = slide + seg->vmaddr;
                     r->dataEnd = r->dataStart + seg->vmsize;
                 }
             }

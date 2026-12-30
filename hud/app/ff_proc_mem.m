@@ -13,6 +13,8 @@
 #import <sys/mman.h>
 #import <unistd.h>
 
+extern const void *_dyld_get_shared_cache_range(size_t *length);
+
 static const uint64_t kFFPageSize = 0x4000ULL;
 static const uint64_t kFFPageMask = 0x3fffULL;
 static const uint64_t kFFTableMask = 0x0000ffffffffc000ULL;
@@ -21,6 +23,7 @@ static const uint64_t kFFBlockMask = 0x0000fffffe000000ULL;
 typedef struct {
     uint64_t physicalStart;
     uint64_t virtualStart;
+    uint64_t virtualEnd;
     uint32_t pageCount;
     BOOL valid;
 } FFPAPTRange;
@@ -44,6 +47,7 @@ static struct {
 
     uint32_t taskMapOffset;
     uint32_t mapPmapOffset;
+    BOOL hasVMELayout;
     uint32_t mapHdrLinkNextOffset;
     uint32_t vmeNextOffset;
     uint32_t vmeStartOffset;
@@ -103,6 +107,9 @@ static BOOL FFKRead64(uint64_t kaddr, uint64_t *out) {
 static BOOL FFKReadPtr(uint64_t kaddr, uint64_t *out) {
     uint64_t raw = 0;
     if (!FFKRead64(kaddr, &raw)) return NO;
+    // ARM64 TTBR1 kernel pointers always keep bit 55 == 1 (even under PAC/TBI);
+    // reject user-space addresses / small integers before canonical sign-extension.
+    if ((raw & (UINT64_C(1) << 55)) == 0) return NO;
     uint64_t ptr = FFPreflightPtr(raw, gMem.vaBits);
     if (!FFIsPreflightPtr(ptr, gMem.vaBits)) return NO;
     *out = ptr;
@@ -116,7 +123,12 @@ static BOOL FFMapPhysicalPage(uint64_t physPage, uint64_t *outKernelPage) {
         if (!r->valid) continue;
         uint64_t span = (uint64_t)r->pageCount * kFFPageSize;
         if (physPage >= r->physicalStart && physPage < r->physicalStart + span) {
-            *outKernelPage = r->virtualStart + (physPage - r->physicalStart);
+            uint64_t mapped = 0;
+            if (__builtin_add_overflow(r->virtualStart, physPage - r->physicalStart, &mapped) ||
+                !FFIsMappingPtr(mapped, gMem.vaBits)) {
+                return NO;
+            }
+            *outKernelPage = mapped;
             return YES;
         }
     }
@@ -155,7 +167,7 @@ static BOOL FFWalkPmap(uint64_t rootVA, uint64_t userVA, uint64_t *outKernelVA) 
             uint64_t nextPA = pte & kFFTableMask;
             if (!FFMapPhysicalPage(nextPA, &tableVA)) return NO;
         } else {
-            if ((type & 1ULL) == 0) return NO;
+            if (type != 3ULL) return NO;
             uint64_t pagePA = pte & kFFTableMask;
             uint64_t kpage = 0;
             if (!FFMapPhysicalPage(pagePA, &kpage)) return NO;
@@ -195,13 +207,19 @@ static BOOL FFLoadPAPT(NSString **outError) {
             continue;
         }
         uint64_t vStart = FFMappingPtr(rawVStart, gMem.vaBits);
+        uint64_t span = 0, physEnd = 0, virtEnd = 0;
         if (!pStart || (pStart & kFFPageMask) || !cnt || cnt > 0x100000 ||
-            !FFIsMappingPtr(vStart, gMem.vaBits) || (vStart & kFFPageMask)) {
+            !FFIsMappingPtr(vStart, gMem.vaBits) || (vStart & kFFPageMask) ||
+            __builtin_mul_overflow(cnt, kFFPageSize, &span) ||
+            __builtin_add_overflow(pStart, span, &physEnd) ||
+            __builtin_add_overflow(vStart, span, &virtEnd) ||
+            !FFIsMappingPtr(virtEnd - 1, gMem.vaBits)) {
             gMem.ranges[i].valid = NO;
             continue;
         }
         gMem.ranges[i].physicalStart = pStart;
         gMem.ranges[i].virtualStart = vStart;
+        gMem.ranges[i].virtualEnd = virtEnd;
         gMem.ranges[i].pageCount = (uint32_t)cnt;
         gMem.ranges[i].valid = YES;
     }
@@ -263,35 +281,63 @@ static BOOL FFProbeSelfVMOffsets(NSString **outError) {
         return NO;
     }
 
-    // Now prove vm_map entry linked-list offsets on self_task->map using our main executable image header.
+    // Safely probe vm_map entry linked-list offsets on self_task->map without touching
+    // 16KB-aligned non-entry addresses (hardware pmap scan fallback handles any XNU layout).
     uint64_t selfMap = 0;
     FFKReadPtr(layout->self_task + gMem.taskMapOffset, &selfMap);
     uint64_t selfMain = (uint64_t)(uintptr_t)_dyld_get_image_header(0);
     BOOL foundVME = NO;
-    for (uint32_t hdrOff = 0x10; hdrOff <= 0x28 && !foundVME; hdrOff += 8) {
+    const uint32_t hdrOffsets[] = {0x10, 0x18, 0x20, 0x28, 0x30, 0x38};
+    static const struct { uint32_t nextOff, startOff, endOff; } vmeLayouts[] = {
+        {0x08, 0x10, 0x18},
+        {0x00, 0x08, 0x10},
+        {0x10, 0x18, 0x20},
+        {0x18, 0x20, 0x28},
+        {0x20, 0x28, 0x30},
+    };
+    for (size_t hi = 0; hi < sizeof(hdrOffsets) / sizeof(hdrOffsets[0]) && !foundVME; ++hi) {
+        uint32_t hdrOff = hdrOffsets[hi];
+        uint32_t nextPtrOff = hdrOff + 8;
+        if (nextPtrOff == gMem.mapPmapOffset) continue;
         uint64_t entry = 0;
-        if (!FFKReadPtr(selfMap + hdrOff + 8, &entry)) continue; // links.next
-        uint64_t sentinel = selfMap + hdrOff;
-        uint64_t cur = entry;
-        for (int step = 0; step < 512 && cur && cur != sentinel; ++step) {
-            uint64_t start = 0, end = 0, next = 0;
-            if (!FFKRead64(cur + 0x10, &start) ||
-                !FFKRead64(cur + 0x18, &end) ||
-                !FFKReadPtr(cur + 0x08, &next)) break;
-            if (start <= selfMain && selfMain < end && end > start) {
-                gMem.mapHdrLinkNextOffset = hdrOff + 8;
-                gMem.vmeNextOffset = 0x08;
-                gMem.vmeStartOffset = 0x10;
-                gMem.vmeEndOffset = 0x18;
-                foundVME = YES;
-                break;
+        if (!FFKReadPtr(selfMap + nextPtrOff, &entry) || (entry & 7ULL) != 0) continue;
+        // Skip suspect 16KB-aligned values on first pass when raw offset wasn't a heap slab item
+        if ((entry & kFFPageMask) == 0 && hdrOff == 0x10) continue;
+
+        uint64_t firstWords[8] = {0};
+        if (krw_kreadbuf(entry, firstWords, sizeof(firstWords)) != KRWStatusOK) continue;
+
+        for (size_t li = 0; li < sizeof(vmeLayouts) / sizeof(vmeLayouts[0]) && !foundVME; ++li) {
+            uint32_t noff = vmeLayouts[li].nextOff;
+            uint32_t soff = vmeLayouts[li].startOff;
+            uint32_t eoff = vmeLayouts[li].endOff;
+            uint64_t s0 = firstWords[soff / 8];
+            uint64_t e0 = firstWords[eoff / 8];
+            if ((s0 & kFFPageMask) != 0 || (e0 & kFFPageMask) != 0 || e0 <= s0 || e0 > 0x0000800000000000ULL) {
+                continue;
             }
-            if (next == cur) break;
-            cur = next;
+            uint64_t sentinel = selfMap + hdrOff;
+            uint64_t cur = entry;
+            for (int step = 0; step < 512 && cur && cur != sentinel; ++step) {
+                uint64_t start = 0, end = 0, next = 0;
+                if (!FFKRead64(cur + soff, &start) ||
+                    !FFKRead64(cur + eoff, &end) ||
+                    !FFKReadPtr(cur + noff, &next)) break;
+                if (start <= selfMain && selfMain < end && end > start) {
+                    gMem.mapHdrLinkNextOffset = nextPtrOff;
+                    gMem.vmeNextOffset = noff;
+                    gMem.vmeStartOffset = soff;
+                    gMem.vmeEndOffset = eoff;
+                    foundVME = YES;
+                    break;
+                }
+                if (next == cur) break;
+                cur = next;
+            }
         }
     }
+    gMem.hasVMELayout = foundVME;
     if (!foundVME) {
-        // Fallback standard Darwin XNU offsets
         gMem.mapHdrLinkNextOffset = 0x18;
         gMem.vmeNextOffset = 0x08;
         gMem.vmeStartOffset = 0x10;
@@ -712,6 +758,123 @@ static BOOL FFCheckMachOIsUnityFramework(uint64_t base,
     return NO;
 }
 
+static BOOL FFScanPmapForGameModules(const FFTargetProcessInfo *target,
+                                       uint64_t *ioUfBase,
+                                       uint64_t *ioUfSize,
+                                       uint8_t outUUID[16],
+                                       BOOL *ioHasUUID,
+                                       uint64_t *ioMetaAddr,
+                                       uint64_t *ioMetaSize) {
+    if (!target || !target->pmapRootVA) return NO;
+
+    // Identify shared cache bounds if shared across processes on this boot (skip scanning Apple frameworks).
+    size_t scLen = 0;
+    uint64_t scStart = (uint64_t)(uintptr_t)_dyld_get_shared_cache_range(&scLen);
+    uint64_t scEnd = (scStart && scLen > 0x10000000ULL) ? (scStart + (uint64_t)scLen) : 0;
+    if (scStart && scEnd) {
+        uint32_t scMagic = FFProcReadU32ForTarget(target, scStart);
+        if (scMagic != 0x646c7964U) { // "dyld"
+            scStart = 0;
+            scEnd = 0;
+        }
+    }
+
+    uint64_t *l1Buf = calloc(2048, sizeof(uint64_t));
+    uint64_t *l2Buf = calloc(2048, sizeof(uint64_t));
+    if (!l1Buf || !l2Buf) {
+        free(l1Buf);
+        free(l2Buf);
+        return NO;
+    }
+
+    const uint32_t l0Max = (gMem.vaBits == 42) ? 64 : 8;
+    for (uint32_t l0 = 0; l0 < l0Max && (!*ioUfBase || !*ioMetaAddr); ++l0) {
+        uint64_t l0Pte = 0;
+        if (!FFKRead64(target->pmapRootVA + (uint64_t)l0 * 8ULL, &l0Pte)) continue;
+        if ((l0Pte & 3ULL) != 3ULL) continue;
+
+        uint64_t l1TableVA = 0;
+        if (!FFMapPhysicalPage(l0Pte & kFFTableMask, &l1TableVA)) continue;
+        if (krw_kreadbuf(l1TableVA, l1Buf, 2048 * sizeof(uint64_t)) != KRWStatusOK) continue;
+
+        uint32_t startL1 = (l0 == 0) ? 128 : 0; // >= 0x100000000 (skip __PAGEZERO)
+        for (uint32_t j = startL1; j < 2048 && (!*ioUfBase || !*ioMetaAddr); ++j) {
+            uint64_t l1Pte = l1Buf[j];
+            uint64_t l1Type = l1Pte & 3ULL;
+            if ((l1Type & 1ULL) == 0) continue;
+
+            uint64_t l1Base = ((uint64_t)l0 << 36) | ((uint64_t)j << 25);
+            if (scEnd && l1Base >= scStart && (l1Base + 0x2000000ULL) <= scEnd) continue;
+
+            if (l1Type == 1ULL) {
+                uint64_t blockPA = l1Pte & kFFBlockMask;
+                uint64_t kpage = 0;
+                if (!FFMapPhysicalPage(blockPA, &kpage)) continue;
+                uint32_t hdr2[2] = {0};
+                if (krw_kreadbuf(kpage, hdr2, sizeof(hdr2)) == KRWStatusOK) {
+                    if (!*ioUfBase && hdr2[0] == MH_MAGIC_64) {
+                        if (FFCheckMachOIsUnityFramework(l1Base, ioUfSize, outUUID, ioHasUUID)) {
+                            *ioUfBase = l1Base;
+                        }
+                    } else if (!*ioMetaAddr && hdr2[0] == 0xFAB11BAFU && hdr2[1] >= 24 && hdr2[1] <= 39) {
+                        *ioMetaAddr = l1Base;
+                        *ioMetaSize = 0x2000000ULL;
+                    }
+                }
+                continue;
+            }
+
+            if (l1Type != 3ULL) continue;
+            uint64_t l2TableVA = 0;
+            if (!FFMapPhysicalPage(l1Pte & kFFTableMask, &l2TableVA)) continue;
+            if (krw_kreadbuf(l2TableVA, l2Buf, 2048 * sizeof(uint64_t)) != KRWStatusOK) continue;
+
+            uint32_t validPages = 0;
+            for (uint32_t k = 0; k < 2048; ++k) {
+                if ((l2Buf[k] & 3ULL) == 3ULL) validPages++;
+            }
+            BOOL nextL1Valid = (j + 1 < 2048 && (l1Buf[j + 1] & 1ULL) != 0);
+            if (validPages < 8 && !nextL1Valid) continue;
+
+            BOOL prevValid = NO;
+            uint64_t prevPte = 0;
+            for (uint32_t k = 0; k < 2048 && (!*ioUfBase || !*ioMetaAddr); ++k) {
+                uint64_t pte = l2Buf[k];
+                BOOL valid = ((pte & 3ULL) == 3ULL);
+                if (!valid) {
+                    prevValid = NO;
+                    prevPte = 0;
+                    continue;
+                }
+                // Check start of mapped run OR permission/UXN boundary (bit 54 UXN, bits 7:6 AP)
+                BOOL boundary = !prevValid || (((pte ^ prevPte) & ((UINT64_C(1) << 54) | (UINT64_C(3) << 6))) != 0);
+                prevValid = YES;
+                prevPte = pte;
+                if (!boundary) continue;
+
+                uint64_t kpage = 0;
+                if (!FFMapPhysicalPage(pte & kFFTableMask, &kpage)) continue;
+                uint32_t hdr2[2] = {0};
+                if (krw_kreadbuf(kpage, hdr2, sizeof(hdr2)) != KRWStatusOK) continue;
+
+                uint64_t userVA = l1Base | ((uint64_t)k << 14);
+                if (!*ioUfBase && hdr2[0] == MH_MAGIC_64) {
+                    if (FFCheckMachOIsUnityFramework(userVA, ioUfSize, outUUID, ioHasUUID)) {
+                        *ioUfBase = userVA;
+                    }
+                } else if (!*ioMetaAddr && hdr2[0] == 0xFAB11BAFU && hdr2[1] >= 24 && hdr2[1] <= 39) {
+                    *ioMetaAddr = userVA;
+                    *ioMetaSize = 0x2000000ULL;
+                }
+            }
+        }
+    }
+
+    free(l1Buf);
+    free(l2Buf);
+    return (*ioUfBase != 0);
+}
+
 BOOL FFProcMemLocateGameModules(FFTargetProcessInfo *info, NSString **outError) {
     if (!gMem.hasTarget || !info) return NO;
     if (gMem.target.unityFrameworkBase && gMem.target.globalMetadataAddr) {
@@ -719,52 +882,61 @@ BOOL FFProcMemLocateGameModules(FFTargetProcessInfo *info, NSString **outError) 
         return YES;
     }
 
-    uint64_t headSentinel = gMem.target.vmMap + (gMem.mapHdrLinkNextOffset - 8);
-    uint64_t cur = 0;
-    if (!FFKReadPtr(gMem.target.vmMap + gMem.mapHdrLinkNextOffset, &cur)) {
-        if (outError) *outError = @"Failed to read target vm_map list";
-        return NO;
+    uint64_t ufBase = gMem.target.unityFrameworkBase;
+    uint64_t ufSize = gMem.target.unityFrameworkSize;
+    uint8_t ufUUID[16] = {0};
+    BOOL hasUUID = gMem.target.hasUUID;
+    if (hasUUID) memcpy(ufUUID, gMem.target.unityFrameworkUUID, 16);
+    uint64_t metaAddr = gMem.target.globalMetadataAddr;
+    uint64_t metaSize = gMem.target.globalMetadataSize;
+
+    // 1. Try vm_map linked list if validated cleanly on self_task
+    if (gMem.hasVMELayout) {
+        uint64_t headSentinel = gMem.target.vmMap + (gMem.mapHdrLinkNextOffset - 8);
+        uint64_t cur = 0;
+        if (FFKReadPtr(gMem.target.vmMap + gMem.mapHdrLinkNextOffset, &cur)) {
+            for (uint32_t i = 0; i < 8192 && cur && cur != headSentinel; ++i) {
+                uint64_t start = 0, end = 0, next = 0;
+                if (!FFKRead64(cur + gMem.vmeStartOffset, &start) ||
+                    !FFKRead64(cur + gMem.vmeEndOffset, &end) ||
+                    !FFKReadPtr(cur + gMem.vmeNextOffset, &next)) break;
+                uint64_t span = end > start ? (end - start) : 0;
+
+                if (!ufBase && span >= 0x800000ULL && span <= 0x20000000ULL) {
+                    uint32_t magic = FFProcReadU32(start);
+                    if (magic == MH_MAGIC_64) {
+                        if (FFCheckMachOIsUnityFramework(start, &ufSize, ufUUID, &hasUUID)) {
+                            ufBase = start;
+                        }
+                    }
+                }
+                if (!metaAddr && span >= 0x800000ULL && span <= 0x0A000000ULL) {
+                    uint32_t magic = FFProcReadU32(start);
+                    if (magic == 0xFAB11BAFU) {
+                        uint32_t ver = FFProcReadU32(start + 4);
+                        if (ver >= 24 && ver <= 39) {
+                            metaAddr = start;
+                            metaSize = span;
+                        }
+                    }
+                }
+                if (ufBase && metaAddr) break;
+                if (next == cur) break;
+                cur = next;
+            }
+        }
     }
 
-    uint64_t ufBase = 0, ufSize = 0;
-    uint8_t ufUUID[16] = {0};
-    BOOL hasUUID = NO;
-    uint64_t metaAddr = 0, metaSize = 0;
-
-    for (uint32_t i = 0; i < 8192 && cur && cur != headSentinel; ++i) {
-        uint64_t start = 0, end = 0, next = 0;
-        if (!FFKRead64(cur + gMem.vmeStartOffset, &start) ||
-            !FFKRead64(cur + gMem.vmeEndOffset, &end) ||
-            !FFKReadPtr(cur + gMem.vmeNextOffset, &next)) break;
-        uint64_t span = end > start ? (end - start) : 0;
-
-        // 1. Check Mach-O header for UnityFramework (__TEXT region is typically 32MB - 350MB)
-        if (!ufBase && span >= 0x2000000ULL && span <= 0x20000000ULL) {
-            uint32_t magic = FFProcReadU32(start);
-            if (magic == MH_MAGIC_64) {
-                if (FFCheckMachOIsUnityFramework(start, &ufSize, ufUUID, &hasUUID)) {
-                    ufBase = start;
-                }
-            }
-        }
-        // 2. Check IL2CPP global-metadata.dat mapped region (16MB - 160MB starting with 0xFAB11BAF, version 24..39)
-        if (!metaAddr && span >= 0x1000000ULL && span <= 0x0A000000ULL) {
-            uint32_t magic = FFProcReadU32(start);
-            if (magic == 0xFAB11BAFU) {
-                uint32_t ver = FFProcReadU32(start + 4);
-                if (ver >= 24 && ver <= 39) {
-                    metaAddr = start;
-                    metaSize = span;
-                }
-            }
-        }
-        if (ufBase && metaAddr) break;
-        if (next == cur) break;
-        cur = next;
+    // 2. Fallback / completion via direct hardware pmap walk (works across all XNU vm_map layouts)
+    if (!ufBase || !metaAddr) {
+        FFScanPmapForGameModules(&gMem.target, &ufBase, &ufSize, ufUUID, &hasUUID, &metaAddr, &metaSize);
     }
 
     if (!ufBase) {
-        if (outError) *outError = @"Chưa thấy UnityFramework trong RAM game";
+        if (outError) {
+            *outError = [NSString stringWithFormat:@"Chưa thấy UnityFramework (vme=%d, meta=%#llx)",
+                         gMem.hasVMELayout ? 1 : 0, metaAddr];
+        }
         return NO;
     }
     gMem.target.unityFrameworkBase = ufBase;

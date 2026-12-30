@@ -54,6 +54,7 @@ static _Atomic double gLogicalW = 390.0;
 static _Atomic double gLogicalH = 844.0;
 static atomic_bool gGameTickBusy = false;
 static BOOL gLoggedProcMissOnce = NO;
+static BOOL gLoggedModErrOnce = NO;
 
 static AstraStatusCallback gOnStatus = nil;
 static AstraConfigSyncCallback gOnConfigSync = nil;
@@ -212,10 +213,10 @@ static void AstraRunGameTickAsync(void) {
 
     // 1. Attach / re-attach via kernel pidhashtbl (throttled ~1.2s when idle -> <0.2% CPU)
     BOOL hasOff = atomic_load(&gHasValidOffsets);
-    BOOL needAttach = (gGameProc.pid <= 1) || !hasOff || (!gHasMetadataOffsets && gMetaWaitCount < 25);
+    BOOL needAttach = (gGameProc.pid <= 1) || !hasOff || (!gHasMetadataOffsets && gMetaWaitCount < 5);
     static uint64_t sLastAttachMs = 0;
     uint64_t nowMs = (uint64_t)([[NSDate date] timeIntervalSince1970] * 1000.0);
-    uint64_t attachIntervalMs = (gGameProc.pid <= 1) ? 1200 : 400;
+    uint64_t attachIntervalMs = (gGameProc.pid <= 1 || hasOff) ? 1200 : 500;
     if (needAttach && (nowMs - sLastAttachMs) >= attachIntervalMs) {
         sLastAttachMs = nowMs;
         FFTargetProcessInfo candidate = {0};
@@ -225,10 +226,11 @@ static void AstraRunGameTickAsync(void) {
             gLoggedProcMissOnce = NO;
             if (candidate.pid != gResolvedPID) {
                 FFProcMemInvalidateTarget();
-                FFProcMemAttachByNames(ffNames, &candidate, NULL);
+                if (!FFProcMemAttachByNames(ffNames, &candidate, NULL)) return;
                 atomic_store(&gHasValidOffsets, false);
                 gHasMetadataOffsets = NO;
                 gMetaWaitCount = 0;
+                gLoggedModErrOnce = NO;
                 gResolvedPID = candidate.pid;
                 AstraEmitLog([NSString stringWithFormat:@"[Game] Phát hiện Free Fire PID %d", (int)candidate.pid]);
             }
@@ -241,6 +243,8 @@ static void AstraRunGameTickAsync(void) {
                 BOOL uuidChanged = !candidate.hasUUID || memcmp(gResolvedUUID, candidate.unityFrameworkUUID, 16) != 0;
                 BOOL upgradedMeta = (!gHasMetadataOffsets && hasMeta);
                 if (!atomic_load(&gHasValidOffsets) || uuidChanged || upgradedMeta) {
+                    AstraEmitLog([NSString stringWithFormat:@"[Game] Modules: UF=%#llx meta=%#llx",
+                                  candidate.unityFrameworkBase, candidate.globalMetadataAddr]);
                     if (candidate.hasUUID) memcpy(gResolvedUUID, candidate.unityFrameworkUUID, 16);
                     NSString *offErr = nil;
                     FFPopulateBaselineOffsets(&gGameOffsets);
@@ -258,6 +262,10 @@ static void AstraRunGameTickAsync(void) {
             } else {
                 gGameProc = candidate;
                 atomic_store(&gGameAttached, true);
+                if (!gLoggedModErrOnce && modErr.length > 0) {
+                    gLoggedModErrOnce = YES;
+                    AstraEmitLog([NSString stringWithFormat:@"[Game] LocateModules: %@", modErr]);
+                }
             }
         } else {
             if (!gLoggedProcMissOnce && attachErr.length > 0) {
@@ -272,6 +280,7 @@ static void AstraRunGameTickAsync(void) {
             atomic_store(&gHasValidOffsets, false);
             gHasMetadataOffsets = NO;
             gMetaWaitCount = 0;
+            gLoggedModErrOnce = NO;
             gResolvedPID = -1;
             atomic_store(&gLastInMatch, false);
             atomic_store(&gLastEnemies, 0);
@@ -509,6 +518,7 @@ void AstraHUDLaunch(AstraHUDConfig initialConfig,
         gLoopCounter = 0;
         gLastGamePollTick = 0;
         gLoggedProcMissOnce = NO;
+        gLoggedModErrOnce = NO;
 
         AstraEmitStatus(AstraPhaseRunning, 1.0f, @"Icon nổi đã bật • Vào Free Fire VN để sử dụng", NO, 0, gSettings.wideCamFOV, @"Chờ Game");
 
