@@ -1,6 +1,7 @@
 // Legacy RemoteCall path used by the bundled Demo.
 
 #import <Foundation/Foundation.h>
+#import "remotecall.h"
 #import "krw_private.h"
 #import "rc_compat.h"
 #import "demo_target.h"
