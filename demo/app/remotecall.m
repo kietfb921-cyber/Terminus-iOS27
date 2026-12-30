@@ -194,7 +194,7 @@ static uint64_t rc_callable_address(uint64_t value)
 #define RC_EXC_BAD_ACCESS_TYPE      1
 #define RC_FAKE_LR                  0x401
 #define RC_EXC_BEHAVIOR             (EXCEPTION_STATE | MACH_EXCEPTION_CODES)
-#define RC_INSTALL_MASK             (EXC_MASK_GUARD | EXC_MASK_BAD_ACCESS | EXC_MASK_BAD_INSTRUCTION | EXC_MASK_ARITHMETIC | EXC_MASK_BREAKPOINT)
+#define RC_INSTALL_MASK             (EXC_MASK_GUARD | EXC_MASK_BAD_ACCESS)
 #define RC_LOCK_RELEASE             0x40000000     // lck_mtx: NEEDS_WAKEUP, owner 0
 
 // pthread private API used to build suspended threads.
@@ -472,7 +472,12 @@ static kern_return_t rc_mutex_wake_issue(rc_mutex_wake *wake)
         usleep(10000);
     }
     if (atomic_load_explicit(&wake->phase, memory_order_acquire) !=
-        RC_WAKE_DONE) return KERN_OPERATION_TIMED_OUT;
+        RC_WAKE_DONE) {
+        atomic_store_explicit(&wake->phase, RC_WAKE_CANCEL,
+                              memory_order_release);
+        rc_mutex_wake_destroy(wake);
+        return KERN_OPERATION_TIMED_OUT;
+    }
     kern_return_t result = atomic_load_explicit(&wake->result,
                                                 memory_order_relaxed);
     rc_mutex_wake_destroy(wake);
@@ -670,8 +675,10 @@ BOOL rc_session_unsafe(void)
 
 // Run the trojan install.  Returns YES when the target tro's actions were
 // verified to point at exPort.
-static BOOL rc_install_actions(uint64_t targetThread, uint64_t targetTro,
-                               mach_port_t exPort)
+static BOOL rc_install_actions_logged(uint64_t targetThread,
+                                      uint64_t targetTro,
+                                      mach_port_t exPort,
+                                      void (^ _Nullable stepLog)(NSString *line))
 {
     if (g_rcSessionUnsafe) {
         NSLog(@"[rc] install: refusing, previous session left unsafe state");
@@ -690,6 +697,7 @@ static BOOL rc_install_actions(uint64_t targetThread, uint64_t targetTro,
     uint64_t dummyThread = rc_thread_by_port(dummyPort);
     if (!dummyThread) {
         NSLog(@"[rc] install: cannot resolve dummy thread");
+        pthread_cancel(dummyPt);
         return NO;
     }
     uint64_t dummyTro = rc64_fast(dummyThread + RC_THREAD_T_TRO);
@@ -700,15 +708,20 @@ static BOOL rc_install_actions(uint64_t targetThread, uint64_t targetTro,
           dummyThread, dummyTro, mutexData, mutexTail);
     if (!dummyTro || mutexData != 0 || mutexTail != 0) {
         NSLog(@"[rc] install: dummy state not usable");
+        pthread_cancel(dummyPt);
         return NO;
     }
-    if (!rc_hide_dummy_from_accounting(dummyThread)) return NO;
+    if (!rc_hide_dummy_from_accounting(dummyThread)) {
+        pthread_cancel(dummyPt);
+        return NO;
+    }
 
     const BOOL useSocket = krw_uses_socket_carrier();
     const uint64_t wantedPortObj = exPort ?
         rc_unpac_ptr(task_get_ipc_port_object(task_self(), exPort)) : 0;
     if (exPort != MACH_PORT_NULL && !rc_kptr_ok(wantedPortObj)) {
         NSLog(@"[rc] install: failed to resolve wanted ipc_port object");
+        pthread_cancel(dummyPt);
         return NO;
     }
     usleep(useSocket ? 60000 : 250000);
@@ -716,12 +729,16 @@ static BOOL rc_install_actions(uint64_t targetThread, uint64_t targetTro,
     // --- create the syscall thread; its stack is read after it blocks ------
     pthread_t callPt = NULL;
     if (pthread_create_suspended_np(&callPt, NULL,
-            (void *(*)(void *))callFn, NULL) != 0) return NO;
+            (void *(*)(void *))callFn, NULL) != 0) {
+        pthread_cancel(dummyPt);
+        return NO;
+    }
     mach_port_t callPort = pthread_mach_thread_np(callPt);
     uint64_t callThread = rc_thread_by_port(callPort);
     if (!callThread) {
         NSLog(@"[rc] install: cannot resolve call thread");
         pthread_cancel(callPt);
+        pthread_cancel(dummyPt);
         return NO;
     }
     NSLog(@"[rc] install: call thread=%#llx (stack read post-block)",
@@ -732,6 +749,7 @@ static BOOL rc_install_actions(uint64_t targetThread, uint64_t targetTro,
         (thread_state_t)&callState, &callStateCount);
     if (stateKr != KERN_SUCCESS) {
         pthread_cancel(callPt);
+        pthread_cancel(dummyPt);
         return NO;
     }
     // The caller supplies these function pointers. Apple's helpers preserve
@@ -748,6 +766,7 @@ static BOOL rc_install_actions(uint64_t targetThread, uint64_t targetTro,
         (thread_state_t)&callState, ARM_THREAD_STATE64_COUNT);
     if (stateKr != KERN_SUCCESS) {
         pthread_cancel(callPt);
+        pthread_cancel(dummyPt);
         return NO;
     }
     usleep(useSocket ? 60000 : 250000);
@@ -760,9 +779,12 @@ static BOOL rc_install_actions(uint64_t targetThread, uint64_t targetTro,
     if (!wake) {
         NSLog(@"[rc] install: dedicated wake thread failed");
         pthread_cancel(callPt);
+        pthread_cancel(dummyPt);
         return NO;
     }
     NSLog(@"[rc] install: dedicated owner ctid=%u", ownerCtid);
+    if (stepLog) stepLog([NSString stringWithFormat:@"[RC] 3a helper=%#llx owner=%u (mask=%#x)",
+                          callThread, ownerCtid, RC_INSTALL_MASK]);
 
     // --- arm the block: dummy mutex looks owned by our live thread ---------
     int mr = useSocket ?
@@ -774,6 +796,7 @@ static BOOL rc_install_actions(uint64_t targetThread, uint64_t targetTro,
     if (mr != 0 || mutexNow != ownerCtid) {
         rc_mutex_wake_cancel(wake);
         pthread_cancel(callPt);
+        pthread_cancel(dummyPt);
         return NO;
     }
 
@@ -874,8 +897,11 @@ static BOOL rc_install_actions(uint64_t targetThread, uint64_t targetTro,
         usleep(20000);
     }
     NSLog(@"[rc] install: parked=%d mutex=%#llx", parked, parkedQword);
+    if (stepLog) stepLog([NSString stringWithFormat:@"[RC] 3b patched=%d parked=%d mutex=%#llx",
+                          patched, parked, parkedQword]);
     if (!parked) {
         g_rcSessionUnsafe = 1;
+        rc_mutex_wake_cancel(wake);
         NSLog(@"[rc] install: helper did not reach the safe parked state");
         return NO;
     }
@@ -897,6 +923,7 @@ static BOOL rc_install_actions(uint64_t targetThread, uint64_t targetTro,
         kick = rc_mutex_wake_issue(wake);
     } else {
         g_rcSessionUnsafe = 1;
+        rc_mutex_wake_cancel(wake);
         NSLog(@"[rc] install: release verify failed, skipping kick");
     }
     NSLog(@"[rc] install: release r=%d now=%#llx kick=%#x", rr, relNow, kick);
@@ -942,6 +969,8 @@ static BOOL rc_install_actions(uint64_t targetThread, uint64_t targetTro,
             rc_kptr_ok(actionsPtr) && portsVerified;
         NSLog(@"[rc] install: actions ptr=%#llx wanted=%#llx verified=%d installed=%d",
               actionsPtr, wantedPortObj, portsVerified, installed);
+        if (stepLog) stepLog([NSString stringWithFormat:@"[RC] 3c kick=%#x verified=%d installed=%d",
+                              kick, portsVerified, installed]);
     }
     if (g_rcSessionUnsafe) return NO;
     sessionError = nil;
@@ -950,6 +979,12 @@ static BOOL rc_install_actions(uint64_t targetThread, uint64_t targetTro,
         installed = NO;
     }
     return installed;
+}
+
+static BOOL rc_install_actions(uint64_t targetThread, uint64_t targetTro,
+                               mach_port_t exPort)
+{
+    return rc_install_actions_logged(targetThread, targetTro, exPort, nil);
 }
 
 // --- guard injection -------------------------------------------------------
@@ -1929,39 +1964,6 @@ static BOOL RCLegacyOpsPhasePause(void *raw, NSString *label, NSError **error) {
     return YES;
 }
 
-static uint64_t rc_find_ro_shared_cache_lr(void)
-{
-    static const char *const kSyms[] = {
-        "kCFRunLoopDefaultMode",
-        "kCFAllocatorDefault",
-        "NSFoundationVersionNumber",
-    };
-    for (size_t i = 0; i < sizeof(kSyms) / sizeof(kSyms[0]); ++i) {
-        void *sym = dlsym(RTLD_DEFAULT, kSyms[i]);
-        if (!sym) continue;
-        uint64_t addr = (uint64_t)(uintptr_t)sym;
-        if ((addr & 3ULL) != 0) continue;
-        vm_address_t rAddr = (vm_address_t)addr;
-        vm_size_t rSize = 0;
-        vm_region_basic_info_data_64_t info = {0};
-        mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
-        mach_port_t obj = MACH_PORT_NULL;
-        kern_return_t kr = vm_region_64(mach_task_self(), &rAddr, &rSize,
-                                        VM_REGION_BASIC_INFO_64,
-                                        (vm_region_info_t)&info,
-                                        &count, &obj);
-        if (MACH_PORT_VALID(obj)) mach_port_deallocate(mach_task_self(), obj);
-        if (kr != KERN_SUCCESS) continue;
-        if ((vm_address_t)addr < rAddr || (vm_address_t)addr + 8 > rAddr + rSize) continue;
-        if ((info.protection & (VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE)) != VM_PROT_READ) continue;
-        uint32_t word = 0;
-        memcpy(&word, sym, sizeof(word));
-        if (word == 0xaa1d03fdU) continue;
-        return addr;
-    }
-    return 0;
-}
-
 int rc_run_custom_session(RCSpringBoardSessionBlock setupBlock,
                           void (^logger)(NSString *line),
                           NSError **error)
@@ -1969,7 +1971,10 @@ int rc_run_custom_session(RCSpringBoardSessionBlock setupBlock,
     #define RC_UI_LOG(fmt, ...) do { \
         NSString *_rcLine = [NSString stringWithFormat:fmt, ##__VA_ARGS__]; \
         NSLog(@"%@", _rcLine); \
-        if (logger) logger(_rcLine); \
+        if (logger) { \
+            logger(_rcLine); \
+            usleep(45000); \
+        } \
     } while (0)
 
     if (!setupBlock) return -1;
@@ -2024,14 +2029,16 @@ int rc_run_custom_session(RCSpringBoardSessionBlock setupBlock,
     RC_UI_LOG(@"[RC] JOP disabled OK -> đang cài exception port...");
 
     s.exPort = rc_create_exception_port();
-    if (!s.exPort || !rc_install_actions(thread, tro, s.exPort)) {
+    if (!s.exPort || !rc_install_actions_logged(thread, tro, s.exPort, ^(NSString *msg) {
+        RC_UI_LOG(@"%@", msg);
+    })) {
         RC_UI_LOG(@"[RC] Lỗi: rc_install_actions thất bại (exPort=%#x)", s.exPort);
         if (s.exPort) mach_port_destruct(mach_task_self(), s.exPort, 0, 0);
         if (error) *error = [NSError errorWithDomain:@"ASTRA.RC" code:4
                                             userInfo:@{NSLocalizedDescriptionKey: @"Legacy RemoteCall install_actions failed"}];
         return -1;
     }
-    RC_UI_LOG(@"[RC] Exception port đã gắn -> đang dừng main thread...");
+    RC_UI_LOG(@"[RC] Exception port đã gắn -> đang chèn guard vào SpringBoard...");
 
     if (!rc_inject_guard(thread, task)) {
         RC_UI_LOG(@"[RC] Lỗi: rc_inject_guard thất bại");
@@ -2042,6 +2049,7 @@ int rc_run_custom_session(RCSpringBoardSessionBlock setupBlock,
         return -1;
     }
 
+    RC_UI_LOG(@"[RC] Guard đã chèn -> chờ main thread dừng...");
     rc_exception_message exc;
     if (!rc_wait_exception(s.exPort, &exc, 250)) {
         if (krw_uses_socket_carrier()) {
@@ -2069,66 +2077,11 @@ int rc_run_custom_session(RCSpringBoardSessionBlock setupBlock,
     s.haveOriginal = YES;
     s.pending = exc;
     s.havePending = YES;
-    RC_UI_LOG(@"[RC] Phiên đã giữ main thread (pc=%#llx)", s.original.__pc);
+    s.fakeLR = 0; // Use proven RC_FAKE_LR (0x401 PAGEZERO) to avoid NX-page abort crashes
+    RC_UI_LOG(@"[RC] Phiên đã giữ main thread (pc=%#llx, LR=0x%llx)",
+              s.original.__pc, (uint64_t)RC_FAKE_LR);
 
-    // Arm a readable non-executable LR sentinel so ARC epilogues
-    // (objc_autoreleaseReturnValue callerAcceptsOptimizedReturn) can read
-    // *(uint32_t *)LR without faulting while RET still traps cleanly.
-    // Strategy 1: verified VM_PROT_READ shared-cache constant address (zero heap alloc/setjmp).
-    // Strategy 2: fallback calloc(1, 0x4000) + memset zero page (zero setjmp).
     uint64_t difftimeFn = (uint64_t)(uintptr_t)dlsym(RTLD_DEFAULT, "difftime");
-    uint64_t callocFn   = (uint64_t)(uintptr_t)dlsym(RTLD_DEFAULT, "calloc");
-    uint64_t memsetFn   = (uint64_t)(uintptr_t)dlsym(RTLD_DEFAULT, "memset");
-    BOOL safeLRReady = NO;
-
-    uint64_t roCacheLR = rc_find_ro_shared_cache_lr();
-    if (roCacheLR && difftimeFn) {
-        RC_UI_LOG(@"[RC] Thử safeLR RO shared-cache=%#llx...", roCacheLR);
-        s.fakeLR = roCacheLR;
-        uint64_t dArgs[2] = {1, 0};
-        rc_session_call(&s, difftimeFn, dArgs, 2, 8000);
-        if (s.havePending && !s.lastCallFaulted) {
-            safeLRReady = YES;
-            RC_UI_LOG(@"[RC] Đã xác thực safeLR RO=%#llx!", s.fakeLR);
-        } else {
-            RC_UI_LOG(@"[RC] safeLR RO faulted (exc=%u pc=%#llx addr=%#llx) -> fallback calloc",
-                      s.lastFaultExc, s.lastFaultPC, s.lastFaultAddr);
-            s.fakeLR = 0;
-            s.lastCallFaulted = NO;
-        }
-    }
-
-    if (!safeLRReady && callocFn && memsetFn && difftimeFn && s.havePending) {
-        RC_UI_LOG(@"[RC] Thử safeLR calloc(16KB)...");
-        uint64_t cArgs[2] = {1, 0x4000};
-        uint64_t safePage = rc_session_call(&s, callocFn, cArgs, 2, 8000);
-        if (s.havePending && !s.lastCallFaulted && safePage) {
-            rc_session_call(&s, memsetFn, (uint64_t[]){safePage, 0, 0x4000}, 3, 8000);
-            if (s.havePending && !s.lastCallFaulted) {
-                s.fakeLR = safePage + 0x10;
-                uint64_t dArgs[2] = {1, 0};
-                rc_session_call(&s, difftimeFn, dArgs, 2, 8000);
-                if (s.havePending && !s.lastCallFaulted) {
-                    safeLRReady = YES;
-                    RC_UI_LOG(@"[RC] Đã xác thực safeLR calloc=%#llx!", s.fakeLR);
-                }
-            }
-        }
-    }
-
-    if (!safeLRReady) {
-        RC_UI_LOG(@"[RC] Lỗi safeLR (exc=%u pc=%#llx addr=%#llx) -> khôi phục an toàn",
-                  s.lastFaultExc, s.lastFaultPC, s.lastFaultAddr);
-        if (error) {
-            *error = [NSError errorWithDomain:@"ASTRA.RC" code:5
-                                     userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"safeLR sentinel failed (exc=%u pc=0x%llx addr=0x%llx)",
-                                         s.lastFaultExc, s.lastFaultPC, s.lastFaultAddr]}];
-        }
-        if (s.havePending) rc_session_stop(&s, 8000);
-        if (!g_rcSessionUnsafe) rc_install_actions(thread, tro, MACH_PORT_NULL);
-        mach_port_destruct(mach_task_self(), s.exPort, 0, 0);
-        return -1;
-    }
 
     void *rlModeSym = dlsym(RTLD_DEFAULT, "kCFRunLoopDefaultMode");
     RCLegacyCustomCtx ctx = {

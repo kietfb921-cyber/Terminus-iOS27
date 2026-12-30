@@ -9,6 +9,9 @@
 #import "duo_milestone.h"
 #import "duo_worker_io.h"
 
+#import <CoreFoundation/CoreFoundation.h>
+#import <CoreGraphics/CoreGraphics.h>
+#import <CoreText/CoreText.h>
 #import <UIKit/UIKit.h>
 #import <dlfcn.h>
 #import <math.h>
@@ -172,22 +175,31 @@ static uint64_t SBMakeStr(const RCSpringBoardSessionOps *ops,
 }
 
 static uint64_t SBMakeNum(const RCSpringBoardSessionOps *ops,
-                          uint64_t fmt,
-                          uint64_t strCls,
+                          uint64_t cfNumberCreateFn,
                           uint64_t keepAlive,
                           NSMutableDictionary<NSString *, NSNumber *> *numCache,
                           double val,
                           NSError **error) {
-    char buf[64];
-    snprintf(buf, sizeof(buf), "%.4f", val);
-    NSString *key = numCache ? [NSString stringWithUTF8String:buf] : nil;
+    char keyBuf[64];
+    snprintf(keyBuf, sizeof(keyBuf), "%.4f", val);
+    NSString *key = numCache ? [NSString stringWithUTF8String:keyBuf] : nil;
     if (key && numCache[key]) {
         return numCache[key].unsignedLongLongValue;
     }
-    uint64_t s = SBMakeStr(ops, strCls, 0, buf, error);
-    if (!s) return 0;
+    if (!cfNumberCreateFn) {
+        if (error) *error = [NSError errorWithDomain:@"ASTRA.SB" code:20
+                                            userInfo:@{NSLocalizedDescriptionKey: @"CFNumberCreate unavailable"}];
+        return 0;
+    }
+    double dval = val;
+    if (!FFProcMemWriteForTarget(&gSB.target, gSB.ctrlVA + kSBCtrlTempCStr, &dval, sizeof(dval))) {
+        if (error) *error = [NSError errorWithDomain:@"ASTRA.SB" code:20
+                                            userInfo:@{NSLocalizedDescriptionKey: @"Failed writing CFNumber double"}];
+        return 0;
+    }
     uint64_t num = 0;
-    if (!ops->sendMsg(ops->ctx, fmt, "numberFromString:", 1, s, 0, 0, 0, &num, error) || !num) return 0;
+    uint64_t args[3] = {0, (uint64_t)kCFNumberDoubleType, gSB.ctrlVA + kSBCtrlTempCStr};
+    if (!ops->callFn(ops->ctx, cfNumberCreateFn, 3, args, &num, error) || !num) return 0;
     uint64_t targetContainer = (key || keepAlive) ? keepAlive : 0;
     if (targetContainer && !SBKeep(ops, targetContainer, num, error)) return 0;
     if (key && numCache) {
@@ -196,26 +208,61 @@ static uint64_t SBMakeNum(const RCSpringBoardSessionOps *ops,
     return num;
 }
 
-static uint64_t SBMakeAlphaColor(const RCSpringBoardSessionOps *ops,
-                                 uint64_t baseColor,
-                                 uint64_t atofFn,
-                                 uint64_t keepAlive,
-                                 const char *alphaStr,
-                                 NSError **error) {
-    if (!baseColor || !atofFn) return baseColor;
-    char buf[16] = {0};
-    strlcpy(buf, alphaStr, sizeof(buf));
-    if (!FFProcMemWriteForTarget(&gSB.target, gSB.ctrlVA + kSBCtrlTempCStr, buf, strlen(buf) + 1)) {
+static uint64_t SBMakeColorRGBA(const RCSpringBoardSessionOps *ops,
+                                uint64_t colorCls,
+                                uint64_t cgColorSpace,
+                                uint64_t cgColorCreateFn,
+                                uint64_t cgColorReleaseFn,
+                                double r, double g, double b, double a,
+                                uint64_t keepAlive,
+                                uint64_t *outCGColor,
+                                NSError **error) {
+    if (!colorCls || !cgColorSpace || !cgColorCreateFn) return 0;
+    CGFloat comps[4] = {(CGFloat)r, (CGFloat)g, (CGFloat)b, (CGFloat)a};
+    if (!FFProcMemWriteForTarget(&gSB.target, gSB.ctrlVA + kSBCtrlTempCStr, comps, sizeof(comps))) {
         return 0;
     }
-    uint64_t arg = gSB.ctrlVA + kSBCtrlTempCStr;
-    if (!ops->callFn(ops->ctx, atofFn, 1, &arg, NULL, error)) return 0;
-    uint64_t col = 0;
-    if (!ops->sendMsg(ops->ctx, baseColor, "colorWithAlphaComponent:", 0, 0, 0, 0, 0, &col, error) || !col) {
+    uint64_t cgArgs[2] = {cgColorSpace, gSB.ctrlVA + kSBCtrlTempCStr};
+    uint64_t cgCol = 0;
+    if (!ops->callFn(ops->ctx, cgColorCreateFn, 2, cgArgs, &cgCol, error) || !cgCol) {
         return 0;
     }
-    if (!SBKeep(ops, keepAlive, col, error)) return 0;
-    return col;
+    uint64_t uiCol = 0;
+    if (!ops->sendMsg(ops->ctx, colorCls, "alloc", 0, 0, 0, 0, 0, &uiCol, error) || !uiCol ||
+        !ops->sendMsg(ops->ctx, uiCol, "initWithCGColor:", 1, cgCol, 0, 0, 0, &uiCol, error) || !uiCol) {
+        if (cgColorReleaseFn) ops->callFn(ops->ctx, cgColorReleaseFn, 1, &cgCol, NULL, error);
+        return 0;
+    }
+    if (!SBKeep(ops, keepAlive, uiCol, error)) {
+        if (cgColorReleaseFn) ops->callFn(ops->ctx, cgColorReleaseFn, 1, &cgCol, NULL, error);
+        return 0;
+    }
+    if (outCGColor) {
+        *outCGColor = cgCol;
+    } else if (cgColorReleaseFn) {
+        ops->callFn(ops->ctx, cgColorReleaseFn, 1, &cgCol, NULL, error);
+    }
+    return uiCol;
+}
+
+static uint64_t SBMakeCTFont(const RCSpringBoardSessionOps *ops,
+                             uint64_t strCls,
+                             uint64_t ctFontCreateFn,
+                             uint64_t difftimeFn,
+                             uint64_t keepAlive,
+                             const char *fontName,
+                             uint64_t ptSizeInt,
+                             NSError **error) {
+    if (!ctFontCreateFn || !difftimeFn || !fontName) return 0;
+    uint64_t nameStr = SBMakeStr(ops, strCls, keepAlive, fontName, error);
+    if (!nameStr) return 0;
+    uint64_t dargs[2] = {ptSizeInt, 0};
+    if (!ops->callFn(ops->ctx, difftimeFn, 2, dargs, NULL, error)) return 0;
+    uint64_t fargs[2] = {nameStr, 0};
+    uint64_t font = 0;
+    if (!ops->callFn(ops->ctx, ctFontCreateFn, 2, fargs, &font, error) || !font) return 0;
+    if (!SBKeep(ops, keepAlive, font, error)) return 0;
+    return font;
 }
 
 static BOOL SBSetWindowLevel(const RCSpringBoardSessionOps *ops,
@@ -231,8 +278,7 @@ static BOOL SBSetWindowLevel(const RCSpringBoardSessionOps *ops,
 
 static BOOL SBSetLayerBoundsAndPos(const RCSpringBoardSessionOps *ops,
                                    uint64_t viewObj,
-                                   uint64_t fmt,
-                                   uint64_t strCls,
+                                   uint64_t cfNumberCreateFn,
                                    uint64_t keepAlive,
                                    NSMutableDictionary<NSString *, NSNumber *> *numCache,
                                    double cx, double cy, double w, double h,
@@ -240,10 +286,10 @@ static BOOL SBSetLayerBoundsAndPos(const RCSpringBoardSessionOps *ops,
     uint64_t layer = 0;
     if (!ops->sendMsg(ops->ctx, viewObj, "layer", 0, 0, 0, 0, 0, &layer, error) || !layer) return NO;
 
-    uint64_t nW = SBMakeNum(ops, fmt, strCls, keepAlive, numCache, w, error);
-    uint64_t nH = SBMakeNum(ops, fmt, strCls, keepAlive, numCache, h, error);
-    uint64_t nX = SBMakeNum(ops, fmt, strCls, keepAlive, numCache, cx, error);
-    uint64_t nY = SBMakeNum(ops, fmt, strCls, keepAlive, numCache, cy, error);
+    uint64_t nW = SBMakeNum(ops, cfNumberCreateFn, keepAlive, numCache, w, error);
+    uint64_t nH = SBMakeNum(ops, cfNumberCreateFn, keepAlive, numCache, h, error);
+    uint64_t nX = SBMakeNum(ops, cfNumberCreateFn, keepAlive, numCache, cx, error);
+    uint64_t nY = SBMakeNum(ops, cfNumberCreateFn, keepAlive, numCache, cy, error);
     if (!nW || !nH || !nX || !nY) return NO;
 
     return ops->sendMsg(ops->ctx, layer, "setValue:forKeyPath:", 2, nW, gSB.kBW, 0, 0, NULL, error) &&
@@ -254,30 +300,25 @@ static BOOL SBSetLayerBoundsAndPos(const RCSpringBoardSessionOps *ops,
 
 static BOOL SBSetViewCornerAndBorder(const RCSpringBoardSessionOps *ops,
                                      uint64_t viewObj,
-                                     uint64_t fmt,
-                                     uint64_t strCls,
+                                     uint64_t cfNumberCreateFn,
                                      uint64_t keepAlive,
                                      NSMutableDictionary<NSString *, NSNumber *> *numCache,
                                      double cornerRadius,
                                      double borderWidth,
-                                     uint64_t borderUIColorObj,
+                                     uint64_t borderCGColor,
                                      NSError **error) {
     uint64_t layer = 0;
     if (!ops->sendMsg(ops->ctx, viewObj, "layer", 0, 0, 0, 0, 0, &layer, error) || !layer) return NO;
-    uint64_t nR = SBMakeNum(ops, fmt, strCls, keepAlive, numCache, cornerRadius, error);
+    uint64_t nR = SBMakeNum(ops, cfNumberCreateFn, keepAlive, numCache, cornerRadius, error);
     if (!nR || !ops->sendMsg(ops->ctx, layer, "setValue:forKey:", 2, nR, gSB.kCornerRadius, 0, 0, NULL, error)) {
         return NO;
     }
-    if (borderWidth > 0.0 && borderUIColorObj) {
-        uint64_t nBW = SBMakeNum(ops, fmt, strCls, keepAlive, numCache, borderWidth, error);
+    if (borderWidth > 0.0 && borderCGColor) {
+        uint64_t nBW = SBMakeNum(ops, cfNumberCreateFn, keepAlive, numCache, borderWidth, error);
         if (!nBW || !ops->sendMsg(ops->ctx, layer, "setValue:forKey:", 2, nBW, gSB.kBorderWidth, 0, 0, NULL, error)) {
             return NO;
         }
-        uint64_t cgColor = 0;
-        if (!ops->sendMsg(ops->ctx, borderUIColorObj, "CGColor", 0, 0, 0, 0, 0, &cgColor, error) || !cgColor) {
-            return NO;
-        }
-        if (!ops->sendMsg(ops->ctx, layer, "setBorderColor:", 1, cgColor, 0, 0, 0, NULL, error)) {
+        if (!ops->sendMsg(ops->ctx, layer, "setBorderColor:", 1, borderCGColor, 0, 0, 0, NULL, error)) {
             return NO;
         }
     }
@@ -395,12 +436,25 @@ static BOOL SBRunSetupInSpringBoard(const RCSpringBoardSessionOps *ops,
                                     void (^progress)(float pct, NSString *stage),
                                     void (^logger)(NSString *line),
                                     NSError **error) {
-    #define SB_LOG(fmt, ...) do { if (logger) logger([NSString stringWithFormat:fmt, ##__VA_ARGS__]); } while (0)
+    #define SB_LOG(fmt, ...) do { if (logger) { logger([NSString stringWithFormat:fmt, ##__VA_ARGS__]); usleep(35000); } } while (0)
     #define SB_PROG(pct, st) do { if (progress) progress((pct), (st)); } while (0)
 
-    uint64_t difftimeFn = (uint64_t)(uintptr_t)dlsym(RTLD_DEFAULT, "difftime");
-    uint64_t atofFn     = (uint64_t)(uintptr_t)dlsym(RTLD_DEFAULT, "atof");
-    uint64_t memsetFn   = (uint64_t)(uintptr_t)dlsym(RTLD_DEFAULT, "memset");
+    dlopen("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics", RTLD_NOW);
+    dlopen("/System/Library/Frameworks/CoreText.framework/CoreText", RTLD_NOW);
+
+    uint64_t difftimeFn            = (uint64_t)(uintptr_t)dlsym(RTLD_DEFAULT, "difftime");
+    uint64_t atofFn                = (uint64_t)(uintptr_t)dlsym(RTLD_DEFAULT, "atof");
+    uint64_t memsetFn              = (uint64_t)(uintptr_t)dlsym(RTLD_DEFAULT, "memset");
+    uint64_t cfNumberCreateFn      = (uint64_t)(uintptr_t)dlsym(RTLD_DEFAULT, "CFNumberCreate");
+    uint64_t cgColorSpaceCreateFn  = (uint64_t)(uintptr_t)dlsym(RTLD_DEFAULT, "CGColorSpaceCreateDeviceRGB");
+    uint64_t cgColorSpaceReleaseFn = (uint64_t)(uintptr_t)dlsym(RTLD_DEFAULT, "CGColorSpaceRelease");
+    uint64_t cgColorCreateFn       = (uint64_t)(uintptr_t)dlsym(RTLD_DEFAULT, "CGColorCreate");
+    uint64_t cgColorReleaseFn      = (uint64_t)(uintptr_t)dlsym(RTLD_DEFAULT, "CGColorRelease");
+    uint64_t ctFontCreateFn        = (uint64_t)(uintptr_t)dlsym(RTLD_DEFAULT, "CTFontCreateWithName");
+    uint64_t cfRunLoopGetMainFn    = (uint64_t)(uintptr_t)dlsym(RTLD_DEFAULT, "CFRunLoopGetMain");
+    uint64_t cfRunLoopAddTimerFn   = (uint64_t)(uintptr_t)dlsym(RTLD_DEFAULT, "CFRunLoopAddTimer");
+    void *rlCommonModesSym         = dlsym(RTLD_DEFAULT, "kCFRunLoopCommonModes");
+    uint64_t rlCommonModes         = rlCommonModesSym ? *(uint64_t *)rlCommonModesSym : 0;
 
     uint64_t appCls    = ops->nsClass(ops->ctx, "UIApplication", error);
     uint64_t winCls    = ops->nsClass(ops->ctx, "UIWindow", error);
@@ -412,18 +466,15 @@ static BOOL SBRunSetupInSpringBoard(const RCSpringBoardSessionOps *ops,
     uint64_t lblCls    = ops->nsClass(ops->ctx, "UILabel", error);
     uint64_t sliderCls = ops->nsClass(ops->ctx, "UISlider", error);
     uint64_t colorCls  = ops->nsClass(ops->ctx, "UIColor", error);
-    uint64_t fontCls   = ops->nsClass(ops->ctx, "UIFont", error);
     uint64_t imgCls    = ops->nsClass(ops->ctx, "UIImage", error);
     uint64_t dataCls   = ops->nsClass(ops->ctx, "NSData", error);
     uint64_t marrCls   = ops->nsClass(ops->ctx, "NSMutableArray", error);
     uint64_t strCls    = ops->nsClass(ops->ctx, "NSString", error);
-    uint64_t fmtCls    = ops->nsClass(ops->ctx, "NSNumberFormatter", error);
-    uint64_t locCls    = ops->nsClass(ops->ctx, "NSLocale", error);
     uint64_t invCls    = ops->nsClass(ops->ctx, "NSInvocation", error);
     uint64_t timerCls  = ops->nsClass(ops->ctx, "NSTimer", error);
-    SB_CHECK(appCls && winCls && viewCls && ivCls && btnCls && lblCls && sliderCls &&
-             colorCls && fontCls && imgCls && dataCls && marrCls && strCls && fmtCls &&
-             locCls && invCls && timerCls);
+    SB_CHECK(cfNumberCreateFn && cgColorSpaceCreateFn && cgColorCreateFn &&
+             appCls && winCls && viewCls && ivCls && btnCls && lblCls && sliderCls &&
+             colorCls && imgCls && dataCls && marrCls && strCls && invCls && timerCls);
 
     NSMutableDictionary<NSString *, NSNumber *> *numCache = [NSMutableDictionary dictionary];
 
@@ -500,16 +551,7 @@ static BOOL SBRunSetupInSpringBoard(const RCSpringBoardSessionOps *ops,
     }
     SB_CHECK(SBKeep(ops, keepAlive, windowScene, error));
 
-    // 3. Cached POSIX formatter, KVC keyPaths, palette colors, fonts & strings
-    uint64_t fmt = 0;
-    SB_CHECK(ops->sendMsg(ops->ctx, fmtCls, "new", 0, 0, 0, 0, 0, &fmt, error) && fmt);
-    SB_CHECK(SBKeep(ops, keepAlive, fmt, error));
-    uint64_t locId = SBMakeStr(ops, strCls, keepAlive, "en_US_POSIX", error);
-    uint64_t posixLoc = 0;
-    if (locId && ops->sendMsg(ops->ctx, locCls, "localeWithLocaleIdentifier:", 1, locId, 0, 0, 0, &posixLoc, error) && posixLoc) {
-        ops->sendMsg(ops->ctx, fmt, "setLocale:", 1, posixLoc, 0, 0, 0, NULL, error);
-    }
-
+    // 3. Cached KVC keyPaths, CoreGraphics palette colors, CoreText fonts & strings
     SB_CHECK((gSB.kBW = SBMakeStr(ops, strCls, keepAlive, "bounds.size.width", error)) != 0);
     SB_CHECK((gSB.kBH = SBMakeStr(ops, strCls, keepAlive, "bounds.size.height", error)) != 0);
     SB_CHECK((gSB.kPX = SBMakeStr(ops, strCls, keepAlive, "position.x", error)) != 0);
@@ -517,53 +559,43 @@ static BOOL SBRunSetupInSpringBoard(const RCSpringBoardSessionOps *ops,
     SB_CHECK((gSB.kCornerRadius = SBMakeStr(ops, strCls, keepAlive, "cornerRadius", error)) != 0);
     SB_CHECK((gSB.kBorderWidth  = SBMakeStr(ops, strCls, keepAlive, "borderWidth", error)) != 0);
 
-    uint64_t clearCol = 0, whiteCol = 0, blackCol = 0, cyanCol = 0, greenCol = 0, grayCol = 0, redCol = 0;
-    SB_CHECK(ops->sendMsg(ops->ctx, colorCls, "clearColor", 0, 0, 0, 0, 0, &clearCol, error));
-    SB_CHECK(ops->sendMsg(ops->ctx, colorCls, "whiteColor", 0, 0, 0, 0, 0, &whiteCol, error));
-    SB_CHECK(ops->sendMsg(ops->ctx, colorCls, "blackColor", 0, 0, 0, 0, 0, &blackCol, error));
-    SB_CHECK(ops->sendMsg(ops->ctx, colorCls, "systemCyanColor", 0, 0, 0, 0, 0, &cyanCol, error));
-    SB_CHECK(ops->sendMsg(ops->ctx, colorCls, "systemGreenColor", 0, 0, 0, 0, 0, &greenCol, error));
-    SB_CHECK(ops->sendMsg(ops->ctx, colorCls, "systemGrayColor", 0, 0, 0, 0, 0, &grayCol, error));
-    SB_CHECK(ops->sendMsg(ops->ctx, colorCls, "systemRedColor", 0, 0, 0, 0, 0, &redCol, error));
-    SB_CHECK(SBKeep(ops, keepAlive, clearCol, error));
-    SB_CHECK(SBKeep(ops, keepAlive, whiteCol, error));
-    SB_CHECK(SBKeep(ops, keepAlive, blackCol, error));
-    SB_CHECK(SBKeep(ops, keepAlive, cyanCol, error));
-    SB_CHECK(SBKeep(ops, keepAlive, greenCol, error));
-    SB_CHECK(SBKeep(ops, keepAlive, grayCol, error));
-    SB_CHECK(SBKeep(ops, keepAlive, redCol, error));
+    uint64_t cgSpace = 0;
+    SB_CHECK(ops->callFn(ops->ctx, cgColorSpaceCreateFn, 0, NULL, &cgSpace, error) && cgSpace);
 
-    uint64_t cardBg    = SBMakeAlphaColor(ops, blackCol, atofFn, keepAlive, "0.90", error);
-    uint64_t iconBg    = SBMakeAlphaColor(ops, blackCol, atofFn, keepAlive, "0.88", error);
-    uint64_t rowBgCol  = SBMakeAlphaColor(ops, grayCol,  atofFn, keepAlive, "0.24", error);
-    uint64_t borderCol = SBMakeAlphaColor(ops, cyanCol,  atofFn, keepAlive, "0.75", error);
-    uint64_t closeBg   = SBMakeAlphaColor(ops, redCol,   atofFn, keepAlive, "0.85", error);
-    uint64_t presetBg  = SBMakeAlphaColor(ops, cyanCol,  atofFn, keepAlive, "0.24", error);
-    SB_CHECK(cardBg && iconBg && rowBgCol && borderCol && closeBg && presetBg);
+    uint64_t borderCGCol = 0;
+    uint64_t clearCol  = SBMakeColorRGBA(ops, colorCls, cgSpace, cgColorCreateFn, cgColorReleaseFn, 0.00, 0.00, 0.00, 0.00, keepAlive, NULL, error);
+    uint64_t whiteCol  = SBMakeColorRGBA(ops, colorCls, cgSpace, cgColorCreateFn, cgColorReleaseFn, 1.00, 1.00, 1.00, 1.00, keepAlive, NULL, error);
+    uint64_t cyanCol   = SBMakeColorRGBA(ops, colorCls, cgSpace, cgColorCreateFn, cgColorReleaseFn, 0.20, 0.78, 0.98, 1.00, keepAlive, NULL, error);
+    uint64_t greenCol  = SBMakeColorRGBA(ops, colorCls, cgSpace, cgColorCreateFn, cgColorReleaseFn, 0.20, 0.84, 0.45, 1.00, keepAlive, NULL, error);
+    uint64_t grayCol   = SBMakeColorRGBA(ops, colorCls, cgSpace, cgColorCreateFn, cgColorReleaseFn, 0.56, 0.56, 0.58, 1.00, keepAlive, NULL, error);
+    uint64_t cardBg    = SBMakeColorRGBA(ops, colorCls, cgSpace, cgColorCreateFn, cgColorReleaseFn, 0.04, 0.05, 0.08, 0.90, keepAlive, NULL, error);
+    uint64_t iconBg    = SBMakeColorRGBA(ops, colorCls, cgSpace, cgColorCreateFn, cgColorReleaseFn, 0.04, 0.05, 0.08, 0.88, keepAlive, NULL, error);
+    uint64_t rowBgCol  = SBMakeColorRGBA(ops, colorCls, cgSpace, cgColorCreateFn, cgColorReleaseFn, 0.56, 0.56, 0.58, 0.24, keepAlive, NULL, error);
+    uint64_t borderCol = SBMakeColorRGBA(ops, colorCls, cgSpace, cgColorCreateFn, cgColorReleaseFn, 0.20, 0.78, 0.98, 0.75, keepAlive, &borderCGCol, error);
+    uint64_t closeBg   = SBMakeColorRGBA(ops, colorCls, cgSpace, cgColorCreateFn, cgColorReleaseFn, 1.00, 0.23, 0.19, 0.85, keepAlive, NULL, error);
+    uint64_t presetBg  = SBMakeColorRGBA(ops, colorCls, cgSpace, cgColorCreateFn, cgColorReleaseFn, 0.20, 0.78, 0.98, 0.24, keepAlive, NULL, error);
+    if (cgColorSpaceReleaseFn) {
+        ops->callFn(ops->ctx, cgColorSpaceReleaseFn, 1, &cgSpace, NULL, error);
+    }
+    SB_CHECK(clearCol && whiteCol && cyanCol && greenCol && grayCol &&
+             cardBg && iconBg && rowBgCol && borderCol && borderCGCol && closeBg && presetBg);
 
     gSB.greenColorVA = greenCol;
     gSB.mutedColorVA = grayCol;
     SB_CHECK((gSB.onStrVA  = SBMakeStr(ops, strCls, keepAlive, "● BẬT", error)) != 0);
     SB_CHECK((gSB.offStrVA = SBMakeStr(ops, strCls, keepAlive, "○ TẮT", error)) != 0);
 
-    uint64_t fontTitle = 0, fontSmall = 0, fontTiny = 0;
-    uint64_t sHead = SBMakeStr(ops, strCls, keepAlive, UIFontTextStyleHeadline.UTF8String, error);
-    uint64_t sCap  = SBMakeStr(ops, strCls, keepAlive, UIFontTextStyleCaption1.UTF8String, error);
-    uint64_t sCap2 = SBMakeStr(ops, strCls, keepAlive, UIFontTextStyleCaption2.UTF8String, error);
-    SB_CHECK(ops->sendMsg(ops->ctx, fontCls, "preferredFontForTextStyle:", 1, sHead, 0, 0, 0, &fontTitle, error));
-    SB_CHECK(ops->sendMsg(ops->ctx, fontCls, "preferredFontForTextStyle:", 1, sCap,  0, 0, 0, &fontSmall, error));
-    SB_CHECK(ops->sendMsg(ops->ctx, fontCls, "preferredFontForTextStyle:", 1, sCap2, 0, 0, 0, &fontTiny, error));
-    SB_CHECK(SBKeep(ops, keepAlive, fontTitle, error));
-    SB_CHECK(SBKeep(ops, keepAlive, fontSmall, error));
-    SB_CHECK(SBKeep(ops, keepAlive, fontTiny, error));
+    uint64_t fontTitle = SBMakeCTFont(ops, strCls, ctFontCreateFn, difftimeFn, keepAlive, "HelveticaNeue-Bold", 16, error);
+    uint64_t fontSmall = SBMakeCTFont(ops, strCls, ctFontCreateFn, difftimeFn, keepAlive, "HelveticaNeue-Medium", 12, error);
+    uint64_t fontTiny  = SBMakeCTFont(ops, strCls, ctFontCreateFn, difftimeFn, keepAlive, "HelveticaNeue", 11, error);
 
     CGFloat portW = gSB.portraitBounds.width;
     CGFloat portH = gSB.portraitBounds.height;
     CGFloat pxVals[4] = {44.0, portW - 44.0, 44.0, portW - 44.0};
     CGFloat pyVals[4] = {120.0, 120.0, portH * 0.45, portH * 0.45};
     for (int pi = 0; pi < 4; ++pi) {
-        SB_CHECK((gSB.iconPosXVA[pi] = SBMakeNum(ops, fmt, strCls, keepAlive, numCache, pxVals[pi], error)) != 0);
-        SB_CHECK((gSB.iconPosYVA[pi] = SBMakeNum(ops, fmt, strCls, keepAlive, numCache, pyVals[pi], error)) != 0);
+        SB_CHECK((gSB.iconPosXVA[pi] = SBMakeNum(ops, cfNumberCreateFn, keepAlive, numCache, pxVals[pi], error)) != 0);
+        SB_CHECK((gSB.iconPosYVA[pi] = SBMakeNum(ops, cfNumberCreateFn, keepAlive, numCache, pyVals[pi], error)) != 0);
     }
 
     // 4. Full-screen ESP Overlay UIWindow + UIImageView (clean Demo-identical UIWindow!)
@@ -579,7 +611,7 @@ static BOOL SBRunSetupInSpringBoard(const RCSpringBoardSessionOps *ops,
     SB_CHECK(SBKeep(ops, keepAlive, overlayIV, error));
     SB_CHECK(ops->sendMsg(ops->ctx, overlayIV, "setBackgroundColor:", 1, clearCol, 0, 0, 0, NULL, error));
     SB_CHECK(ops->sendMsg(ops->ctx, overlayIV, "setUserInteractionEnabled:", 1, 0, 0, 0, 0, NULL, error));
-    SB_CHECK(SBSetLayerBoundsAndPos(ops, overlayIV, fmt, strCls, keepAlive, numCache, portW * 0.5, portH * 0.5, portW, portH, error));
+    SB_CHECK(SBSetLayerBoundsAndPos(ops, overlayIV, cfNumberCreateFn, keepAlive, numCache, portW * 0.5, portH * 0.5, portW, portH, error));
     SB_CHECK(ops->sendMsg(ops->ctx, overlayWin, "addSubview:", 1, overlayIV, 0, 0, 0, NULL, error));
 
     SB_LOG(@"[SB] 2/5 Đã tạo Overlay ESP nền trên SpringBoard");
@@ -594,12 +626,12 @@ static BOOL SBRunSetupInSpringBoard(const RCSpringBoardSessionOps *ops,
     SB_CHECK(ops->sendMsg(ops->ctx, iconWin, "setBackgroundColor:", 1, clearCol, 0, 0, 0, NULL, error));
     SB_CHECK(ops->sendMsg(ops->ctx, iconWin, "setUserInteractionEnabled:", 1, 1, 0, 0, 0, NULL, error));
     SB_CHECK(SBSetWindowLevel(ops, iconWin, difftimeFn, 1000002, error));
-    SB_CHECK(SBSetLayerBoundsAndPos(ops, iconWin, fmt, strCls, keepAlive, numCache, 44.0, 120.0, 56.0, 56.0, error));
+    SB_CHECK(SBSetLayerBoundsAndPos(ops, iconWin, cfNumberCreateFn, keepAlive, numCache, 44.0, 120.0, 56.0, 56.0, error));
 
     SB_CHECK(ops->sendMsg(ops->ctx, viewCls, "new", 0, 0, 0, 0, 0, &iconCard, error) && iconCard);
     SB_CHECK(ops->sendMsg(ops->ctx, iconCard, "setBackgroundColor:", 1, iconBg, 0, 0, 0, NULL, error));
-    SB_CHECK(SBSetLayerBoundsAndPos(ops, iconCard, fmt, strCls, keepAlive, numCache, 28.0, 28.0, 56.0, 56.0, error));
-    SB_CHECK(SBSetViewCornerAndBorder(ops, iconCard, fmt, strCls, keepAlive, numCache, 28.0, 1.6, borderCol, error));
+    SB_CHECK(SBSetLayerBoundsAndPos(ops, iconCard, cfNumberCreateFn, keepAlive, numCache, 28.0, 28.0, 56.0, 56.0, error));
+    SB_CHECK(SBSetViewCornerAndBorder(ops, iconCard, cfNumberCreateFn, keepAlive, numCache, 28.0, 1.6, borderCGCol, error));
     SB_CHECK(ops->sendMsg(ops->ctx, iconWin, "addSubview:", 1, iconCard, 0, 0, 0, NULL, error));
 
     uint64_t scopeName = SBMakeStr(ops, strCls, keepAlive, "scope", error);
@@ -628,14 +660,14 @@ static BOOL SBRunSetupInSpringBoard(const RCSpringBoardSessionOps *ops,
     ops->sendMsg(ops->ctx, iconIV, "setTintColor:", 1, cyanCol, 0, 0, 0, NULL, error);
     ops->sendMsg(ops->ctx, iconIV, "setContentMode:", 1, (uint64_t)UIViewContentModeCenter, 0, 0, 0, NULL, error);
     ops->sendMsg(ops->ctx, iconIV, "setUserInteractionEnabled:", 1, 0, 0, 0, 0, NULL, error);
-    SB_CHECK(SBSetLayerBoundsAndPos(ops, iconIV, fmt, strCls, keepAlive, numCache, 28.0, 28.0, 50.0, 50.0, error));
+    SB_CHECK(SBSetLayerBoundsAndPos(ops, iconIV, cfNumberCreateFn, keepAlive, numCache, 28.0, 28.0, 50.0, 50.0, error));
     SB_CHECK(ops->sendMsg(ops->ctx, iconCard, "addSubview:", 1, iconIV, 0, 0, 0, NULL, error));
 
     uint64_t addObjSel = ops->sel(ops->ctx, "addObject:");
     SB_CHECK(addObjSel != 0);
-    SB_CHECK(ops->sendMsg(ops->ctx, btnCls, "buttonWithType:", 1, (uint64_t)UIButtonTypeCustom, 0, 0, 0, &iconBtn, error) && iconBtn);
+    SB_CHECK(ops->sendMsg(ops->ctx, btnCls, "new", 0, 0, 0, 0, 0, &iconBtn, error) && iconBtn);
     SB_CHECK(SBKeep(ops, keepAlive, iconBtn, error));
-    SB_CHECK(SBSetLayerBoundsAndPos(ops, iconBtn, fmt, strCls, keepAlive, numCache, 28.0, 28.0, 56.0, 56.0, error));
+    SB_CHECK(SBSetLayerBoundsAndPos(ops, iconBtn, cfNumberCreateFn, keepAlive, numCache, 28.0, 28.0, 56.0, 56.0, error));
     SB_CHECK(ops->sendMsg(ops->ctx, iconBtn, "addTarget:action:forControlEvents:", 3,
                           eventQueue, addObjSel, (uint64_t)UIControlEventTouchUpInside, 0, NULL, error));
     SB_CHECK(ops->sendMsg(ops->ctx, iconCard, "addSubview:", 1, iconBtn, 0, 0, 0, NULL, error));
@@ -653,12 +685,12 @@ static BOOL SBRunSetupInSpringBoard(const RCSpringBoardSessionOps *ops,
     SB_CHECK(ops->sendMsg(ops->ctx, menuWin, "setBackgroundColor:", 1, clearCol, 0, 0, 0, NULL, error));
     SB_CHECK(ops->sendMsg(ops->ctx, menuWin, "setUserInteractionEnabled:", 1, 1, 0, 0, 0, NULL, error));
     SB_CHECK(SBSetWindowLevel(ops, menuWin, difftimeFn, 1000004, error));
-    SB_CHECK(SBSetLayerBoundsAndPos(ops, menuWin, fmt, strCls, keepAlive, numCache, portW * 0.5, portH * 0.5, menuW, menuH, error));
+    SB_CHECK(SBSetLayerBoundsAndPos(ops, menuWin, cfNumberCreateFn, keepAlive, numCache, portW * 0.5, portH * 0.5, menuW, menuH, error));
 
     SB_CHECK(ops->sendMsg(ops->ctx, viewCls, "new", 0, 0, 0, 0, 0, &menuCard, error) && menuCard);
     SB_CHECK(ops->sendMsg(ops->ctx, menuCard, "setBackgroundColor:", 1, cardBg, 0, 0, 0, NULL, error));
-    SB_CHECK(SBSetLayerBoundsAndPos(ops, menuCard, fmt, strCls, keepAlive, numCache, menuW * 0.5, menuH * 0.5, menuW, menuH, error));
-    SB_CHECK(SBSetViewCornerAndBorder(ops, menuCard, fmt, strCls, keepAlive, numCache, 20.0, 1.3, borderCol, error));
+    SB_CHECK(SBSetLayerBoundsAndPos(ops, menuCard, cfNumberCreateFn, keepAlive, numCache, menuW * 0.5, menuH * 0.5, menuW, menuH, error));
+    SB_CHECK(SBSetViewCornerAndBorder(ops, menuCard, cfNumberCreateFn, keepAlive, numCache, 20.0, 1.3, borderCGCol, error));
     SB_CHECK(ops->sendMsg(ops->ctx, menuWin, "addSubview:", 1, menuCard, 0, 0, 0, NULL, error));
 
     uint64_t titleLbl = 0, statusLbl = 0, closeBtn = 0;
@@ -666,7 +698,7 @@ static BOOL SBRunSetupInSpringBoard(const RCSpringBoardSessionOps *ops,
     SB_CHECK(ops->sendMsg(ops->ctx, titleLbl, "setText:", 1, SBMakeStr(ops, strCls, 0, "ASTRA HUD", error), 0, 0, 0, NULL, error));
     SB_CHECK(ops->sendMsg(ops->ctx, titleLbl, "setTextColor:", 1, whiteCol, 0, 0, 0, NULL, error));
     if (fontTitle) ops->sendMsg(ops->ctx, titleLbl, "setFont:", 1, fontTitle, 0, 0, 0, NULL, error);
-    SB_CHECK(SBSetLayerBoundsAndPos(ops, titleLbl, fmt, strCls, keepAlive, numCache, 76.0, 20.0, 124.0, 22.0, error));
+    SB_CHECK(SBSetLayerBoundsAndPos(ops, titleLbl, cfNumberCreateFn, keepAlive, numCache, 76.0, 20.0, 124.0, 22.0, error));
     SB_CHECK(ops->sendMsg(ops->ctx, menuCard, "addSubview:", 1, titleLbl, 0, 0, 0, NULL, error));
 
     SB_CHECK(ops->sendMsg(ops->ctx, lblCls, "new", 0, 0, 0, 0, 0, &statusLbl, error) && statusLbl);
@@ -674,16 +706,16 @@ static BOOL SBRunSetupInSpringBoard(const RCSpringBoardSessionOps *ops,
     SB_CHECK(ops->sendMsg(ops->ctx, statusLbl, "setText:", 1, SBMakeStr(ops, strCls, 0, "Chờ Free Fire VN...", error), 0, 0, 0, NULL, error));
     SB_CHECK(ops->sendMsg(ops->ctx, statusLbl, "setTextColor:", 1, cyanCol, 0, 0, 0, NULL, error));
     if (fontTiny) ops->sendMsg(ops->ctx, statusLbl, "setFont:", 1, fontTiny, 0, 0, 0, NULL, error);
-    SB_CHECK(SBSetLayerBoundsAndPos(ops, statusLbl, fmt, strCls, keepAlive, numCache, 148.0, 38.0, 268.0, 16.0, error));
+    SB_CHECK(SBSetLayerBoundsAndPos(ops, statusLbl, cfNumberCreateFn, keepAlive, numCache, 148.0, 38.0, 268.0, 16.0, error));
     SB_CHECK(ops->sendMsg(ops->ctx, menuCard, "addSubview:", 1, statusLbl, 0, 0, 0, NULL, error));
 
-    SB_CHECK(ops->sendMsg(ops->ctx, btnCls, "buttonWithType:", 1, (uint64_t)UIButtonTypeCustom, 0, 0, 0, &closeBtn, error) && closeBtn);
+    SB_CHECK(ops->sendMsg(ops->ctx, btnCls, "new", 0, 0, 0, 0, 0, &closeBtn, error) && closeBtn);
     SB_CHECK(SBKeep(ops, keepAlive, closeBtn, error));
     SB_CHECK(ops->sendMsg(ops->ctx, closeBtn, "setBackgroundColor:", 1, closeBg, 0, 0, 0, NULL, error));
     SB_CHECK(ops->sendMsg(ops->ctx, closeBtn, "setTitle:forState:", 2, SBMakeStr(ops, strCls, 0, "Đóng", error), 0, 0, 0, NULL, error));
     SB_CHECK(ops->sendMsg(ops->ctx, closeBtn, "setTitleColor:forState:", 2, whiteCol, 0, 0, 0, NULL, error));
-    SB_CHECK(SBSetLayerBoundsAndPos(ops, closeBtn, fmt, strCls, keepAlive, numCache, menuW - 42.0, 24.0, 60.0, 26.0, error));
-    SB_CHECK(SBSetViewCornerAndBorder(ops, closeBtn, fmt, strCls, keepAlive, numCache, 10.0, 0.0, 0, error));
+    SB_CHECK(SBSetLayerBoundsAndPos(ops, closeBtn, cfNumberCreateFn, keepAlive, numCache, menuW - 42.0, 24.0, 60.0, 26.0, error));
+    SB_CHECK(SBSetViewCornerAndBorder(ops, closeBtn, cfNumberCreateFn, keepAlive, numCache, 10.0, 0.0, 0, error));
     SB_CHECK(ops->sendMsg(ops->ctx, closeBtn, "addTarget:action:forControlEvents:", 3,
                           eventQueue, addObjSel, (uint64_t)UIControlEventTouchUpInside, 0, NULL, error));
     SB_CHECK(ops->sendMsg(ops->ctx, menuCard, "addSubview:", 1, closeBtn, 0, 0, 0, NULL, error));
@@ -719,11 +751,11 @@ static BOOL SBRunSetupInSpringBoard(const RCSpringBoardSessionOps *ops,
         double cy = 72.0 + row * 40.0;
 
         uint64_t rowBtn = 0, nameLbl = 0, badgeLbl = 0;
-        SB_CHECK(ops->sendMsg(ops->ctx, btnCls, "buttonWithType:", 1, (uint64_t)UIButtonTypeCustom, 0, 0, 0, &rowBtn, error) && rowBtn);
+        SB_CHECK(ops->sendMsg(ops->ctx, btnCls, "new", 0, 0, 0, 0, 0, &rowBtn, error) && rowBtn);
         SB_CHECK(SBKeep(ops, keepAlive, rowBtn, error));
         SB_CHECK(ops->sendMsg(ops->ctx, rowBtn, "setBackgroundColor:", 1, rowBgCol, 0, 0, 0, NULL, error));
-        SB_CHECK(SBSetLayerBoundsAndPos(ops, rowBtn, fmt, strCls, keepAlive, numCache, cx, cy, 160.0, 34.0, error));
-        SB_CHECK(SBSetViewCornerAndBorder(ops, rowBtn, fmt, strCls, keepAlive, numCache, 10.0, 0.0, 0, error));
+        SB_CHECK(SBSetLayerBoundsAndPos(ops, rowBtn, cfNumberCreateFn, keepAlive, numCache, cx, cy, 160.0, 34.0, error));
+        SB_CHECK(SBSetViewCornerAndBorder(ops, rowBtn, cfNumberCreateFn, keepAlive, numCache, 10.0, 0.0, 0, error));
         SB_CHECK(ops->sendMsg(ops->ctx, rowBtn, "addTarget:action:forControlEvents:", 3,
                               eventQueue, addObjSel, (uint64_t)UIControlEventTouchUpInside, 0, NULL, error));
         SB_CHECK(ops->sendMsg(ops->ctx, menuCard, "addSubview:", 1, rowBtn, 0, 0, 0, NULL, error));
@@ -734,7 +766,7 @@ static BOOL SBRunSetupInSpringBoard(const RCSpringBoardSessionOps *ops,
         SB_CHECK(ops->sendMsg(ops->ctx, nameLbl, "setTextColor:", 1, whiteCol, 0, 0, 0, NULL, error));
         if (fontSmall) ops->sendMsg(ops->ctx, nameLbl, "setFont:", 1, fontSmall, 0, 0, 0, NULL, error);
         ops->sendMsg(ops->ctx, nameLbl, "setUserInteractionEnabled:", 1, 0, 0, 0, 0, NULL, error);
-        SB_CHECK(SBSetLayerBoundsAndPos(ops, nameLbl, fmt, strCls, keepAlive, numCache, 58.0, 17.0, 102.0, 20.0, error));
+        SB_CHECK(SBSetLayerBoundsAndPos(ops, nameLbl, cfNumberCreateFn, keepAlive, numCache, 58.0, 17.0, 102.0, 20.0, error));
         SB_CHECK(ops->sendMsg(ops->ctx, rowBtn, "addSubview:", 1, nameLbl, 0, 0, 0, NULL, error));
 
         SB_CHECK(ops->sendMsg(ops->ctx, lblCls, "new", 0, 0, 0, 0, 0, &badgeLbl, error) && badgeLbl);
@@ -744,7 +776,7 @@ static BOOL SBRunSetupInSpringBoard(const RCSpringBoardSessionOps *ops,
         SB_CHECK(ops->sendMsg(ops->ctx, badgeLbl, "setTextColor:", 1, initVals[i] ? greenCol : grayCol, 0, 0, 0, NULL, error));
         if (fontTiny) ops->sendMsg(ops->ctx, badgeLbl, "setFont:", 1, fontTiny, 0, 0, 0, NULL, error);
         ops->sendMsg(ops->ctx, badgeLbl, "setUserInteractionEnabled:", 1, 0, 0, 0, 0, NULL, error);
-        SB_CHECK(SBSetLayerBoundsAndPos(ops, badgeLbl, fmt, strCls, keepAlive, numCache, 130.0, 17.0, 44.0, 18.0, error));
+        SB_CHECK(SBSetLayerBoundsAndPos(ops, badgeLbl, cfNumberCreateFn, keepAlive, numCache, 130.0, 17.0, 44.0, 18.0, error));
         SB_CHECK(ops->sendMsg(ops->ctx, rowBtn, "addSubview:", 1, badgeLbl, 0, 0, 0, NULL, error));
         badgeLblVA[i] = badgeLbl;
 
@@ -763,15 +795,15 @@ static BOOL SBRunSetupInSpringBoard(const RCSpringBoardSessionOps *ops,
     uint64_t fovCard = 0, fovTitleLbl = 0, fovValLbl = 0, fovSlider = 0;
     SB_CHECK(ops->sendMsg(ops->ctx, viewCls, "new", 0, 0, 0, 0, 0, &fovCard, error) && fovCard);
     SB_CHECK(ops->sendMsg(ops->ctx, fovCard, "setBackgroundColor:", 1, rowBgCol, 0, 0, 0, NULL, error));
-    SB_CHECK(SBSetLayerBoundsAndPos(ops, fovCard, fmt, strCls, keepAlive, numCache, menuW * 0.5, 240.0, menuW - 28.0, 52.0, error));
-    SB_CHECK(SBSetViewCornerAndBorder(ops, fovCard, fmt, strCls, keepAlive, numCache, 12.0, 0.0, 0, error));
+    SB_CHECK(SBSetLayerBoundsAndPos(ops, fovCard, cfNumberCreateFn, keepAlive, numCache, menuW * 0.5, 240.0, menuW - 28.0, 52.0, error));
+    SB_CHECK(SBSetViewCornerAndBorder(ops, fovCard, cfNumberCreateFn, keepAlive, numCache, 12.0, 0.0, 0, error));
     SB_CHECK(ops->sendMsg(ops->ctx, menuCard, "addSubview:", 1, fovCard, 0, 0, 0, NULL, error));
 
     SB_CHECK(ops->sendMsg(ops->ctx, lblCls, "new", 0, 0, 0, 0, 0, &fovTitleLbl, error) && fovTitleLbl);
     SB_CHECK(ops->sendMsg(ops->ctx, fovTitleLbl, "setText:", 1, SBMakeStr(ops, strCls, 0, "Tầm Nhìn Cam Xa (50° - 115°)", error), 0, 0, 0, NULL, error));
     SB_CHECK(ops->sendMsg(ops->ctx, fovTitleLbl, "setTextColor:", 1, whiteCol, 0, 0, 0, NULL, error));
     if (fontSmall) ops->sendMsg(ops->ctx, fovTitleLbl, "setFont:", 1, fontSmall, 0, 0, 0, NULL, error);
-    SB_CHECK(SBSetLayerBoundsAndPos(ops, fovTitleLbl, fmt, strCls, keepAlive, numCache, 114.0, 14.0, 206.0, 18.0, error));
+    SB_CHECK(SBSetLayerBoundsAndPos(ops, fovTitleLbl, cfNumberCreateFn, keepAlive, numCache, 114.0, 14.0, 206.0, 18.0, error));
     SB_CHECK(ops->sendMsg(ops->ctx, fovCard, "addSubview:", 1, fovTitleLbl, 0, 0, 0, NULL, error));
 
     char fovInitBuf[32];
@@ -782,7 +814,7 @@ static BOOL SBRunSetupInSpringBoard(const RCSpringBoardSessionOps *ops,
     ops->sendMsg(ops->ctx, fovValLbl, "setTextAlignment:", 1, 2, 0, 0, 0, NULL, error);
     SB_CHECK(ops->sendMsg(ops->ctx, fovValLbl, "setTextColor:", 1, cyanCol, 0, 0, 0, NULL, error));
     if (fontSmall) ops->sendMsg(ops->ctx, fovValLbl, "setFont:", 1, fontSmall, 0, 0, 0, NULL, error);
-    SB_CHECK(SBSetLayerBoundsAndPos(ops, fovValLbl, fmt, strCls, keepAlive, numCache, 276.0, 14.0, 84.0, 18.0, error));
+    SB_CHECK(SBSetLayerBoundsAndPos(ops, fovValLbl, cfNumberCreateFn, keepAlive, numCache, 276.0, 14.0, 84.0, 18.0, error));
     SB_CHECK(ops->sendMsg(ops->ctx, fovCard, "addSubview:", 1, fovValLbl, 0, 0, 0, NULL, error));
 
     SB_CHECK(ops->sendMsg(ops->ctx, sliderCls, "new", 0, 0, 0, 0, 0, &fovSlider, error) && fovSlider);
@@ -790,30 +822,36 @@ static BOOL SBRunSetupInSpringBoard(const RCSpringBoardSessionOps *ops,
     ops->sendMsg(ops->ctx, fovSlider, "setMinimumTrackTintColor:", 1, cyanCol, 0, 0, 0, NULL, error);
     ops->sendMsg(ops->ctx, fovSlider, "setContinuous:", 1, 1, 0, 0, 0, NULL, error);
     SB_CHECK(ops->sendMsg(ops->ctx, fovSlider, "setValue:forKey:", 2,
-                          SBMakeNum(ops, fmt, strCls, keepAlive, numCache, 50.0, error),
+                          SBMakeNum(ops, cfNumberCreateFn, keepAlive, numCache, 50.0, error),
                           SBMakeStr(ops, strCls, 0, "minimumValue", error), 0, 0, NULL, error));
     SB_CHECK(ops->sendMsg(ops->ctx, fovSlider, "setValue:forKey:", 2,
-                          SBMakeNum(ops, fmt, strCls, keepAlive, numCache, 115.0, error),
+                          SBMakeNum(ops, cfNumberCreateFn, keepAlive, numCache, 115.0, error),
                           SBMakeStr(ops, strCls, 0, "maximumValue", error), 0, 0, NULL, error));
     SB_CHECK(ops->sendMsg(ops->ctx, fovSlider, "setValue:forKey:", 2,
-                          SBMakeNum(ops, fmt, strCls, keepAlive, numCache, initialSettings.wideCamFOV, error),
+                          SBMakeNum(ops, cfNumberCreateFn, keepAlive, numCache, initialSettings.wideCamFOV, error),
                           SBMakeStr(ops, strCls, 0, "value", error), 0, 0, NULL, error));
-    SB_CHECK(SBSetLayerBoundsAndPos(ops, fovSlider, fmt, strCls, keepAlive, numCache, (menuW - 28.0) * 0.5, 36.0, menuW - 52.0, 24.0, error));
+    SB_CHECK(SBSetLayerBoundsAndPos(ops, fovSlider, cfNumberCreateFn, keepAlive, numCache, (menuW - 28.0) * 0.5, 36.0, menuW - 52.0, 24.0, error));
     SB_CHECK(ops->sendMsg(ops->ctx, fovCard, "addSubview:", 1, fovSlider, 0, 0, 0, NULL, error));
 
     // 9. Bottom Strip: Icon corner presets & orientation override
     static const char *kPosTitles[4] = {"Trái Trên", "Phải Trên", "Trái Giữa", "Phải Giữa"};
     static const char *kOriTitles[3] = {"Tự Động", "Ngang Trái", "Ngang Phải"};
+    uint64_t setFontSel = ops->sel(ops->ctx, "setFont:");
     for (int i = 0; i < 4; ++i) {
         uint64_t b = 0;
-        SB_CHECK(ops->sendMsg(ops->ctx, btnCls, "buttonWithType:", 1, (uint64_t)UIButtonTypeCustom, 0, 0, 0, &b, error) && b);
+        SB_CHECK(ops->sendMsg(ops->ctx, btnCls, "new", 0, 0, 0, 0, 0, &b, error) && b);
         SB_CHECK(SBKeep(ops, keepAlive, b, error));
         SB_CHECK(ops->sendMsg(ops->ctx, b, "setBackgroundColor:", 1, presetBg, 0, 0, 0, NULL, error));
         SB_CHECK(ops->sendMsg(ops->ctx, b, "setTitle:forState:", 2, SBMakeStr(ops, strCls, 0, kPosTitles[i], error), 0, 0, 0, NULL, error));
         SB_CHECK(ops->sendMsg(ops->ctx, b, "setTitleColor:forState:", 2, whiteCol, 0, 0, 0, NULL, error));
-        if (fontTiny) ops->sendMsg(ops->ctx, b, "setFont:", 1, fontTiny, 0, 0, 0, NULL, error);
-        SB_CHECK(SBSetLayerBoundsAndPos(ops, b, fmt, strCls, keepAlive, numCache, 55.0 + i * 82.0, 286.0, 76.0, 24.0, error));
-        SB_CHECK(SBSetViewCornerAndBorder(ops, b, fmt, strCls, keepAlive, numCache, 8.0, 0.0, 0, error));
+        if (fontTiny && setFontSel) {
+            uint64_t hasSetFont = 0;
+            if (ops->sendMsg(ops->ctx, b, "respondsToSelector:", 1, setFontSel, 0, 0, 0, &hasSetFont, error) && (hasSetFont & 0xff)) {
+                ops->sendMsg(ops->ctx, b, "setFont:", 1, fontTiny, 0, 0, 0, NULL, error);
+            }
+        }
+        SB_CHECK(SBSetLayerBoundsAndPos(ops, b, cfNumberCreateFn, keepAlive, numCache, 55.0 + i * 82.0, 286.0, 76.0, 24.0, error));
+        SB_CHECK(SBSetViewCornerAndBorder(ops, b, cfNumberCreateFn, keepAlive, numCache, 8.0, 0.0, 0, error));
         SB_CHECK(ops->sendMsg(ops->ctx, b, "addTarget:action:forControlEvents:", 3,
                               eventQueue, addObjSel, (uint64_t)UIControlEventTouchUpInside, 0, NULL, error));
         SB_CHECK(ops->sendMsg(ops->ctx, menuCard, "addSubview:", 1, b, 0, 0, 0, NULL, error));
@@ -821,14 +859,19 @@ static BOOL SBRunSetupInSpringBoard(const RCSpringBoardSessionOps *ops,
     }
     for (int i = 0; i < 3; ++i) {
         uint64_t b = 0;
-        SB_CHECK(ops->sendMsg(ops->ctx, btnCls, "buttonWithType:", 1, (uint64_t)UIButtonTypeCustom, 0, 0, 0, &b, error) && b);
+        SB_CHECK(ops->sendMsg(ops->ctx, btnCls, "new", 0, 0, 0, 0, 0, &b, error) && b);
         SB_CHECK(SBKeep(ops, keepAlive, b, error));
         SB_CHECK(ops->sendMsg(ops->ctx, b, "setBackgroundColor:", 1, presetBg, 0, 0, 0, NULL, error));
         SB_CHECK(ops->sendMsg(ops->ctx, b, "setTitle:forState:", 2, SBMakeStr(ops, strCls, 0, kOriTitles[i], error), 0, 0, 0, NULL, error));
         SB_CHECK(ops->sendMsg(ops->ctx, b, "setTitleColor:forState:", 2, whiteCol, 0, 0, 0, NULL, error));
-        if (fontTiny) ops->sendMsg(ops->ctx, b, "setFont:", 1, fontTiny, 0, 0, 0, NULL, error);
-        SB_CHECK(SBSetLayerBoundsAndPos(ops, b, fmt, strCls, keepAlive, numCache, 69.0 + i * 109.0, 314.0, 102.0, 24.0, error));
-        SB_CHECK(SBSetViewCornerAndBorder(ops, b, fmt, strCls, keepAlive, numCache, 8.0, 0.0, 0, error));
+        if (fontTiny && setFontSel) {
+            uint64_t hasSetFont = 0;
+            if (ops->sendMsg(ops->ctx, b, "respondsToSelector:", 1, setFontSel, 0, 0, 0, &hasSetFont, error) && (hasSetFont & 0xff)) {
+                ops->sendMsg(ops->ctx, b, "setFont:", 1, fontTiny, 0, 0, 0, NULL, error);
+            }
+        }
+        SB_CHECK(SBSetLayerBoundsAndPos(ops, b, cfNumberCreateFn, keepAlive, numCache, 69.0 + i * 109.0, 314.0, 102.0, 24.0, error));
+        SB_CHECK(SBSetViewCornerAndBorder(ops, b, cfNumberCreateFn, keepAlive, numCache, 8.0, 0.0, 0, error));
         SB_CHECK(ops->sendMsg(ops->ctx, b, "addTarget:action:forControlEvents:", 3,
                               eventQueue, addObjSel, (uint64_t)UIControlEventTouchUpInside, 0, NULL, error));
         SB_CHECK(ops->sendMsg(ops->ctx, menuCard, "addSubview:", 1, b, 0, 0, 0, NULL, error));
@@ -982,6 +1025,13 @@ static BOOL SBRunSetupInSpringBoard(const RCSpringBoardSessionOps *ops,
     SB_CHECK(ops->sendMsg(ops->ctx, timerCls, "scheduledTimerWithTimeInterval:invocation:repeats:",
                           2, masterInv, 1, 0, 0, &timerObj, error) && timerObj);
     SB_CHECK(SBKeep(ops, keepAlive, timerObj, error));
+    if (cfRunLoopGetMainFn && cfRunLoopAddTimerFn && rlCommonModes) {
+        uint64_t mainRL = 0;
+        if (ops->callFn(ops->ctx, cfRunLoopGetMainFn, 0, NULL, &mainRL, error) && mainRL) {
+            uint64_t addArgs[3] = {mainRL, timerObj, rlCommonModes};
+            ops->callFn(ops->ctx, cfRunLoopAddTimerFn, 3, addArgs, NULL, error);
+        }
+    }
 
     // 13. Reveal overlay & floating icon ONLY after timer + synchronous tick verified clean!
     SB_CHECK(ops->sendMsg(ops->ctx, overlayWin, "setHidden:", 1, 0, 0, 0, 0, NULL, error));
@@ -1039,7 +1089,10 @@ BOOL SBOverlayStart(FFHUDSettings *ioSettings,
     }
 
     if (progress) progress(0.40f, @"Đang mở phiên RemoteCall với SpringBoard...");
-    if (logger) logger(@"[SB] 0/5 Đang mở phiên RemoteCall an toàn tới SpringBoard...");
+    if (logger) {
+        logger(@"[SB] 0/5 Đang mở phiên RemoteCall an toàn tới SpringBoard...");
+        usleep(35000);
+    }
 
     FFHUDSettings snapshotSettings = *ioSettings;
     NSError *rcErr = nil;
