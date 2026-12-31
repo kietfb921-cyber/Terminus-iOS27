@@ -148,6 +148,23 @@ void FFPopulateBaselineOffsets(FFGameOffsets *o) {
     o->boneOffsets[FFBoneRightFoot] = 0x25a8;
     o->boneOffsets[FFBoneRoot] = 0x748;
 
+    // Eager Player::BNADPKBHBPA bone fields populated at avatar spawn/load
+    o->eagerBoneOffsets[FFBoneHead] = 0x720;
+    o->eagerBoneOffsets[FFBoneHips] = 0x728;
+    o->eagerBoneOffsets[FFBoneNeck] = 0x730;
+    o->eagerBoneOffsets[FFBoneRoot] = 0x748;
+    o->eagerBoneOffsets[FFBoneLeftFoot] = 0x758;
+    o->eagerBoneOffsets[FFBoneRightFoot] = 0x760;
+    o->eagerBoneOffsets[FFBoneLeftUpperArm] = 0x788;
+    o->eagerBoneOffsets[FFBoneRightUpperArm] = 0x790;
+    o->eagerBoneOffsets[FFBoneRightHand] = 0x798;
+    o->eagerBoneOffsets[FFBoneLeftHand] = 0x7a0;
+    o->eagerBoneOffsets[FFBoneRightForeArm] = 0x7a8;
+    o->eagerBoneOffsets[FFBoneLeftForeArm] = 0x7b0;
+
+    o->playerBoneResolverOffset = 0x16b8;
+    o->boneResolverDictOffset = 0x10;
+
     o->iceWallLevelIceWallOffset = 0x90;
     o->levelIceWallPosOffset = 0x1ec;
     o->levelIceWallRotOffset = 0x1f8;
@@ -812,7 +829,7 @@ static NSString *FFCachePathForUUID(const uint8_t uuid[16]) {
     NSMutableString *hex = [NSMutableString stringWithCapacity:32];
     for (int i = 0; i < 16; ++i) [hex appendFormat:@"%02x", uuid[i]];
     NSString *docs = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents"];
-    return [docs stringByAppendingPathComponent:[NSString stringWithFormat:@"ff_offsets_v10_%@.plist", hex]];
+    return [docs stringByAppendingPathComponent:[NSString stringWithFormat:@"ff_offsets_v11_%@.plist", hex]];
 }
 
 static BOOL FFLoadCachedOffsets(const uint8_t uuid[16], FFGameOffsets *outOffsets) {
@@ -825,7 +842,8 @@ static BOOL FFLoadCachedOffsets(const uint8_t uuid[16], FFGameOffsets *outOffset
         !tmp.cameraManagerRVA || !tmp.gameFacadeTypeInfoRVA ||
         !tmp.matchGameTypeInfoRVA || !tmp.baseGameTypeInfoRVA || !tmp.playerTypeInfoRVA ||
         tmp.matchGameTypeInfoRVA == tmp.gameFacadeTypeInfoRVA ||
-        !tmp.playerTeamByteOffset || !tmp.gblbSightFlagOffset || !tmp.weaponStateMgrOffset) return NO;
+        !tmp.playerTeamByteOffset || !tmp.gblbSightFlagOffset || !tmp.weaponStateMgrOffset ||
+        !tmp.playerBoneResolverOffset || !tmp.boneResolverDictOffset) return NO;
     tmp.resolvedSourceSummary = @"Động (Cache)";
     *outOffsets = tmp;
     return YES;
@@ -1671,6 +1689,85 @@ BOOL FFResolveDynamicOffsets(const FFTargetProcessInfo *procInfo,
                 uint32_t boff = FFExtractGetterFieldOffset(fn, NO, YES);
                 if (boff >= 0x100 && boff < 0x3800) {
                     outOffsets->boneOffsets[boneMap[b].slot] = boff;
+                }
+            }
+
+            if (outOffsets->playerHeadTFOffset && outOffsets->playerHeadTFOffset != 0x720) {
+                int32_t headDelta = (int32_t)outOffsets->playerHeadTFOffset - 0x720;
+                if (headDelta >= -0x200 && headDelta <= 0x200) {
+                    for (size_t b = 0; b < FFBoneCount; ++b) {
+                        if (outOffsets->eagerBoneOffsets[b] >= 0x700 && outOffsets->eagerBoneOffsets[b] < 0x800) {
+                            outOffsets->eagerBoneOffsets[b] = (uint32_t)((int32_t)outOffsets->eagerBoneOffsets[b] + headDelta);
+                        }
+                    }
+                }
+            }
+            if (outOffsets->playerHeadTFOffset) {
+                outOffsets->eagerBoneOffsets[FFBoneHead] = outOffsets->playerHeadTFOffset;
+            }
+            if (outOffsets->boneOffsets[FFBoneLeftForeArm]) {
+                outOffsets->eagerBoneOffsets[FFBoneLeftForeArm] = outOffsets->boneOffsets[FFBoneLeftForeArm];
+            }
+            if (outOffsets->boneOffsets[FFBoneRightForeArm]) {
+                outOffsets->eagerBoneOffsets[FFBoneRightForeArm] = outOffsets->boneOffsets[FFBoneRightForeArm];
+            }
+            if (outOffsets->boneOffsets[FFBoneRoot]) {
+                outOffsets->eagerBoneOffsets[FFBoneRoot] = outOffsets->boneOffsets[FFBoneRoot];
+            }
+
+            // Locate Player->JOACEPLLDFP (+0x16b8) and its Dictionary<string, ADMNGLOGIDL> (+0x10)
+            uint32_t boneResTid = FFFindTypeDef(&ctx, "", "JOACEPLLDFP");
+            if (boneResTid != UINT32_MAX) {
+                uint32_t pu[24] = {0};
+                if (FFProcMemRead(ctx.metaBase + ctx.tdOff + (uint64_t)playerTid * ctx.tdStride, pu, ctx.tdStride)) {
+                    uint32_t pfStart = pu[8];
+                    uint32_t pfCnt = pu[17] & 0xffffU;
+                    uint64_t pfoArr = FFProcReadU64(ctx.fieldOffsetsTable + (uint64_t)playerTid * 8ULL);
+                    if (pfoArr && pfStart != 0xffffffffU) {
+                        for (uint32_t k = 0; k < pfCnt; ++k) {
+                            uint32_t f[3] = {0};
+                            if (!FFProcMemRead(ctx.metaBase + ctx.fOff + (uint64_t)(pfStart + k) * 12ULL, f, 12)) break;
+                            uint32_t foff = FFProcReadU32(pfoArr + (uint64_t)k * 4ULL);
+                            if (foff < 0x100 || foff > 0x4000) continue;
+                            uint32_t tt = 0, subTid = UINT32_MAX;
+                            if (FFReadIl2CppTypeInfo(&ctx, f[1], &tt, &subTid) && tt == 18 && subTid == boneResTid) {
+                                outOffsets->playerBoneResolverOffset = foff;
+                                break;
+                            }
+                        }
+                    }
+                }
+                uint32_t bu[24] = {0};
+                if (FFProcMemRead(ctx.metaBase + ctx.tdOff + (uint64_t)boneResTid * ctx.tdStride, bu, ctx.tdStride)) {
+                    uint32_t bfStart = bu[8];
+                    uint32_t bfCnt = bu[17] & 0xffffU;
+                    uint64_t bfoArr = FFProcReadU64(ctx.fieldOffsetsTable + (uint64_t)boneResTid * 8ULL);
+                    if (bfoArr && bfStart != 0xffffffffU) {
+                        for (uint32_t k = 0; k < bfCnt; ++k) {
+                            uint32_t f[3] = {0};
+                            if (!FFProcMemRead(ctx.metaBase + ctx.fOff + (uint64_t)(bfStart + k) * 12ULL, f, 12)) break;
+                            uint32_t foff = FFProcReadU32(bfoArr + (uint64_t)k * 4ULL);
+                            if (foff < 0x10 || foff > 0x60) continue;
+                            uint64_t tp = ctx.typesTable ? FFProcReadU64(ctx.typesTable + (uint64_t)f[1] * 8ULL) : 0;
+                            if (!tp) continue;
+                            uint64_t dv = FFProcReadU64(tp);
+                            uint32_t attrs = FFProcReadU32(tp + 8);
+                            uint32_t tt = (attrs >> 16) & 0xffU;
+                            if (tt == 21 && dv) {
+                                uint64_t baseTp = FFProcReadU64(dv);
+                                uint32_t baseTid = baseTp ? (uint32_t)FFProcReadU64(baseTp) : UINT32_MAX;
+                                uint32_t dtu[24] = {0};
+                                if (baseTid < ctx.tdCount &&
+                                    FFProcMemRead(ctx.metaBase + ctx.tdOff + (uint64_t)baseTid * ctx.tdStride, dtu, ctx.tdStride)) {
+                                    NSString *dname = FFMetaStr(&ctx, dtu[0]);
+                                    if ([dname hasPrefix:@"Dictionary`2"]) {
+                                        outOffsets->boneResolverDictOffset = foff;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }

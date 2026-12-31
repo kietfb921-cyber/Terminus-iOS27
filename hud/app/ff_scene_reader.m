@@ -1264,6 +1264,245 @@ static BOOL FFIsPlayerKnockedDown(uint64_t p, uint64_t priPool, const FFGameOffs
     return NO;
 }
 
+static void FFApplyBoneDictName(const char *name,
+                                  uint64_t nodePtr,
+                                  uint64_t outNodes[FFBoneCount],
+                                  uint32_t *ioPriMask) {
+    if (!name || !name[0] || !FFIsUserPtr(nodePtr)) return;
+
+    // Exact priority mapping (higher pri prevents lower fallback e.g. Spine1 overwriting Spine or Clavicle)
+    static const struct {
+        const char *key;
+        FFBoneSlot slot;
+        uint8_t pri; // 3 = exact, 2 = alt, 1 = coarse fallback
+    } kExactMap[] = {
+        {"bone_Head",           FFBoneHead,          3},
+        {"bone_Neck",           FFBoneNeck,          3},
+        {"bone_Spine",          FFBoneSpine,         3},
+        {"bone_Spine1",         FFBoneSpine,         1},
+        {"bone_Spine2",         FFBoneSpine,         1},
+        {"bone_Chest",          FFBoneSpine,         2},
+        {"bone_Hips",           FFBoneHips,          3},
+        {"bone_LeftClavicle",   FFBoneLeftShoulder,  3},
+        {"bone_LeftShoulder",   FFBoneLeftShoulder,  3},
+        {"bone_RightClavicle",  FFBoneRightShoulder, 3},
+        {"bone_RightShoulder",  FFBoneRightShoulder, 3},
+        {"bone_LeftArm",        FFBoneLeftUpperArm,  3},
+        {"bone_LeftUpperArm",   FFBoneLeftUpperArm,  3},
+        {"bone_RightArm",       FFBoneRightUpperArm, 3},
+        {"bone_RightUpperArm",  FFBoneRightUpperArm, 3},
+        {"bone_LeftForeArm",    FFBoneLeftForeArm,   3},
+        {"bone_LeftLowerArm",   FFBoneLeftForeArm,   3},
+        {"bone_RightForeArm",   FFBoneRightForeArm,  3},
+        {"bone_RightLowerArm",  FFBoneRightForeArm,  3},
+        {"bone_LeftHand",       FFBoneLeftHand,      3},
+        {"bone_RightHand",      FFBoneRightHand,     3},
+        {"bone_LeftLegUpper",   FFBoneLeftThigh,     3},
+        {"bone_LeftThigh",      FFBoneLeftThigh,     3},
+        {"bone_LeftUpperLeg",   FFBoneLeftThigh,     3},
+        {"bone_RightLegUpper",  FFBoneRightThigh,    3},
+        {"bone_RightThigh",     FFBoneRightThigh,    3},
+        {"bone_RightUpperLeg",  FFBoneRightThigh,    3},
+        {"bone_LeftLegLower",   FFBoneLeftKnee,      3},
+        {"bone_LeftKnee",       FFBoneLeftKnee,      3},
+        {"bone_LeftCalf",       FFBoneLeftKnee,      3},
+        {"bone_LeftShin",       FFBoneLeftKnee,      3},
+        {"bone_RightLegLower",  FFBoneRightKnee,     3},
+        {"bone_RightKnee",      FFBoneRightKnee,     3},
+        {"bone_RightCalf",      FFBoneRightKnee,     3},
+        {"bone_RightShin",      FFBoneRightKnee,     3},
+        {"bone_LeftAnkle",      FFBoneLeftFoot,      3},
+        {"bone_LeftFoot",       FFBoneLeftFoot,      2},
+        {"bone_LeftToe",        FFBoneLeftFoot,      1},
+        {"bone_RightAnkle",     FFBoneRightFoot,     3},
+        {"bone_RightFoot",      FFBoneRightFoot,     2},
+        {"bone_RightToe",       FFBoneRightFoot,     1},
+        {"bone_Root",           FFBoneRoot,          3},
+        {"Root",                FFBoneRoot,          2},
+    };
+
+    for (size_t i = 0; i < sizeof(kExactMap) / sizeof(kExactMap[0]); ++i) {
+        if (strcmp(name, kExactMap[i].key) == 0) {
+            FFBoneSlot sl = kExactMap[i].slot;
+            if (kExactMap[i].pri >= ioPriMask[sl]) {
+                outNodes[sl] = nodePtr;
+                ioPriMask[sl] = kExactMap[i].pri;
+            }
+            if (strcmp(name, "bone_Spine1") == 0) {
+                if (1 >= ioPriMask[FFBoneLeftShoulder]) {
+                    outNodes[FFBoneLeftShoulder] = nodePtr;
+                    ioPriMask[FFBoneLeftShoulder] = 1;
+                }
+                if (1 >= ioPriMask[FFBoneRightShoulder]) {
+                    outNodes[FFBoneRightShoulder] = nodePtr;
+                    ioPriMask[FFBoneRightShoulder] = 1;
+                }
+            }
+            return;
+        }
+    }
+
+    // Fallback for Bip01-named rigs or variant avatar prefabs
+    if (strstr(name, "Bip01") != NULL) {
+        static const struct { const char *sub; FFBoneSlot slot; } kBipMap[] = {
+            {"Head",       FFBoneHead},
+            {"Neck",       FFBoneNeck},
+            {"Spine1",     FFBoneLeftShoulder},
+            {"Spine",      FFBoneSpine},
+            {"Pelvis",     FFBoneHips},
+            {"L Clavicle", FFBoneLeftShoulder},
+            {"R Clavicle", FFBoneRightShoulder},
+            {"L UpperArm", FFBoneLeftUpperArm},
+            {"R UpperArm", FFBoneRightUpperArm},
+            {"L Forearm",  FFBoneLeftForeArm},
+            {"R Forearm",  FFBoneRightForeArm},
+            {"L Hand",     FFBoneLeftHand},
+            {"R Hand",     FFBoneRightHand},
+            {"L Thigh",    FFBoneLeftThigh},
+            {"R Thigh",    FFBoneRightThigh},
+            {"L Calf",     FFBoneLeftKnee},
+            {"R Calf",     FFBoneRightKnee},
+            {"L Foot",     FFBoneLeftFoot},
+            {"R Foot",     FFBoneRightFoot},
+        };
+        for (size_t i = 0; i < sizeof(kBipMap) / sizeof(kBipMap[0]); ++i) {
+            if (strstr(name, kBipMap[i].sub) != NULL) {
+                FFBoneSlot sl = kBipMap[i].slot;
+                if (2 > ioPriMask[sl]) {
+                    outNodes[sl] = nodePtr;
+                    ioPriMask[sl] = 2;
+                }
+                if (strcmp(kBipMap[i].sub, "Spine1") == 0) {
+                    if (1 > ioPriMask[FFBoneSpine]) {
+                        outNodes[FFBoneSpine] = nodePtr;
+                        ioPriMask[FFBoneSpine] = 1;
+                    }
+                    if (1 > ioPriMask[FFBoneRightShoulder]) {
+                        outNodes[FFBoneRightShoulder] = nodePtr;
+                        ioPriMask[FFBoneRightShoulder] = 1;
+                    }
+                }
+                return;
+            }
+        }
+    }
+}
+
+static void FFGetPlayerBoneDictNodes(uint64_t playerPtr,
+                                     pid_t gamePID,
+                                     const FFGameOffsets *off,
+                                     uint64_t outNodes[FFBoneCount]) {
+    memset(outNodes, 0, sizeof(uint64_t) * FFBoneCount);
+    if (!FFIsUserPtr(playerPtr) || !off || !off->playerBoneResolverOffset || !off->boneResolverDictOffset) return;
+
+    uint64_t resolver = FFProcReadU64(playerPtr + off->playerBoneResolverOffset);
+    if (!FFIsUserPtr(resolver)) return;
+    uint64_t dict = FFProcReadU64(resolver + off->boneResolverDictOffset);
+    if (!FFIsUserPtr(dict)) return;
+
+    uint64_t entries = FFProcReadU64(dict + 0x18);
+    int32_t count = FFProcReadS32(dict + 0x20);
+    if (!FFIsUserPtr(entries) || count <= 0 || count > 160) return;
+
+    typedef struct {
+        uint64_t playerPtr;
+        uint64_t resolverPtr;
+        uint64_t entriesPtr;
+        int32_t dictCount;
+        uint64_t nodes[FFBoneCount];
+    } FFBoneDictCacheEntry;
+    static uint32_t sBoneCacheResetGen = 0;
+    static pid_t sBoneCachePID = -1;
+    static FFBoneDictCacheEntry sBoneCache[64];
+    static int sBoneCacheNext = 0;
+
+    if (sBoneCacheResetGen != gSceneResetGen || sBoneCachePID != gamePID) {
+        sBoneCacheResetGen = gSceneResetGen;
+        sBoneCachePID = gamePID;
+        memset(sBoneCache, 0, sizeof(sBoneCache));
+        sBoneCacheNext = 0;
+    }
+
+    for (int i = 0; i < 64; ++i) {
+        if (sBoneCache[i].playerPtr == playerPtr &&
+            sBoneCache[i].resolverPtr == resolver &&
+            sBoneCache[i].entriesPtr == entries &&
+            sBoneCache[i].dictCount == count) {
+            memcpy(outNodes, sBoneCache[i].nodes, sizeof(uint64_t) * FFBoneCount);
+            return;
+        }
+    }
+
+    uint32_t arrLen = FFProcReadU32(entries + 0x18);
+    int32_t scanCount = ((uint32_t)count > arrLen) ? (int32_t)arrLen : count;
+    if (scanCount <= 0 || scanCount > 96) {
+        if (scanCount > 96) scanCount = 96;
+        else return;
+    }
+
+    uint8_t entryBuf[96 * 24] = {0};
+    if (!FFProcMemRead(entries + 0x20, entryBuf, (size_t)scanCount * 24ULL)) return;
+
+    uint32_t priMask[FFBoneCount] = {0};
+    for (int32_t i = 0; i < scanCount; ++i) {
+        const uint8_t *e = entryBuf + (size_t)i * 24ULL;
+        int32_t hashCode = *(const int32_t *)e;
+        if (hashCode < 0) continue;
+        uint64_t keyStr = *(const uint64_t *)(e + 0x08);
+        uint64_t nodeVal = *(const uint64_t *)(e + 0x10);
+        if (!FFIsUserPtr(keyStr) || !FFIsUserPtr(nodeVal)) continue;
+
+        struct {
+            int32_t len;
+            uint16_t ch[40];
+        } strHdr = {0};
+        if (!FFProcMemRead(keyStr + 0x10, &strHdr, sizeof(strHdr))) continue;
+        if (strHdr.len <= 0 || strHdr.len >= 40) continue;
+
+        char ascii[40];
+        int32_t n = strHdr.len;
+        for (int32_t c = 0; c < n; ++c) {
+            uint16_t u = strHdr.ch[c];
+            ascii[c] = (u < 0x80) ? (char)u : '?';
+        }
+        ascii[n] = '\0';
+        FFApplyBoneDictName(ascii, nodeVal, outNodes, priMask);
+    }
+
+    FFBoneDictCacheEntry *slot = NULL;
+    for (int i = 0; i < 64; ++i) {
+        if (sBoneCache[i].playerPtr == playerPtr) { slot = &sBoneCache[i]; break; }
+    }
+    if (!slot) slot = &sBoneCache[(sBoneCacheNext++) & 63];
+    slot->playerPtr = playerPtr;
+    slot->resolverPtr = resolver;
+    slot->entriesPtr = entries;
+    slot->dictCount = count;
+    memcpy(slot->nodes, outNodes, sizeof(uint64_t) * FFBoneCount);
+}
+
+static BOOL FFReadPlayerBonePos(uint64_t playerPtr,
+                                const FFGameOffsets *off,
+                                const uint64_t *dictNodes,
+                                FFBoneSlot slot,
+                                FFVec3 *outPos) {
+    if (!FFIsUserPtr(playerPtr) || !off || slot >= FFBoneCount) return NO;
+    uint32_t boff = off->boneOffsets[slot];
+    if (boff) {
+        uint64_t node = FFProcReadU64(playerPtr + boff);
+        if (FFReadTransformWorldPos(node, off, outPos)) return YES;
+    }
+    uint32_t eoff = off->eagerBoneOffsets[slot];
+    if (eoff && eoff != boff) {
+        uint64_t enode = FFProcReadU64(playerPtr + eoff);
+        if (FFReadTransformWorldPos(enode, off, outPos)) return YES;
+    }
+    if (dictNodes && FFIsUserPtr(dictNodes[slot])) {
+        if (FFReadTransformWorldPos(dictNodes[slot], off, outPos)) return YES;
+    }
+    return NO;
+}
+
 #pragma mark - Main Frame Reader
 
 BOOL FFSceneReadFrame(const FFTargetProcessInfo *procInfo,
@@ -1543,22 +1782,12 @@ BOOL FFSceneReadFrame(const FFTargetProcessInfo *procInfo,
         char name[64];
     } FFPendingPlayer3D;
 
-    static pid_t sAimLockPID = -1;
-    static uint32_t sAimLockResetGen = 0;
-    static uint64_t sLockedTargetPtr = 0;
-    if (sAimLockPID != procInfo->pid || sAimLockResetGen != gSceneResetGen || !settings || !settings->aimEnabled) {
-        sAimLockPID = procInfo->pid;
-        sAimLockResetGen = gSceneResetGen;
-        sLockedTargetPtr = 0;
-    }
-
     FFPendingPlayer3D pending[FF_MAX_PLAYERS];
     int pendingCount = 0;
     int totalEnemies = 0;
     BOOL hasAimCandidate = NO;
     float baseFovRadius = (settings && settings->aimFovRadius >= 40.0f) ? settings->aimFovRadius : 110.0f;
     float bestAimScore = 1e9f;
-    uint64_t bestAimPlayer = 0;
     FFVec3 bestAimWorld = {0};
     CGPoint screenCenter = CGPointMake(screenPts.width * 0.5, screenPts.height * 0.5);
     int32_t aimBoneMode = settings ? settings->aimBone : 0;
@@ -1609,11 +1838,10 @@ BOOL FFSceneReadFrame(const FFTargetProcessInfo *procInfo,
             if (curHP > maxHP && maxHP < 500) maxHP = curHP;
         }
 
-        // Read root & head world positions (`bone_Head` +0xa98 / fallback `GetHeadTF` +0x720)
+        // Read root & head world positions (`bone_Head` +0xa98 / eager +0x720)
         FFVec3 rootWorld = {0}, headWorld = {0};
-        BOOL hasRoot = FFReadTransformWorldPos(FFProcReadU64(p + off->boneOffsets[FFBoneRoot]), off, &rootWorld);
-        uint64_t headNode = FFProcReadU64(p + off->boneOffsets[FFBoneHead]);
-        BOOL hasHead = FFReadTransformWorldPos(headNode, off, &headWorld);
+        BOOL hasRoot = FFReadPlayerBonePos(p, off, NULL, FFBoneRoot, &rootWorld);
+        BOOL hasHead = FFReadPlayerBonePos(p, off, NULL, FFBoneHead, &headWorld);
         if (!hasHead && off->playerHeadTFOffset) {
             hasHead = FFReadTransformWorldPos(FFProcReadU64(p + off->playerHeadTFOffset), off, &headWorld);
         }
@@ -1626,6 +1854,12 @@ BOOL FFSceneReadFrame(const FFTargetProcessInfo *procInfo,
 
         float dist = FFV3Dist(camPos, rootWorld);
         if (dist > espMaxDist) continue;
+
+        uint64_t dictNodes[FFBoneCount] = {0};
+        BOOL needDictBones = (settings && (settings->showSkeleton || (settings->aimEnabled && settings->aimBone > 0)));
+        if (needDictBones) {
+            FFGetPlayerBoneDictNodes(p, procInfo->pid, off, dictNodes);
+        }
 
         // Bot identification via Player +0x518 (IsClientBot), +0x519 (IsSamoAI), +0xb9a (IsHangUpBotAgent), & NPC subclasses
         uint64_t pKlass = FFProcReadU64(p);
@@ -1653,14 +1887,16 @@ BOOL FFSceneReadFrame(const FFTargetProcessInfo *procInfo,
             FFVec3 aimPos = {headWorld.x, headWorld.y + 0.055f, headWorld.z};
             if (aimBoneMode == 1) {
                 FFVec3 neckPos = {0};
-                if (FFReadTransformWorldPos(FFProcReadU64(p + off->boneOffsets[FFBoneNeck]), off, &neckPos)) {
+                if (FFReadPlayerBonePos(p, off, dictNodes, FFBoneNeck, &neckPos)) {
                     aimPos = neckPos;
                 } else {
                     aimPos = (FFVec3){headWorld.x, headWorld.y - 0.12f, headWorld.z};
                 }
             } else if (aimBoneMode == 2) {
                 FFVec3 bellyPos = {0};
-                if (FFReadTransformWorldPos(FFProcReadU64(p + off->boneOffsets[FFBoneSpine]), off, &bellyPos)) {
+                if (FFReadPlayerBonePos(p, off, dictNodes, FFBoneSpine, &bellyPos)) {
+                    aimPos = bellyPos;
+                } else if (FFReadPlayerBonePos(p, off, dictNodes, FFBoneLeftShoulder, &bellyPos)) {
                     aimPos = bellyPos;
                 } else {
                     aimPos = (FFVec3){rootWorld.x, rootWorld.y + 1.05f, rootWorld.z};
@@ -1681,15 +1917,10 @@ BOOL FFSceneReadFrame(const FFTargetProcessInfo *procInfo,
                 float dx = (float)(aimScreen.x - screenCenter.x);
                 float dy = (float)(aimScreen.y - screenCenter.y);
                 float d2d = sqrtf(dx * dx + dy * dy);
-                float maxAllowed = (p == sLockedTargetPtr) ? (baseFovRadius * 1.15f) : baseFovRadius;
-                if (d2d <= maxAllowed) {
-                    float score = (p == sLockedTargetPtr) ? (d2d * 0.72f) : d2d;
-                    if (score < bestAimScore) {
-                        bestAimScore = score;
-                        bestAimWorld = aimPos;
-                        bestAimPlayer = p;
-                        hasAimCandidate = YES;
-                    }
+                if (d2d <= baseFovRadius && d2d < bestAimScore) {
+                    bestAimScore = d2d;
+                    bestAimWorld = aimPos;
+                    hasAimCandidate = YES;
                 }
             }
         }
@@ -1717,10 +1948,8 @@ BOOL FFSceneReadFrame(const FFTargetProcessInfo *procInfo,
 
         if (settings && settings->showSkeleton) {
             for (NSUInteger b = 0; b < FFBoneRoot; ++b) {
-                uint32_t boff = off->boneOffsets[b];
-                if (!boff) continue;
                 FFVec3 bpos = {0};
-                if (!FFReadTransformWorldPos(FFProcReadU64(p + boff), off, &bpos)) continue;
+                if (!FFReadPlayerBonePos(p, off, dictNodes, (FFBoneSlot)b, &bpos)) continue;
                 item.boneValid[b] = YES;
                 item.bonesWorld[b] = bpos;
                 BOOL occluded = !rendererVisible;
@@ -1749,14 +1978,11 @@ BOOL FFSceneReadFrame(const FFTargetProcessInfo *procInfo,
             default: shouldAim = (isFiring || isSighting); break; // Fire + Scope (default)
         }
         if (shouldAim) {
-            sLockedTargetPtr = bestAimPlayer;
             outScene->aimLocked = FFWriteAimFocusTarget(localPlayer, off, bestAimWorld);
         } else {
-            sLockedTargetPtr = 0;
             FFClearAimFocusTarget(localPlayer, off);
         }
     } else {
-        sLockedTargetPtr = 0;
         FFClearAimFocusTarget(localPlayer, off);
     }
 

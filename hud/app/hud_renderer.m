@@ -129,8 +129,12 @@ static void HUDDrawOutlinedText(CGContextRef ctx,
 
         CGContextSaveGState(ctx);
         CGContextSetTextMatrix(ctx, CGAffineTransformMakeScale(1.0, -1.0));
-        CGContextSetTextPosition(ctx, textX + 0.9, baselineY + 0.9);
-        CTLineDraw(shLine, ctx);
+        const CGFloat ox[5] = {-0.85, 0.85, 0.0, 0.0, 0.75};
+        const CGFloat oy[5] = {0.0, 0.0, -0.85, 0.85, 1.0};
+        for (int k = 0; k < 5; ++k) {
+            CGContextSetTextPosition(ctx, textX + ox[k], baselineY + oy[k]);
+            CTLineDraw(shLine, ctx);
+        }
         CGContextSetTextPosition(ctx, textX, baselineY);
         CTLineDraw(fgLine, ctx);
         CGContextRestoreGState(ctx);
@@ -427,28 +431,19 @@ void HUDRendererRenderScene(HUDRenderTargetBuffer *buf,
     }
 
     typedef struct {
-        FFBoneSlot a;
-        FFBoneSlot b;
-    } HUDBoneSegment;
+        FFBoneSlot slots[6];
+        size_t count;
+    } HUDBoneChain;
 
-    static const HUDBoneSegment kBoneSegments[] = {
-        {FFBoneHead, FFBoneNeck},
-        {FFBoneNeck, FFBoneSpine},
-        {FFBoneSpine, FFBoneHips},
-        {FFBoneNeck, FFBoneLeftShoulder},
-        {FFBoneLeftShoulder, FFBoneLeftUpperArm},
-        {FFBoneLeftUpperArm, FFBoneLeftForeArm},
-        {FFBoneLeftForeArm, FFBoneLeftHand},
-        {FFBoneNeck, FFBoneRightShoulder},
-        {FFBoneRightShoulder, FFBoneRightUpperArm},
-        {FFBoneRightUpperArm, FFBoneRightForeArm},
-        {FFBoneRightForeArm, FFBoneRightHand},
-        {FFBoneHips, FFBoneLeftThigh},
-        {FFBoneLeftThigh, FFBoneLeftFoot},
-        {FFBoneHips, FFBoneRightThigh},
-        {FFBoneRightThigh, FFBoneRightFoot},
+    // Continuous anatomical bone chains: missing intermediate joints bridge cleanly in straight lines
+    static const HUDBoneChain kBoneChains[] = {
+        {{FFBoneHead, FFBoneNeck, FFBoneSpine, FFBoneHips}, 4},
+        {{FFBoneNeck, FFBoneLeftShoulder, FFBoneLeftUpperArm, FFBoneLeftForeArm, FFBoneLeftHand}, 5},
+        {{FFBoneNeck, FFBoneRightShoulder, FFBoneRightUpperArm, FFBoneRightForeArm, FFBoneRightHand}, 5},
+        {{FFBoneHips, FFBoneLeftThigh, FFBoneLeftKnee, FFBoneLeftFoot}, 4},
+        {{FFBoneHips, FFBoneRightThigh, FFBoneRightKnee, FFBoneRightFoot}, 4},
     };
-    static const size_t kBoneSegmentCount = sizeof(kBoneSegments) / sizeof(kBoneSegments[0]);
+    static const size_t kBoneChainCount = sizeof(kBoneChains) / sizeof(kBoneChains[0]);
 
     CGMutablePathRef tracerShadowPath = CGPathCreateMutable();
     CGMutablePathRef tracerWhitePath  = CGPathCreateMutable();
@@ -541,36 +536,24 @@ void HUDRendererRenderScene(HUDRenderTargetBuffer *buf,
             }
         }
 
-        // 4. Skeleton segments (batched into white vs red paths)
+        // 4. Skeleton straight bone lines only (zero joint/head shapes, bridged across missing slots)
         if (settings->showSkeleton) {
-            for (size_t s = 0; s < kBoneSegmentCount; ++s) {
-                FFBoneSlot aIdx = kBoneSegments[s].a;
-                FFBoneSlot bIdx = kBoneSegments[s].b;
-                const FFBonePoint *ba = &p->bones[aIdx];
-                const FFBonePoint *bb = &p->bones[bIdx];
-
-                if ((aIdx == FFBoneLeftShoulder || aIdx == FFBoneRightShoulder) && !ba->valid) continue;
-                if ((bIdx == FFBoneLeftShoulder || bIdx == FFBoneRightShoulder) && !bb->valid) {
-                    FFBoneSlot armIdx = (bIdx == FFBoneLeftShoulder) ? FFBoneLeftUpperArm : FFBoneRightUpperArm;
-                    bb = &p->bones[armIdx];
+            for (size_t c = 0; c < kBoneChainCount; ++c) {
+                const HUDBoneChain *chain = &kBoneChains[c];
+                const FFBonePoint *prevPt = NULL;
+                for (size_t k = 0; k < chain->count; ++k) {
+                    const FFBonePoint *curPt = &p->bones[chain->slots[k]];
+                    if (!curPt->valid || !HUDIsPointPlausible(curPt->screenPos)) continue;
+                    if (prevPt) {
+                        BOOL segOccluded = (prevPt->occluded || curPt->occluded);
+                        CGMutablePathRef targetPath = segOccluded ? skelRedPath : skelWhitePath;
+                        CGPathMoveToPoint(skelShadowPath, NULL, prevPt->screenPos.x, prevPt->screenPos.y);
+                        CGPathAddLineToPoint(skelShadowPath, NULL, curPt->screenPos.x, curPt->screenPos.y);
+                        CGPathMoveToPoint(targetPath, NULL, prevPt->screenPos.x, prevPt->screenPos.y);
+                        CGPathAddLineToPoint(targetPath, NULL, curPt->screenPos.x, curPt->screenPos.y);
+                    }
+                    prevPt = curPt;
                 }
-                if (!ba->valid || !bb->valid ||
-                    !HUDIsPointPlausible(ba->screenPos) || !HUDIsPointPlausible(bb->screenPos)) continue;
-
-                BOOL segOccluded = (ba->occluded || bb->occluded);
-                CGMutablePathRef targetPath = segOccluded ? skelRedPath : skelWhitePath;
-                CGPathMoveToPoint(skelShadowPath, NULL, ba->screenPos.x, ba->screenPos.y);
-                CGPathAddLineToPoint(skelShadowPath, NULL, bb->screenPos.x, bb->screenPos.y);
-                CGPathMoveToPoint(targetPath, NULL, ba->screenPos.x, ba->screenPos.y);
-                CGPathAddLineToPoint(targetPath, NULL, bb->screenPos.x, bb->screenPos.y);
-            }
-
-            if (p->bones[FFBoneHead].valid && HUDIsPointPlausible(p->bones[FFBoneHead].screenPos)) {
-                CGFloat headR = fmax(2.6, fmin(9.5, CGRectGetHeight(box) * 0.085));
-                CGPoint hp = p->bones[FFBoneHead].screenPos;
-                CGRect hr = CGRectMake(hp.x - headR, hp.y - headR, headR * 2.0, headR * 2.0);
-                CGPathAddEllipseInRect(skelShadowPath, NULL, hr);
-                CGPathAddEllipseInRect(p->bones[FFBoneHead].occluded ? skelRedPath : skelWhitePath, NULL, hr);
             }
         }
 
@@ -580,24 +563,24 @@ void HUDRendererRenderScene(HUDRenderTargetBuffer *buf,
                 ? [NSString stringWithUTF8String:p->name]
                 : @"Player";
             if (!nameStr || nameStr.length == 0) nameStr = @"Player";
-            HUDDrawRoundedPillText(ctx,
-                                   nameStr,
-                                   CGPointMake(CGRectGetMidX(box), CGRectGetMinY(box) - 10.0),
-                                   10.5,
-                                   cache->colWhite,
-                                   buf,
-                                   uiOrientation);
+            HUDDrawOutlinedText(ctx,
+                                nameStr,
+                                CGPointMake(CGRectGetMidX(box), CGRectGetMinY(box) - 8.5),
+                                11.0,
+                                cache->colWhite,
+                                buf,
+                                uiOrientation);
         }
 
         if (settings->showDistance) {
             NSString *distStr = [NSString stringWithFormat:@"%.0fm", p->distanceMeters];
-            HUDDrawRoundedPillText(ctx,
-                                   distStr,
-                                   CGPointMake(CGRectGetMidX(box), CGRectGetMaxY(box) + 10.0),
-                                   10.0,
-                                   cache->colIceDist,
-                                   buf,
-                                   uiOrientation);
+            HUDDrawOutlinedText(ctx,
+                                distStr,
+                                CGPointMake(CGRectGetMidX(box), CGRectGetMaxY(box) + 8.5),
+                                10.0,
+                                cache->colIceDist,
+                                buf,
+                                uiOrientation);
         }
     }
 

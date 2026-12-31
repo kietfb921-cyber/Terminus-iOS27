@@ -21,6 +21,8 @@ typedef enum : NSUInteger {
     FFBoneRightThigh,
     FFBoneLeftFoot,
     FFBoneRightFoot,
+    FFBoneLeftKnee,
+    FFBoneRightKnee,
     FFBoneRoot,
     FFBoneCount
 } FFBoneSlot;
@@ -149,7 +151,12 @@ typedef struct {
 
     // Skeleton Bone Transform / TransformNode field offsets on Player
     uint32_t boneOffsets[FFBoneCount];
+    uint32_t eagerBoneOffsets[FFBoneCount];
     BOOL boneIsRawTransform[FFBoneCount];
+
+    // JOACEPLLDFP bone resolver dictionary on Player (+0x16b8 -> +0x10 Dict<string, ADMNGLOGIDL>)
+    uint32_t playerBoneResolverOffset;          // +0x16b8
+    uint32_t boneResolverDictOffset;            // +0x10
 
     // IceWall (Gloo Wall) offsets
     uint32_t iceWallLevelIceWallOffset;         // +0x90
