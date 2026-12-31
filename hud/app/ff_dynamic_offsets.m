@@ -417,12 +417,45 @@ static int FFExtractMethodFloatOffsets(uint64_t fnAddr, uint32_t *outOffs, int m
     (void)FFProcMemRead(fnAddr + 160 * sizeof(uint32_t), insns + 160, 80 * sizeof(uint32_t));
 
     int count = 0;
+    int maxBranchIdx = 0;
     uint32_t thisMask = (1U << 0); // x0 = this
     uint32_t regBaseOff[32] = {0};
     for (int i = 0; i < 240 && count < maxOut; ++i) {
         uint32_t ins = insns[i];
-        if (ins == 0 || ins == 0xd65f03c0U) {
-            if (i < 6 && count > 0) break;
+        if (ins == 0) {
+            if (i > maxBranchIdx) break;
+            continue;
+        }
+        // ret: stop once past all observed intra-function forward branch targets
+        if (ins == 0xd65f03c0U) {
+            if (i >= maxBranchIdx) break;
+            continue;
+        }
+        // Stop if we entered another function's stack prologue after our branches finished
+        if (i >= 4 && i > maxBranchIdx &&
+            ((ins & 0xff8003ffU) == 0xd10003ffU || (ins & 0xffc07fffU) == 0xa9807bfdU)) {
+            break;
+        }
+        // Track forward intra-function branches so early-return IFix/null guards don't truncate scan
+        if ((ins & 0xfc000000U) == 0x14000000U) {
+            int32_t imm26 = (int32_t)(ins & 0x03ffffffU);
+            if (imm26 & 0x02000000) imm26 -= 0x04000000;
+            int tgt = i + imm26;
+            if (imm26 > 0 && tgt < 240 && tgt > maxBranchIdx) maxBranchIdx = tgt;
+            continue;
+        }
+        if ((ins & 0xff000010U) == 0x54000000U || (ins & 0x7e000000U) == 0x34000000U) {
+            int32_t imm19 = (int32_t)((ins >> 5) & 0x7ffffU);
+            if (imm19 & 0x40000) imm19 -= 0x80000;
+            int tgt = i + imm19;
+            if (imm19 > 0 && tgt < 240 && tgt > maxBranchIdx) maxBranchIdx = tgt;
+            continue;
+        }
+        if ((ins & 0x7e000000U) == 0x36000000U) {
+            int32_t imm14 = (int32_t)((ins >> 5) & 0x3fffU);
+            if (imm14 & 0x2000) imm14 -= 0x4000;
+            int tgt = i + imm14;
+            if (imm14 > 0 && tgt < 240 && tgt > maxBranchIdx) maxBranchIdx = tgt;
             continue;
         }
         // mov xD, xM (ORR xD, xzr, xM => 0xaa0003e0)
@@ -433,7 +466,7 @@ static int FFExtractMethodFloatOffsets(uint64_t fnAddr, uint32_t *outOffs, int m
                 if (rm < 31 && (thisMask & (1U << rm))) {
                     thisMask |= (1U << rd);
                     regBaseOff[rd] = regBaseOff[rm];
-                } else if (rd != 0) {
+                } else {
                     thisMask &= ~(1U << rd);
                     regBaseOff[rd] = 0;
                 }
@@ -463,25 +496,38 @@ static int FFExtractMethodFloatOffsets(uint64_t fnAddr, uint32_t *outOffs, int m
             for (int r = 0; r <= 18; ++r) regBaseOff[r] = 0;
             continue;
         }
+        // adrp/adr or movn/movz/movk overwrite rd
+        if ((ins & 0x1f000000U) == 0x10000000U || (ins & 0x1f800000U) == 0x12800000U) {
+            uint32_t rd = ins & 0x1fU;
+            if (rd < 31) {
+                thisMask &= ~(1U << rd);
+                regBaseOff[rd] = 0;
+            }
+            continue;
+        }
         // ldr/str sN, [xBase, #imm12*4]
         if ((ins & 0xffc00000U) == 0xbd400000U || (ins & 0xffc00000U) == 0xbd000000U) {
             uint32_t rn = (ins >> 5) & 0x1fU;
-            if (rn < 31 && ((thisMask & (1U << rn)) || rn == 19 || (i < 6 && rn == 0))) {
+            if (rn < 31 && ((thisMask & (1U << rn)) || (i < 6 && rn == 0))) {
                 uint32_t off = regBaseOff[rn] + ((ins >> 10) & 0xfffU) * 4U;
-                FFAddUniqueU32Local(outOffs, &count, maxOut, off);
+                if (off >= 0x10 && off < 0x4000) {
+                    FFAddUniqueU32Local(outOffs, &count, maxOut, off);
+                }
             }
             continue;
         }
         // ldp/stp sA, sB, [xBase, #simm7*4] (opc=00, V=1)
         if ((ins & 0xfe400000U) == 0x2d400000U || (ins & 0xfe400000U) == 0x2d000000U) {
             uint32_t rn = (ins >> 5) & 0x1fU;
-            if (rn < 31 && ((thisMask & (1U << rn)) || rn == 19)) {
+            if (rn < 31 && (thisMask & (1U << rn))) {
                 int32_t imm7 = (int32_t)((ins >> 15) & 0x7fU);
                 if (imm7 & 0x40) imm7 -= 0x80;
                 if (imm7 >= 0) {
                     uint32_t off = regBaseOff[rn] + (uint32_t)imm7 * 4U;
-                    FFAddUniqueU32Local(outOffs, &count, maxOut, off);
-                    FFAddUniqueU32Local(outOffs, &count, maxOut, off + 4U);
+                    if (off >= 0x10 && off < 0x4000) {
+                        FFAddUniqueU32Local(outOffs, &count, maxOut, off);
+                        FFAddUniqueU32Local(outOffs, &count, maxOut, off + 4U);
+                    }
                 }
             }
             continue;
@@ -489,7 +535,7 @@ static int FFExtractMethodFloatOffsets(uint64_t fnAddr, uint32_t *outOffs, int m
         // ldur/stur sN, [xBase, #simm9]
         if ((ins & 0xffe00c00U) == 0xbc400000U || (ins & 0xffe00c00U) == 0xbc000000U) {
             uint32_t rn = (ins >> 5) & 0x1fU;
-            if (rn < 31 && ((thisMask & (1U << rn)) || rn == 19)) {
+            if (rn < 31 && (thisMask & (1U << rn))) {
                 int32_t simm9 = (int32_t)((ins >> 12) & 0x1ffU);
                 if (simm9 & 0x100) simm9 -= 0x200;
                 int64_t totalOff = (int64_t)regBaseOff[rn] + (int64_t)simm9;
@@ -497,6 +543,40 @@ static int FFExtractMethodFloatOffsets(uint64_t fnAddr, uint32_t *outOffs, int m
                     FFAddUniqueU32Local(outOffs, &count, maxOut, (uint32_t)totalOff);
                 }
             }
+            continue;
+        }
+        // ldr/str wN, [xBase, #imm12*4] (callers validate TType == R4; invalidate rt afterwards)
+        if ((ins & 0xffc00000U) == 0xb9400000U || (ins & 0xffc00000U) == 0xb9000000U) {
+            uint32_t rt = ins & 0x1fU;
+            uint32_t rn = (ins >> 5) & 0x1fU;
+            if (rn < 31 && (thisMask & (1U << rn))) {
+                uint32_t off = regBaseOff[rn] + ((ins >> 10) & 0xfffU) * 4U;
+                if (off >= 0x10 && off < 0x4000) {
+                    FFAddUniqueU32Local(outOffs, &count, maxOut, off);
+                }
+            }
+            if ((ins & 0xffc00000U) == 0xb9400000U && rt < 31) {
+                thisMask &= ~(1U << rt);
+                regBaseOff[rt] = 0;
+            }
+            continue;
+        }
+        // Any general-purpose load clobbers rt (and rt2 for ldp)
+        if ((ins & 0xffc00000U) == 0xf9400000U || (ins & 0xffc00000U) == 0xb9800000U ||
+            (ins & 0xffc00000U) == 0x39400000U || (ins & 0xffc00000U) == 0x79400000U ||
+            (ins & 0xffe00c00U) == 0xf8400000U || (ins & 0xffe00c00U) == 0xb8400000U) {
+            uint32_t rt = ins & 0x1fU;
+            if (rt < 31) {
+                thisMask &= ~(1U << rt);
+                regBaseOff[rt] = 0;
+            }
+            continue;
+        }
+        if ((ins & 0x7e400000U) == 0x28400000U) {
+            uint32_t rt = ins & 0x1fU;
+            uint32_t rt2 = (ins >> 10) & 0x1fU;
+            if (rt < 31) { thisMask &= ~(1U << rt); regBaseOff[rt] = 0; }
+            if (rt2 < 31) { thisMask &= ~(1U << rt2); regBaseOff[rt2] = 0; }
             continue;
         }
     }
@@ -530,16 +610,48 @@ static uint32_t FFExtractGetterFieldOffset(uint64_t fnAddr, BOOL isByte, BOOL ex
             uint32_t off = ((ins >> 10) & 0xfffU) * 4U;
             if (off >= 0x10 && off < 0x4000) return off;
         }
+        if (ins == 0xd65f03c0U) break;
     }
     uint32_t thisMask = (1U << 0);
+    int maxBranchIdx = 0;
     for (int i = 0; i < 160; ++i) {
         uint32_t ins = insns[i];
+        if (ins == 0 && i > maxBranchIdx) break;
+        if (ins == 0xd65f03c0U) {
+            if (i >= maxBranchIdx) break;
+            continue;
+        }
+        if (i >= 4 && i > maxBranchIdx &&
+            ((ins & 0xff8003ffU) == 0xd10003ffU || (ins & 0xffc07fffU) == 0xa9807bfdU)) {
+            break;
+        }
+        if ((ins & 0xfc000000U) == 0x14000000U) {
+            int32_t imm26 = (int32_t)(ins & 0x03ffffffU);
+            if (imm26 & 0x02000000) imm26 -= 0x04000000;
+            int tgt = i + imm26;
+            if (imm26 > 0 && tgt < 160 && tgt > maxBranchIdx) maxBranchIdx = tgt;
+            continue;
+        }
+        if ((ins & 0xff000010U) == 0x54000000U || (ins & 0x7e000000U) == 0x34000000U) {
+            int32_t imm19 = (int32_t)((ins >> 5) & 0x7ffffU);
+            if (imm19 & 0x40000) imm19 -= 0x80000;
+            int tgt = i + imm19;
+            if (imm19 > 0 && tgt < 160 && tgt > maxBranchIdx) maxBranchIdx = tgt;
+            continue;
+        }
+        if ((ins & 0x7e000000U) == 0x36000000U) {
+            int32_t imm14 = (int32_t)((ins >> 5) & 0x3fffU);
+            if (imm14 & 0x2000) imm14 -= 0x4000;
+            int tgt = i + imm14;
+            if (imm14 > 0 && tgt < 160 && tgt > maxBranchIdx) maxBranchIdx = tgt;
+            continue;
+        }
         if ((ins & 0xffe0ffe0U) == 0xaa0003e0U) {
             uint32_t rd = ins & 0x1fU;
             uint32_t rm = (ins >> 16) & 0x1fU;
             if (rd < 31) {
                 if (rm < 31 && (thisMask & (1U << rm))) thisMask |= (1U << rd);
-                else if (rd != 0) thisMask &= ~(1U << rd);
+                else thisMask &= ~(1U << rd);
             }
             continue;
         }
@@ -547,24 +659,39 @@ static uint32_t FFExtractGetterFieldOffset(uint64_t fnAddr, BOOL isByte, BOOL ex
             thisMask &= ~0x0007ffffU;
             continue;
         }
-        if (i < 12) continue;
+        if ((ins & 0x1f000000U) == 0x10000000U || (ins & 0x1f800000U) == 0x12800000U) {
+            uint32_t rd = ins & 0x1fU;
+            if (rd < 31) thisMask &= ~(1U << rd);
+            continue;
+        }
         uint32_t rn = (ins >> 5) & 0x1fU;
-        if (rn >= 31 || (!(thisMask & (1U << rn)) && rn != 19)) continue;
-        if (isByte) {
-            if ((ins & 0xffc00000U) == 0x39400000U) {
-                uint32_t off = (ins >> 10) & 0xfffU;
-                if (off >= 0x10 && off < 0x4000) return off;
+        if (rn < 31 && (thisMask & (1U << rn))) {
+            if (isByte) {
+                if ((ins & 0xffc00000U) == 0x39400000U) {
+                    uint32_t off = (ins >> 10) & 0xfffU;
+                    if (off >= 0x10 && off < 0x4000) return off;
+                }
+            } else if (expectPointer) {
+                if ((ins & 0xffc00000U) == 0xf9400000U) {
+                    uint32_t off = ((ins >> 10) & 0xfffU) * 8U;
+                    if (off >= 0x10 && off < 0x4000) return off;
+                }
+            } else {
+                if ((ins & 0xffc00000U) == 0xb9400000U) {
+                    uint32_t off = ((ins >> 10) & 0xfffU) * 4U;
+                    if (off >= 0x10 && off < 0x4000) return off;
+                }
             }
-        } else if (expectPointer) {
-            if ((ins & 0xffc00000U) == 0xf9400000U) {
-                uint32_t off = ((ins >> 10) & 0xfffU) * 8U;
-                if (off >= 0x10 && off < 0x4000) return off;
-            }
-        } else {
-            if ((ins & 0xffc00000U) == 0xb9400000U) {
-                uint32_t off = ((ins >> 10) & 0xfffU) * 4U;
-                if (off >= 0x10 && off < 0x4000) return off;
-            }
+        }
+        if ((ins & 0xffc00000U) == 0xf9400000U || (ins & 0xffc00000U) == 0xb9400000U ||
+            (ins & 0xffc00000U) == 0xb9800000U || (ins & 0xffc00000U) == 0x39400000U ||
+            (ins & 0xffc00000U) == 0x79400000U) {
+            uint32_t rt = ins & 0x1fU;
+            if (rt < 31) thisMask &= ~(1U << rt);
+        } else if ((ins & 0x7e400000U) == 0x28400000U) {
+            uint32_t rt = ins & 0x1fU, rt2 = (ins >> 10) & 0x1fU;
+            if (rt < 31) thisMask &= ~(1U << rt);
+            if (rt2 < 31) thisMask &= ~(1U << rt2);
         }
     }
     return 0;
@@ -1028,7 +1155,8 @@ static void FFScanMatchingR4MethodsAndFields(const FFIL2CPPContext *ctx,
                         uint32_t cands[8] = {0};
                         int nc = FFExtractMethodFloatOffsets(ptr, cands, 8);
                         for (int c = 0; c < nc; ++c) {
-                            if (FFIsTypeFieldWithTType(ctx, tid, cands[c], 0x0cU)) {
+                            if (FFIsTypeFieldWithTType(ctx, tid, cands[c], 0x0cU) ||
+                                (curTid != tid && FFIsTypeFieldWithTType(ctx, curTid, cands[c], 0x0cU))) {
                                 FFAddUniqueTuningOff(outOffs, ioCnt, cands[c]);
                             }
                         }
@@ -1138,7 +1266,7 @@ static NSString *FFCachePathForUUID(const uint8_t uuid[16]) {
     NSMutableString *hex = [NSMutableString stringWithCapacity:32];
     for (int i = 0; i < 16; ++i) [hex appendFormat:@"%02x", uuid[i]];
     NSString *docs = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents"];
-    return [docs stringByAppendingPathComponent:[NSString stringWithFormat:@"ff_offsets_v14_%@.plist", hex]];
+    return [docs stringByAppendingPathComponent:[NSString stringWithFormat:@"ff_offsets_v15_%@.plist", hex]];
 }
 
 static BOOL FFLoadCachedOffsets(const uint8_t uuid[16], FFGameOffsets *outOffsets) {
@@ -2063,15 +2191,15 @@ BOOL FFResolveDynamicOffsets(const FFTargetProcessInfo *procInfo,
                         FFAddUniqueTuningOff(outOffsets->attrScatterOffsets, &outOffsets->attrScatterCount, tmp[i]);
                     }
                 }
-                static const char *const kFiNeedles[] = {"fireinterval", "firerate", "shootspeed"};
-                static const char *const kScNeedles[] = {"scatter", "spread", "accuracy"};
-                static const char *const kRcNeedles[] = {"recoil"};
+                static const char *const kFiNeedles[] = {"fireinterval", "firerate", "shootspeed", "intervalscale", "firespeed"};
+                static const char *const kScNeedles[] = {"scatter", "spread", "accuracy", "deviation", "bloom"};
+                static const char *const kRcNeedles[] = {"recoil", "kick", "shake", "spring"};
                 static const char *const kExNeedles[] = {"recover", "reset", "threshold", "lowerbound", "upperbound", "maxscale"};
-                FFScanMatchingR4MethodsAndFields(&ctx, mr.ufBase, attrTid, kFiNeedles, 3, kExNeedles, 6,
+                FFScanMatchingR4MethodsAndFields(&ctx, mr.ufBase, attrTid, kFiNeedles, 5, kExNeedles, 6,
                                                  outOffsets->attrFireIntervalOffsets, &outOffsets->attrFireIntervalCount);
-                FFScanMatchingR4MethodsAndFields(&ctx, mr.ufBase, attrTid, kScNeedles, 3, kExNeedles, 6,
+                FFScanMatchingR4MethodsAndFields(&ctx, mr.ufBase, attrTid, kScNeedles, 5, kExNeedles, 6,
                                                  outOffsets->attrScatterOffsets, &outOffsets->attrScatterCount);
-                FFScanMatchingR4MethodsAndFields(&ctx, mr.ufBase, attrTid, kRcNeedles, 1, kExNeedles, 6,
+                FFScanMatchingR4MethodsAndFields(&ctx, mr.ufBase, attrTid, kRcNeedles, 4, kExNeedles, 6,
                                                  outOffsets->attrRecoilOffsets, &outOffsets->attrRecoilCount);
                 if (!outOffsets->attrFireIntervalScaleOffset && outOffsets->attrFireIntervalCount > 0) {
                     outOffsets->attrFireIntervalScaleOffset = outOffsets->attrFireIntervalOffsets[0];
@@ -2135,12 +2263,12 @@ BOOL FFResolveDynamicOffsets(const FFTargetProcessInfo *procInfo,
                                                  outOffsets->weaponRecoilOffsets, &outOffsets->weaponRecoilCount);
             }
             if (gunFeelTid != UINT32_MAX) {
-                static const char *const kGfRcNeedles[] = {"recoil", "kick", "shake", "climb", "pitch", "yaw"};
-                static const char *const kGfScNeedles[] = {"scatter", "spread", "accuracy", "bloom"};
-                static const char *const kGfExNeedles[] = {"recover", "reset", "speed", "time", "duration", "damp", "cool"};
-                FFScanMatchingR4MethodsAndFields(&ctx, mr.ufBase, gunFeelTid, kGfRcNeedles, 6, kGfExNeedles, 7,
+                static const char *const kGfRcNeedles[] = {"recoil", "kick", "shake", "climb", "pitch", "yaw", "spring", "punch", "cam"};
+                static const char *const kGfScNeedles[] = {"scatter", "spread", "accuracy", "bloom", "deviation"};
+                static const char *const kGfExNeedles[] = {"recover", "reset", "speed", "time", "duration", "damp", "cool", "limit", "threshold"};
+                FFScanMatchingR4MethodsAndFields(&ctx, mr.ufBase, gunFeelTid, kGfRcNeedles, 9, kGfExNeedles, 9,
                                                  outOffsets->gunFeelRecoilOffsets, &outOffsets->gunFeelRecoilCount);
-                FFScanMatchingR4MethodsAndFields(&ctx, mr.ufBase, gunFeelTid, kGfScNeedles, 4, kGfExNeedles, 7,
+                FFScanMatchingR4MethodsAndFields(&ctx, mr.ufBase, gunFeelTid, kGfScNeedles, 5, kGfExNeedles, 9,
                                                  outOffsets->gunFeelScatterOffsets, &outOffsets->gunFeelScatterCount);
             }
             if (mmekTid != UINT32_MAX) {
@@ -2155,13 +2283,17 @@ BOOL FFResolveDynamicOffsets(const FFTargetProcessInfo *procInfo,
                     if (fOrg != UINT32_MAX) outOffsets->mmekOriginOffset = fOrg;
                 }
             }
-            FFLog(logger, @"Dynamic Tunings: fi1=%#x fi2=%#x sc=%#x attr(%u/%u/%u) wpn(%u/%u/%u) gf(%u/%u) eAim=%#x",
+            FFLog(logger, @"Dynamic Tunings: fi1=%#x fi2=%#x sc=%#x attr(%u/%u/%u)[%#x,%#x] wpn(%u/%u/%u) gf(%u/%u)[%#x] fcam=%#x eAim=%#x",
                   outOffsets->attrFireIntervalScaleOffset,
                   outOffsets->attrFireIntervalScaleTwoOffset,
                   outOffsets->attrScatterRateOffset,
                   outOffsets->attrFireIntervalCount, outOffsets->attrScatterCount, outOffsets->attrRecoilCount,
+                  outOffsets->attrScatterCount > 0 ? outOffsets->attrScatterOffsets[0] : 0,
+                  outOffsets->attrRecoilCount > 0 ? outOffsets->attrRecoilOffsets[0] : 0,
                   outOffsets->weaponFireIntervalCount, outOffsets->weaponScatterCount, outOffsets->weaponRecoilCount,
                   outOffsets->gunFeelRecoilCount, outOffsets->gunFeelScatterCount,
+                  outOffsets->gunFeelRecoilCount > 0 ? outOffsets->gunFeelRecoilOffsets[0] : 0,
+                  outOffsets->playerFollowCamOffset,
                   outOffsets->playerEAimAssistOffset);
 
             struct { FFBoneSlot slot; const char *getter; } boneMap[] = {
