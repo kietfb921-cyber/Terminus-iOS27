@@ -667,16 +667,17 @@ BOOL FFProcMemAttachHandle(NSArray<NSString *> *names,
     return FFResolveTargetByNames(names, NULL, outInfo, outError);
 }
 
-static BOOL FFTranslateVAForTarget(const FFTargetProcessInfo *target,
-                                   uint64_t userVA,
-                                   uint64_t *outKernelVA) {
+static BOOL FFTranslateVAForTargetEx(const FFTargetProcessInfo *target,
+                                     uint64_t userVA,
+                                     BOOL bypassTLB,
+                                     uint64_t *outKernelVA) {
     if (!target || !target->pmapRootVA || !outKernelVA) return NO;
     if (userVA < 0x100000000ULL || userVA >= 0x0000800000000000ULL) return NO;
     uint64_t userPage = userVA & ~kFFPageMask;
     uint32_t slotIdx = (uint32_t)(((userPage >> 14) ^ (uint64_t)target->pid) & (FF_TLB_SIZE - 1));
     pthread_mutex_lock(&gFFMemLock);
     FFTLBEntry *e = &gMem.tlb[slotIdx];
-    if (e->gen == gMem.tlbGen && e->pid == target->pid && e->userPage == userPage) {
+    if (!bypassTLB && e->gen == gMem.tlbGen && e->pid == target->pid && e->userPage == userPage) {
         *outKernelVA = e->kernelPage + (userVA & kFFPageMask);
         pthread_mutex_unlock(&gFFMemLock);
         return YES;
@@ -685,17 +686,39 @@ static BOOL FFTranslateVAForTarget(const FFTargetProcessInfo *target,
     pthread_mutex_unlock(&gFFMemLock);
 
     uint64_t kaddr = 0;
-    if (!FFWalkPmap(target->pmapRootVA, userVA, &kaddr)) return NO;
+    if (!FFWalkPmap(target->pmapRootVA, userVA, &kaddr)) {
+        pthread_mutex_lock(&gFFMemLock);
+        e = &gMem.tlb[slotIdx];
+        if (e->pid == target->pid && e->userPage == userPage) {
+            e->gen = 0;
+        }
+        pthread_mutex_unlock(&gFFMemLock);
+        return NO;
+    }
 
+    uint64_t newKPage = kaddr & ~kFFPageMask;
     pthread_mutex_lock(&gFFMemLock);
     e = &gMem.tlb[slotIdx];
+    if (bypassTLB && e->gen == gMem.tlbGen && e->pid == target->pid &&
+        e->userPage == userPage && e->kernelPage != newKPage) {
+        // Physical page remapped while cached: invalidate all cached translations.
+        gMem.tlbGen++;
+        if (gMem.tlbGen == 0) gMem.tlbGen = 1;
+        genSnap = gMem.tlbGen;
+    }
     e->userPage = userPage;
-    e->kernelPage = kaddr & ~kFFPageMask;
+    e->kernelPage = newKPage;
     e->pid = target->pid;
     e->gen = genSnap;
     pthread_mutex_unlock(&gFFMemLock);
     *outKernelVA = kaddr;
     return YES;
+}
+
+static BOOL FFTranslateVAForTarget(const FFTargetProcessInfo *target,
+                                   uint64_t userVA,
+                                   uint64_t *outKernelVA) {
+    return FFTranslateVAForTargetEx(target, userVA, NO, outKernelVA);
 }
 
 BOOL FFProcMemTranslateVA(uint64_t userVA, uint64_t *outKernelVA) {
@@ -741,7 +764,7 @@ BOOL FFProcMemWriteForTarget(const FFTargetProcessInfo *target, uint64_t userVA,
     size_t remaining = size;
     while (remaining > 0) {
         uint64_t kva = 0;
-        if (!FFTranslateVAForTarget(target, cursor, &kva)) return NO;
+        if (!FFTranslateVAForTargetEx(target, cursor, YES, &kva)) return NO;
         size_t pageLeft = (size_t)(kFFPageSize - (cursor & kFFPageMask));
         size_t chunk = remaining < pageLeft ? remaining : pageLeft;
         if (krw_kwritebuf(kva, src, chunk) != KRWStatusOK) {
@@ -773,7 +796,7 @@ BOOL FFProcMemWriteNoReadbackForTarget(const FFTargetProcessInfo *target, uint64
     size_t remaining = size;
     while (remaining > 0) {
         uint64_t kva = 0;
-        if (!FFTranslateVAForTarget(target, cursor, &kva)) return NO;
+        if (!FFTranslateVAForTargetEx(target, cursor, YES, &kva)) return NO;
         size_t pageLeft = (size_t)(kFFPageSize - (cursor & kFFPageMask));
         size_t chunk = remaining < pageLeft ? remaining : pageLeft;
         size_t pos = 0;

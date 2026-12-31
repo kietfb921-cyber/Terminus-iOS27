@@ -188,9 +188,15 @@ typedef struct {
 
     // Weapon (LLKBKJNHFAO) / Trace (MMEKAHLMNPB) / GunFeel (COW.WeaponGunFeelProfileData)
     uint32_t weaponMmekOffset;                  // +0x80 (HFCAFDGAPDF / MMEKAHLMNPB*)
+    uint32_t weaponStateObjOffset;              // +0x90 (BOCJHNFAEKF / OFEEECJACGL*)
+    uint32_t weaponStateIsFiringOffset;         // +0x20 (bool live IsFiring inside OFEEECJACGL)
+    uint32_t weaponSubStatOffset;               // +0x848 (HLNFKKHFNOK on JKCDOBEMEAN / CBEPKAHGBFJ)
     uint32_t mmekAimInfoOffset;                 // +0x28 (JNHPMNJDKEN* IEFKFCPGDGH)
     uint32_t mmekOriginOffset;                  // +0x40 (Vector3 EDFNKLJIIHN)
     uint32_t weaponGunFeelOffset;               // +0x328 (COW.WeaponGunFeelProfileData*)
+    uint32_t playerRecoilTimer1Offset;          // +0x113c (float recoil kick timer 1 + Vector2 at +0x1140)
+    uint32_t playerRecoilTimer2Offset;          // +0x114c (float recoil kick timer 2 + Vector2 at +0x1150)
+    BOOL hasFullCombatTunings;                  // YES once attr/weapon speed+scatter+recoil resolved in-match
 
     uint32_t springPosMagOffset;                // +0x1c (NNBIBGIFEJP float)
     uint32_t springPosActiveOffset;             // +0x28 (NNBIBGIFEJP bool)

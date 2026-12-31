@@ -456,8 +456,8 @@ static void AstraRunGameTickAsync(void) {
         }
     }
 
-    // Periodically flush software TLB (~every 500ms) so COW/compressed->decompressed heap pages never stick stale.
-    if (gGameProc.pid > 1 && atomic_load(&gHasValidOffsets) && (nowMs - gLastTlbFlushMs) >= 500) {
+    // Periodically flush software TLB (~every 120ms) so COW/compressed->decompressed heap pages never stick stale.
+    if (gGameProc.pid > 1 && atomic_load(&gHasValidOffsets) && (nowMs - gLastTlbFlushMs) >= 120) {
         gLastTlbFlushMs = nowMs;
         FFProcMemFlushTLB();
     }
@@ -498,8 +498,41 @@ static void AstraRunGameTickAsync(void) {
                                       gGameOffsets.resolvedSourceSummary ?: @"Động"]);
                     }
                 }
-            } else if ((scene.totalEnemyCount == 0 && sMatchEnterMs > 0 && (nowMs - sMatchEnterMs) >= 3500) ||
-                       strcmp(scene.debugReason, "nocam") == 0) {
+            }
+            static pid_t sLastCombatPID = 0;
+            static uint64_t sLastCombatResolveMs = 0;
+            static int sCombatResolveAttempts = 0;
+            if (sLastCombatPID != gGameProc.pid) {
+                sLastCombatPID = gGameProc.pid;
+                sLastCombatResolveMs = 0;
+                sCombatResolveAttempts = 0;
+            }
+            if (gGameProc.globalMetadataAddr &&
+                !gGameOffsets.hasFullCombatTunings &&
+                scene.localPlayerPtr != 0 &&
+                sCombatResolveAttempts < 12 &&
+                (nowMs - sLastCombatResolveMs >= 2500)) {
+                sLastCombatResolveMs = nowMs;
+                ++sCombatResolveAttempts;
+                FFGameOffsets nextOff;
+                FFPopulateBaselineOffsets(&nextOff);
+                if (FFResolveDynamicOffsets(&gGameProc, &nextOff, ^(NSString *line) {
+                    AstraEmitLog(line);
+                }, NULL) && nextOff.valid && (nextOff.completeDynamic || nextOff.hasFullCombatTunings)) {
+                    gGameOffsets = nextOff;
+                    if (nextOff.completeDynamic) gHasCompleteDynamicOffsets = YES;
+                    if (nextOff.hasFullCombatTunings) {
+                        AstraEmitLog([NSString stringWithFormat:@"[Offsets] Giải mã xong Tunings trong trận (lần %d, %@)",
+                                      sCombatResolveAttempts,
+                                      gGameOffsets.resolvedSourceSummary ?: @"Động"]);
+                    }
+                }
+            }
+            if ((scene.totalEnemyCount == 0 && sMatchEnterMs > 0 && (nowMs - sMatchEnterMs) >= 3500) ||
+                strcmp(scene.debugReason, "nocam") == 0) {
+                if (strcmp(scene.debugReason, "nocam") == 0) {
+                    FFProcMemFlushTLB();
+                }
                 if (!atomic_exchange(&gDidAutoDumpZeroEnemies, true)) {
                     AstraEmitLog(@"[RAM-DUMP] AUTO #3 (Sau 3.5s trong trận, enemies=0):");
                     FFSceneDumpRAM(&gGameProc, &gGameOffsets, ^(NSString *line) {
@@ -558,6 +591,11 @@ static void AstraRunGameTickAsync(void) {
                 }
             }
         } else {
+            if (strcmp(scene.debugReason, "nocam") == 0 ||
+                strncmp(scene.debugReason, "bad", 3) == 0 ||
+                scene.rawPlayerCount == 0) {
+                FFProcMemFlushTLB();
+            }
             int32_t misses = atomic_load(&gMatchMissCount);
             if (misses < 1000) {
                 misses++;
@@ -745,8 +783,14 @@ static void AstraProcessOneTick(void) {
     if ((gLoopCounter % gameDiv) == 0 || !gGameQueue) {
         AstraEnsureQueues();
         if (!atomic_exchange(&gGameTickBusy, true)) {
+            extern void FFSilentAimPostRenderPulse(const FFGameOffsets *off, BOOL silentEnabled, BOOL aimEnabled);
+            FFHUDSettings pulseCfg = AstraCopySettingsSnapshot();
             dispatch_async(gGameQueue, ^{
                 AstraRunGameTickAsync();
+                if (atomic_load(&gRunning) && !atomic_load(&gPaused) &&
+                    pulseCfg.silentAimEnabled && !pulseCfg.aimEnabled) {
+                    FFSilentAimPostRenderPulse(&gGameOffsets, pulseCfg.silentAimEnabled, pulseCfg.aimEnabled);
+                }
                 atomic_store(&gGameTickBusy, false);
             });
         }
