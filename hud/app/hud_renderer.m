@@ -881,13 +881,13 @@ NSData *HUDRendererBuildDiagnosticTestPNG(HUDRenderTargetBuffer *buf,
     NSString *banner = extraLabel.length > 0
         ? [NSString stringWithFormat:@"PNG OVERLAY OK • %@", extraLabel]
         : @"PNG OVERLAY OK";
-    HUDDrawRoundedPillText(ctx,
-                           banner,
-                           CGPointMake(logicalW * 0.5, 62.0),
-                           12.5,
-                           cache->colCyan,
-                           buf,
-                           uiOrientation);
+    HUDDrawOutlinedText(ctx,
+                        banner,
+                        CGPointMake(logicalW * 0.5, 62.0),
+                        12.5,
+                        cache->colCyan,
+                        buf,
+                        uiOrientation);
 
     CGContextRestoreGState(ctx);
     buf->dirtyRectPt = CGRectMake(0.0, 0.0, buf->widthPt, buf->heightPt);
