@@ -196,6 +196,16 @@ typedef struct {
     uint32_t weaponGunFeelOffset;               // +0x328 (COW.WeaponGunFeelProfileData*)
     uint32_t playerRecoilTimer1Offset;          // +0x113c (float recoil kick timer 1 + Vector2 at +0x1140)
     uint32_t playerRecoilTimer2Offset;          // +0x114c (float recoil kick timer 2 + Vector2 at +0x1150)
+    // Saved combat getter/setter addresses for instant (<0.5ms) zero-metadata in-match probing
+    uint64_t fnAttrFireInterval1;
+    uint64_t fnAttrFireInterval1Set;
+    uint64_t fnAttrFireInterval2;
+    uint64_t fnAttrFireIntervalSkill;
+    uint64_t fnAttrScatterRate;
+    uint64_t fnWpnFireInterval1;                // LLKBKJNHFAO::LFPFBFJBDIP
+    uint64_t fnWpnFireInterval2;                // LLKBKJNHFAO::GMPHCAKHNFK
+    uint64_t fnWpnScatter;                      // LLKBKJNHFAO::KGLCPMPEILO
+    uint64_t fnWpnGunFeelGetter;                // LLKBKJNHFAO::LCIEDDAOEIC
     BOOL hasFullCombatTunings;                  // YES once attr/weapon speed+scatter+recoil resolved in-match
 
     uint32_t springPosMagOffset;                // +0x1c (NNBIBGIFEJP float)
@@ -243,5 +253,11 @@ BOOL FFResolveDynamicOffsets(const FFTargetProcessInfo *procInfo,
                              FFGameOffsets *outOffsets,
                              void (^ _Nullable logger)(NSString *line),
                              NSString * _Nullable * _Nullable outError);
+
+/// Probes previously resolved combat method prologues (<0.5ms, zero metadata scan)
+/// once iOS demand-pages those __TEXT pages into target RAM in-match.
+BOOL FFProbeResidentCombatMethods(const FFTargetProcessInfo *procInfo,
+                                  FFGameOffsets *ioOffsets,
+                                  void (^ _Nullable logger)(NSString *line));
 
 NS_ASSUME_NONNULL_END

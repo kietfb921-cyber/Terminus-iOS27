@@ -456,8 +456,8 @@ static void AstraRunGameTickAsync(void) {
         }
     }
 
-    // Periodically flush software TLB (~every 120ms) so COW/compressed->decompressed heap pages never stick stale.
-    if (gGameProc.pid > 1 && atomic_load(&gHasValidOffsets) && (nowMs - gLastTlbFlushMs) >= 120) {
+    // Periodically flush software TLB (~every 350ms) so COW/compressed->decompressed heap pages never stick stale.
+    if (gGameProc.pid > 1 && atomic_load(&gHasValidOffsets) && (nowMs - gLastTlbFlushMs) >= 350) {
         gLastTlbFlushMs = nowMs;
         FFProcMemFlushTLB();
     }
@@ -499,34 +499,25 @@ static void AstraRunGameTickAsync(void) {
                     }
                 }
             }
+            // Fast (<0.5ms, zero metadata scan) in-match probe once iOS faults cold __TEXT getter pages into RAM
             static pid_t sLastCombatPID = 0;
-            static uint64_t sLastCombatResolveMs = 0;
-            static int sCombatResolveAttempts = 0;
+            static uint64_t sLastCombatProbeMs = 0;
+            static int sCombatProbeAttempts = 0;
             if (sLastCombatPID != gGameProc.pid) {
                 sLastCombatPID = gGameProc.pid;
-                sLastCombatResolveMs = 0;
-                sCombatResolveAttempts = 0;
+                sLastCombatProbeMs = 0;
+                sCombatProbeAttempts = 0;
             }
-            if (gGameProc.globalMetadataAddr &&
-                !gGameOffsets.hasFullCombatTunings &&
+            if (!gGameOffsets.hasFullCombatTunings &&
                 scene.inMatch &&
-                sCombatResolveAttempts < 12 &&
-                (nowMs - sLastCombatResolveMs >= 2500)) {
-                sLastCombatResolveMs = nowMs;
-                ++sCombatResolveAttempts;
-                FFGameOffsets nextOff;
-                FFPopulateBaselineOffsets(&nextOff);
-                if (FFResolveDynamicOffsets(&gGameProc, &nextOff, ^(NSString *line) {
+                (gGameOffsets.fnAttrFireInterval1 || gGameOffsets.fnWpnFireInterval1 || gGameOffsets.fnWpnGunFeelGetter) &&
+                (nowMs - sLastCombatProbeMs >= 2500)) {
+                ++sCombatProbeAttempts;
+                FFProbeResidentCombatMethods(&gGameProc, &gGameOffsets, ^(NSString *line) {
                     AstraEmitLog(line);
-                }, NULL) && nextOff.valid && (nextOff.completeDynamic || nextOff.hasFullCombatTunings)) {
-                    gGameOffsets = nextOff;
-                    if (nextOff.completeDynamic) gHasCompleteDynamicOffsets = YES;
-                    if (nextOff.hasFullCombatTunings) {
-                        AstraEmitLog([NSString stringWithFormat:@"[Offsets] Giải mã xong Tunings trong trận (lần %d, %@)",
-                                      sCombatResolveAttempts,
-                                      gGameOffsets.resolvedSourceSummary ?: @"Động"]);
-                    }
-                }
+                });
+                (void)sCombatProbeAttempts;
+                sLastCombatProbeMs = AstraNowMs();
             }
             if ((scene.totalEnemyCount == 0 && sMatchEnterMs > 0 && (nowMs - sMatchEnterMs) >= 3500) ||
                 strcmp(scene.debugReason, "nocam") == 0) {
@@ -592,8 +583,7 @@ static void AstraRunGameTickAsync(void) {
             }
         } else {
             if (strcmp(scene.debugReason, "nocam") == 0 ||
-                strncmp(scene.debugReason, "bad", 3) == 0 ||
-                scene.rawPlayerCount == 0) {
+                strncmp(scene.debugReason, "bad", 3) == 0) {
                 FFProcMemFlushTLB();
             }
             int32_t misses = atomic_load(&gMatchMissCount);

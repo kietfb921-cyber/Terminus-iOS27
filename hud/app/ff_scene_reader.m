@@ -623,12 +623,20 @@ static void FFCollectPlayersFromDict(uint64_t dictObj,
         for (int32_t baseIdx = 0; baseIdx < count && *ioCount < maxOut; baseIdx += (int32_t)entriesPerChunk) {
             uint32_t batchCnt = (uint32_t)(count - baseIdx);
             if (batchCnt > entriesPerChunk) batchCnt = entriesPerChunk;
-            if (!FFProcMemRead(entries + 0x20 + (uint64_t)baseIdx * (uint64_t)stride,
-                               chunk, (size_t)batchCnt * (size_t)stride)) {
-                break;
-            }
+            BOOL chunkOK = FFProcMemRead(entries + 0x20 + (uint64_t)baseIdx * (uint64_t)stride,
+                                         chunk, (size_t)batchCnt * (size_t)stride);
             for (uint32_t k = 0; k < batchCnt && *ioCount < maxOut; ++k) {
-                const uint8_t *ep = chunk + (size_t)k * (size_t)stride;
+                uint8_t singleEp[128];
+                const uint8_t *ep = NULL;
+                if (chunkOK) {
+                    ep = chunk + (size_t)k * (size_t)stride;
+                } else {
+                    if (!FFProcMemRead(entries + 0x20 + (uint64_t)(baseIdx + (int32_t)k) * (uint64_t)stride,
+                                       singleEp, (size_t)stride)) {
+                        continue;
+                    }
+                    ep = singleEp;
+                }
                 int32_t hashCode = 0;
                 uint64_t val = 0;
                 memcpy(&hashCode, ep, sizeof(hashCode));
@@ -653,12 +661,20 @@ static void FFCollectPlayersFromDict(uint64_t dictObj,
         for (int32_t baseIdx = 0; baseIdx < count && *ioCount < maxOut; baseIdx += (int32_t)perChunk40) {
             uint32_t batchCnt = (uint32_t)(count - baseIdx);
             if (batchCnt > perChunk40) batchCnt = perChunk40;
-            if (!FFProcMemRead(entries + 0x20 + (uint64_t)baseIdx * 40ULL,
-                               chunk40, (size_t)batchCnt * 40U)) {
-                break;
-            }
+            BOOL chunkOK = FFProcMemRead(entries + 0x20 + (uint64_t)baseIdx * 40ULL,
+                                         chunk40, (size_t)batchCnt * 40U);
             for (uint32_t k = 0; k < batchCnt && *ioCount < maxOut; ++k) {
-                const uint8_t *ep = chunk40 + (size_t)k * 40U;
+                uint8_t singleEp40[40];
+                const uint8_t *ep = NULL;
+                if (chunkOK) {
+                    ep = chunk40 + (size_t)k * 40U;
+                } else {
+                    if (!FFProcMemRead(entries + 0x20 + (uint64_t)(baseIdx + (int32_t)k) * 40ULL,
+                                       singleEp40, 40U)) {
+                        continue;
+                    }
+                    ep = singleEp40;
+                }
                 int32_t hashCode = 0;
                 uint64_t val = 0;
                 memcpy(&hashCode, ep, sizeof(hashCode));
@@ -891,11 +907,18 @@ static int FFCollectIceWalls(uint64_t matchGame,
     for (int32_t baseIdx = 0; baseIdx < count && found < maxWalls; baseIdx += (int32_t)perChunk) {
         uint32_t batchCnt = (uint32_t)(count - baseIdx);
         if (batchCnt > perChunk) batchCnt = perChunk;
-        if (!FFProcMemRead(entries + 0x20 + (uint64_t)baseIdx * 24ULL, iceChunk, (size_t)batchCnt * 24U)) {
-            break;
-        }
+        BOOL chunkOK = FFProcMemRead(entries + 0x20 + (uint64_t)baseIdx * 24ULL, iceChunk, (size_t)batchCnt * 24U);
         for (uint32_t bi = 0; bi < batchCnt && found < maxWalls; ++bi) {
-            const uint8_t *ep = iceChunk + (size_t)bi * 24U;
+            uint8_t singleIce[24];
+            const uint8_t *ep = NULL;
+            if (chunkOK) {
+                ep = iceChunk + (size_t)bi * 24U;
+            } else {
+                if (!FFProcMemRead(entries + 0x20 + (uint64_t)(baseIdx + (int32_t)bi) * 24ULL, singleIce, 24U)) {
+                    continue;
+                }
+                ep = singleIce;
+            }
             int32_t hash = 0;
             uint64_t entity = 0;
             memcpy(&hash, ep, sizeof(hash));
@@ -1425,13 +1448,6 @@ static void FFApplyWeaponTunings(pid_t pid,
     if (wpn) {
         for (uint32_t i = 0; i < off->weaponFireIntervalCount && i < FF_MAX_TUNING_OFFSETS; ++i) {
             if (FFTuningWriteOrRestoreFloat(wpn, off->weaponFireIntervalOffsets[i], sfOn, 0.50f, 0.01f, 5.0f)) {
-                sfWpnHits++;
-            }
-        }
-        if (off->weaponSubStatOffset) {
-            uint64_t subStat = FFProcReadU64(wpn + off->weaponSubStatOffset);
-            if (FFReadValidObjectKlass(subStat) &&
-                FFTuningWriteOrRestoreFloat(subStat, 0x34U, sfOn, 0.50f, 0.02f, 3.0f)) {
                 sfWpnHits++;
             }
         }
@@ -1969,9 +1985,9 @@ void FFSilentAimPostRenderPulse(const FFGameOffsets *off, BOOL silentEnabled, BO
     float rotQ[4] = {0};
     if (!FFComputeLookRotationQuat(gSilentPulseOrigin, gSilentPulseTargetPos, rotQ)) return;
 
-    // Two fast mid-frame pulses (~5ms apart after PNG already pushed) to keep AimRotation ahead of BJBCOCDJBON
+    // Two fast mid-frame pulses (~2.2ms apart after PNG already pushed) to keep AimRotation ahead of BJBCOCDJBON within 60Hz budget
     for (int pulse = 0; pulse < 2; ++pulse) {
-        usleep(4500);
+        usleep(2200);
         if (!gSilentPulseFiring) break;
         if (off->playerAimRotationOffset) {
             FFProcMemWriteNoReadback(gSilentPulsePlayer + off->playerAimRotationOffset, rotQ, sizeof(rotQ));
