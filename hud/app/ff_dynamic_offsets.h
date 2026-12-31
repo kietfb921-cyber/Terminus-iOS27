@@ -62,6 +62,7 @@ typedef struct {
     uint64_t matchGameTypeInfoRVA;      // 0x0b9ffef0 (COW.MatchGame)
     uint64_t baseGameTypeInfoRVA;       // 0x0b9f4378 (GCommon.BaseGame -> static+0x8 sAllEntities)
     uint64_t playerTypeInfoRVA;         // 0x0ba02268 (COW.GamePlay.Player)
+    uint64_t weaponTypeInfoRVA;         // COW.GamePlay.LLKBKJNHFAO
     uint32_t il2cppClassStaticFieldsOffset; // 0xb8
     uint32_t il2cppClassNameOffset;         // 0x10
 
@@ -104,6 +105,9 @@ typedef struct {
     uint32_t attrFireIntervalScaleOffset;       // PlayerAttributes.get_FireIntervalScale
     uint32_t attrFireIntervalScaleTwoOffset;    // PlayerAttributes.get_FireIntervalScaleTwo
     uint32_t attrScatterRateOffset;             // PlayerAttributes.GetScatterRate
+    uint32_t attrScatterObjOffsets[8];          // PlayerAttributes ODCGOPGCDFF fields
+    uint32_t attrScatterObjCount;
+    uint32_t odcgFloatOffset;                   // plain float field inside ODCGOPGCDFF
     uint32_t attackableIsDeadOffset;            // +0x7c
     uint32_t playerIsReallyDeadOffset;          // +0xb04
     uint32_t playerNickNameOffset;              // +0x508
@@ -208,6 +212,8 @@ typedef struct {
     uint32_t weaponTssScatterOffset;            // +0x4c8 (PBJLBAFKIND on LLKBKJNHFAO)
     uint32_t weaponSubStatFloatOffsets[FF_MAX_TUNING_OFFSETS];
     uint32_t weaponSubStatFloatCount;
+    uint32_t weaponSubStatScatterOffsets[FF_MAX_TUNING_OFFSETS];
+    uint32_t weaponSubStatScatterCount;
     uint32_t mmekAimInfoOffset;                 // +0x28 (JNHPMNJDKEN* IEFKFCPGDGH)
     uint32_t mmekOriginOffset;                  // +0x40 (Vector3 EDFNKLJIIHN)
     uint32_t weaponGunFeelOffset;               // +0x328 (COW.WeaponGunFeelProfileData*)
@@ -222,6 +228,9 @@ typedef struct {
     uint64_t fnWpnFireInterval1;                // LLKBKJNHFAO::LFPFBFJBDIP
     uint64_t fnWpnFireInterval2;                // LLKBKJNHFAO::GMPHCAKHNFK
     uint64_t fnWpnScatter;                      // LLKBKJNHFAO::KGLCPMPEILO
+    uint64_t fnWpnScatter2;                     // LLKBKJNHFAO::IKMJNIOMNGF
+    uint64_t fnWpnScatter3;                     // LLKBKJNHFAO::IAAJBIOHJBG
+    uint64_t fnWpnScatter4;                     // LLKBKJNHFAO::LOEJLCIIFJO
     uint64_t fnWpnGunFeelGetter;                // LLKBKJNHFAO::LCIEDDAOEIC
     uint64_t fnBmpiFireInterval1;               // BMPIOKOEOKK::LFPFBFJBDIP
     uint64_t fnBmpiFireInterval2;               // BMPIOKOEOKK::GMPHCAKHNFK
