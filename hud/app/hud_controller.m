@@ -66,6 +66,8 @@ static uint64_t gLastGamePollTick = 0;
 static BOOL gKRWReady = NO;
 static atomic_bool gHasValidOffsets = false;
 static BOOL gHasMetadataOffsets = NO;
+static BOOL gHasCompleteDynamicOffsets = NO;
+static atomic_bool gTriedInMatchDynamic = false;
 static int gMetaWaitCount = 0;
 static pid_t gResolvedPID = -1;
 static uint8_t gResolvedUUID[16] = {0};
@@ -279,6 +281,23 @@ static void AstraInstallLifecycleGuards(void) {
     dispatch_once(&once, ^{
         atexit(AstraCleanupAtExit);
         [[NSNotificationCenter defaultCenter]
+            addObserverForName:AVAudioSessionInterruptionNotification
+                        object:nil
+                         queue:nil
+                    usingBlock:^(NSNotification *note) {
+            NSNumber *typeNum = note.userInfo[AVAudioSessionInterruptionTypeKey];
+            if (typeNum && typeNum.unsignedIntegerValue == AVAudioSessionInterruptionTypeEnded &&
+                atomic_load(&gRunning) && !atomic_load(&gPaused)) {
+                dispatch_queue_t q = gWorkQueue ?: dispatch_get_main_queue();
+                dispatch_async(q, ^{
+                    if (atomic_load(&gRunning) && !atomic_load(&gPaused)) {
+                        AstraStartAudioKeepalive();
+                    }
+                });
+            }
+        }];
+
+        [[NSNotificationCenter defaultCenter]
             addObserverForName:UIApplicationWillTerminateNotification
                         object:nil
                          queue:nil
@@ -334,6 +353,8 @@ static void AstraRunGameTickAsync(void) {
                 if (!FFProcMemAttachByNames(ffNames, &candidate, NULL)) return;
                 atomic_store(&gHasValidOffsets, false);
                 gHasMetadataOffsets = NO;
+                gHasCompleteDynamicOffsets = NO;
+                atomic_store(&gTriedInMatchDynamic, false);
                 gMetaWaitCount = 0;
                 gLoggedModErrOnce = NO;
                 gResolvedPID = candidate.pid;
@@ -349,7 +370,6 @@ static void AstraRunGameTickAsync(void) {
                 gGameProc = candidate;
                 atomic_store(&gGameAttached, true);
                 BOOL hasMeta = (candidate.globalMetadataAddr != 0);
-                if (!hasMeta) gMetaWaitCount++;
                 BOOL uuidChanged = !candidate.hasUUID || memcmp(gResolvedUUID, candidate.unityFrameworkUUID, 16) != 0;
                 BOOL upgradedMeta = (!gHasMetadataOffsets && hasMeta);
                 if (!atomic_load(&gHasValidOffsets) || uuidChanged || upgradedMeta) {
@@ -363,8 +383,10 @@ static void AstraRunGameTickAsync(void) {
                     }, &offErr)) {
                         atomic_store(&gHasValidOffsets, true);
                         gHasMetadataOffsets = gGameOffsets.fromDynamicResolver ? YES : NO;
+                        gHasCompleteDynamicOffsets = gGameOffsets.completeDynamic ? YES : NO;
+                        if (!gHasMetadataOffsets) gMetaWaitCount++;
                         AstraEmitLog([NSString stringWithFormat:@"[Offsets] Sẵn sàng (%@)",
-                                      gGameOffsets.resolvedSourceSummary ?: @"Dynamic"]);
+                                      gGameOffsets.resolvedSourceSummary ?: (gGameOffsets.fromDynamicResolver ? @"Động" : @"Baseline")]);
                         if (hasMeta && gDidAutoDumpPID != gGameProc.pid) {
                             gDidAutoDumpPID = gGameProc.pid;
                             AstraEmitLog(@"[RAM-DUMP] AUTO #1 (Sau khi lấy metadata động):");
@@ -405,6 +427,8 @@ static void AstraRunGameTickAsync(void) {
             atomic_store(&gGameAttached, false);
             atomic_store(&gHasValidOffsets, false);
             gHasMetadataOffsets = NO;
+            gHasCompleteDynamicOffsets = NO;
+            atomic_store(&gTriedInMatchDynamic, false);
             gMetaWaitCount = 0;
             gLoggedModErrOnce = NO;
             gResolvedPID = -1;
@@ -448,6 +472,19 @@ static void AstraRunGameTickAsync(void) {
                 FFSceneDumpRAM(&gGameProc, &gGameOffsets, ^(NSString *line) {
                     AstraEmitLog(line);
                 });
+                if (!gHasCompleteDynamicOffsets && gGameProc.globalMetadataAddr &&
+                    !atomic_exchange(&gTriedInMatchDynamic, true)) {
+                    FFGameOffsets nextOff;
+                    FFPopulateBaselineOffsets(&nextOff);
+                    if (FFResolveDynamicOffsets(&gGameProc, &nextOff, ^(NSString *line) {
+                        AstraEmitLog(line);
+                    }, NULL) && nextOff.valid && nextOff.completeDynamic) {
+                        gGameOffsets = nextOff;
+                        gHasCompleteDynamicOffsets = YES;
+                        AstraEmitLog([NSString stringWithFormat:@"[Offsets] Nâng cấp trong trận (%@)",
+                                      gGameOffsets.resolvedSourceSummary ?: @"Động"]);
+                    }
+                }
             } else if ((scene.totalEnemyCount == 0 && sMatchEnterMs > 0 && (nowMs - sMatchEnterMs) >= 3500) ||
                        strcmp(scene.debugReason, "nocam") == 0) {
                 if (!atomic_exchange(&gDidAutoDumpZeroEnemies, true)) {
@@ -525,6 +562,8 @@ static void AstraRunGameTickAsync(void) {
                     gGameProc.globalMetadataAddr = 0;
                     atomic_store(&gHasValidOffsets, false);
                     gHasMetadataOffsets = NO;
+                    gHasCompleteDynamicOffsets = NO;
+                    atomic_store(&gTriedInMatchDynamic, false);
                     gMetaWaitCount = 0;
                     AstraEmitLog([NSString stringWithFormat:@"[Game] facade=0 trước init (lần %d/2) -> quét lại UnityFramework...",
                                   gAutoRescanCount]);
@@ -546,6 +585,8 @@ static void AstraRunGameTickAsync(void) {
                     atomic_store(&gLastEnemies, 0);
                     AstraResetSceneDebug(YES);
                     gHasMetadataOffsets = NO;
+                    gHasCompleteDynamicOffsets = NO;
+                    atomic_store(&gTriedInMatchDynamic, false);
                     gMetaWaitCount = 0;
                     gResolvedPID = -1;
                     gDidAutoDumpPID = -1;
@@ -864,6 +905,8 @@ void AstraHUDShutdown(void) {
     atomic_store(&gLastEnemies, 0);
     AstraResetSceneDebug(YES);
     gHasMetadataOffsets = NO;
+    gHasCompleteDynamicOffsets = NO;
+    atomic_store(&gTriedInMatchDynamic, false);
     gMetaWaitCount = 0;
     gResolvedPID = -1;
     gDidAutoDumpPID = -1;

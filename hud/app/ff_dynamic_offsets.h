@@ -31,6 +31,7 @@ typedef enum : NSUInteger {
 typedef struct {
     BOOL valid;
     BOOL fromDynamicResolver;
+    BOOL completeDynamic;
     NSString * __unsafe_unretained _Nullable resolvedSourceSummary; // internal use only
 
     // Unity C++ Engine internals

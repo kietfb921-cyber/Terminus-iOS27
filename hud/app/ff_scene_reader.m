@@ -779,7 +779,7 @@ static uint64_t FFFindActiveNativeCamera(const FFTargetProcessInfo *pi,
 static BOOL FFIsMatchGameObject(uint64_t g, uint64_t matchGameCls, const FFGameOffsets *off) {
     if (!FFIsUserPtr(g)) return NO;
     if (FFIsUserPtr(matchGameCls)) {
-        return FFIsKlassSubclassOf(FFProcReadU64(g), matchGameCls);
+        if (FFIsKlassSubclassOf(FFProcReadU64(g), matchGameCls)) return YES;
     }
     NSString *cn = FFReadObjClassName(g, off);
     if ([cn containsString:@"FrontEndGame"] || [cn containsString:@"HotupdaterGame"]) return NO;

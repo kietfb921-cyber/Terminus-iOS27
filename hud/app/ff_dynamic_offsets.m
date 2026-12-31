@@ -495,6 +495,22 @@ static NSString *FFMetaStr(const FFIL2CPPContext *ctx, uint32_t idx) {
     return [NSString stringWithUTF8String:buf] ?: @"";
 }
 
+static BOOL FFVerifyInitializedTypeInfoName(uint64_t ufBase,
+                                            uint64_t rva,
+                                            uint32_t nameOffset,
+                                            const char *expectedSubstr) {
+    if (!ufBase || !rva || rva >= 0x20000000ULL) return NO;
+    uint64_t cls = FFProcReadU64(ufBase + rva);
+    if (cls < 0x100000000ULL || cls >= 0x0000800000000000ULL || (cls & 3ULL) != 0) {
+        return YES;
+    }
+    uint64_t namePtr = FFProcReadU64(cls + nameOffset);
+    if (namePtr < 0x100000000ULL || namePtr >= 0x0000800000000000ULL) return YES;
+    char nm[64] = {0};
+    if (!FFProcMemRead(namePtr, nm, sizeof(nm) - 1) || nm[0] == '\0') return YES;
+    return expectedSubstr ? (strstr(nm, expectedSubstr) != NULL) : YES;
+}
+
 static BOOL FFInitIL2CPPContext(const FFTargetProcessInfo *pi,
                                 const FFMachORanges *mr,
                                 FFIL2CPPContext *ctx,
@@ -796,7 +812,7 @@ static NSString *FFCachePathForUUID(const uint8_t uuid[16]) {
     NSMutableString *hex = [NSMutableString stringWithCapacity:32];
     for (int i = 0; i < 16; ++i) [hex appendFormat:@"%02x", uuid[i]];
     NSString *docs = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents"];
-    return [docs stringByAppendingPathComponent:[NSString stringWithFormat:@"ff_offsets_v9_%@.plist", hex]];
+    return [docs stringByAppendingPathComponent:[NSString stringWithFormat:@"ff_offsets_v10_%@.plist", hex]];
 }
 
 static BOOL FFLoadCachedOffsets(const uint8_t uuid[16], FFGameOffsets *outOffsets) {
@@ -805,8 +821,12 @@ static BOOL FFLoadCachedOffsets(const uint8_t uuid[16], FFGameOffsets *outOffset
     FFGameOffsets tmp = {0};
     [d getBytes:&tmp length:sizeof(tmp)];
     tmp.resolvedSourceSummary = nil;
-    if (!tmp.valid || !tmp.cameraManagerRVA || !tmp.gameFacadeTypeInfoRVA ||
+    if (!tmp.valid || !tmp.completeDynamic ||
+        !tmp.cameraManagerRVA || !tmp.gameFacadeTypeInfoRVA ||
+        !tmp.matchGameTypeInfoRVA || !tmp.baseGameTypeInfoRVA || !tmp.playerTypeInfoRVA ||
+        tmp.matchGameTypeInfoRVA == tmp.gameFacadeTypeInfoRVA ||
         !tmp.playerTeamByteOffset || !tmp.gblbSightFlagOffset || !tmp.weaponStateMgrOffset) return NO;
+    tmp.resolvedSourceSummary = @"Động (Cache)";
     *outOffsets = tmp;
     return YES;
 }
@@ -1029,68 +1049,79 @@ BOOL FFResolveDynamicOffsets(const FFTargetProcessInfo *procInfo,
             uint32_t fOff = FFFindFieldOffsetInType(&ctx, facadeTid, "CurrentMatchGame", NULL);
             if (fOff != UINT32_MAX) outOffsets->gameFacadeCurrentMatchGameOffset = fOff;
 
-            // Find GameFacade_TypeInfo slot in __bss from GameFacade::CurrentMatch
-            // Disambiguate against flag TypeInfos by verifying `[x0, #0xb8]` -> `[x8, #CurrentMatchGame]`.
+            // Find GameFacade_TypeInfo & MatchGame_TypeInfo slots in __bss from GameFacade::CurrentMatch
+            // Continuously track register values across the entire body (never stop early on GameFacade match!)
+            // and require `ldrb w*, [xCls, #0x130]`'s base register itself to trace directly back to the slot.
             uint64_t curMatchAddr = FFFindACMethodAddr(&ctx, mr.ufBase, facadeTid, "CurrentMatch", 0);
             if (curMatchAddr) {
                 uint32_t insns[96] = {0};
                 if (FFProcMemRead(curMatchAddr, insns, sizeof(insns))) {
                     uint64_t regSlot[32] = {0};
-                    uint64_t resolvedTypeInfoRVA = 0;
+                    uint64_t regLoadedClassSlot[32] = {0};
+                    uint64_t resolvedFacadeRVA = 0;
+                    uint64_t resolvedMatchGameRVA = 0;
                     uint32_t matchFieldOff = outOffsets->gameFacadeCurrentMatchGameOffset;
-                    for (int i = 0; i < 94 && !resolvedTypeInfoRVA; ++i) {
+                    for (int i = 0; i < 95; ++i) {
+                        uint32_t ins = insns[i];
                         uint64_t tiSlot = 0;
                         uint32_t reg = 0;
-                        if (FFDecodeADRPAdd(curMatchAddr + i * 4ULL, insns[i], insns[i + 1], &tiSlot, &reg) &&
+                        if (FFDecodeADRPAdd(curMatchAddr + (uint64_t)i * 4ULL, ins, insns[i + 1], &tiSlot, &reg) &&
                             tiSlot >= mr.dataStart && reg < 31) {
                             regSlot[reg] = tiSlot;
+                            regLoadedClassSlot[reg] = 0;
                         }
-                        if (i >= 2 && (insns[i] & 0xffc00000U) == 0xf9400000U &&
-                            ((insns[i] >> 10) & 0xfffU) * 8U == outOffsets->il2cppClassStaticFieldsOffset &&
-                            i + 1 < 96) {
-                            uint32_t sfReg = insns[i] & 0x1fU;
-                            uint32_t nextInsn = insns[i + 1];
-                            if ((nextInsn & 0xffc00000U) == 0xf9400000U &&
-                                ((nextInsn >> 5) & 0x1fU) == sfReg &&
-                                ((nextInsn >> 10) & 0xfffU) * 8U == matchFieldOff) {
-                                uint32_t clsReg = (insns[i] >> 5) & 0x1fU;
-                                for (int k = i - 1; k >= MAX(0, i - 8); --k) {
-                                    uint32_t prev = insns[k];
-                                    if ((prev & 0xffc00000U) == 0xf9400000U &&
-                                        (prev & 0x1fU) == clsReg &&
-                                        ((prev >> 10) & 0xfffU) == 0) {
-                                        uint32_t slotReg = (prev >> 5) & 0x1fU;
-                                        if (slotReg < 31 && regSlot[slotReg] >= mr.dataStart) {
-                                            resolvedTypeInfoRVA = regSlot[slotReg] - mr.ufBase;
-                                            break;
-                                        }
+                        if ((ins & 0xfc000000U) == 0x94000000U) {
+                            for (int r = 0; r <= 17; ++r) {
+                                regSlot[r] = 0;
+                                regLoadedClassSlot[r] = 0;
+                            }
+                        }
+                        if ((ins & 0xffc00000U) == 0xf9400000U) {
+                            uint32_t rd = ins & 0x1fU;
+                            uint32_t rn = (ins >> 5) & 0x1fU;
+                            uint32_t imm = ((ins >> 10) & 0xfffU) * 8U;
+                            if (imm == 0 && rd < 31 && rn < 31 && regSlot[rn] >= mr.dataStart) {
+                                regLoadedClassSlot[rd] = regSlot[rn];
+                            } else if (!resolvedFacadeRVA &&
+                                       imm == outOffsets->il2cppClassStaticFieldsOffset &&
+                                       rn < 31 && regLoadedClassSlot[rn] >= mr.dataStart &&
+                                       i + 1 < 96) {
+                                uint32_t nextInsn = insns[i + 1];
+                                if ((nextInsn & 0xffc00000U) == 0xf9400000U &&
+                                    ((nextInsn >> 5) & 0x1fU) == rd &&
+                                    ((nextInsn >> 10) & 0xfffU) * 8U == matchFieldOff) {
+                                    uint64_t candRVA = regLoadedClassSlot[rn] - mr.ufBase;
+                                    if (FFVerifyInitializedTypeInfoName(mr.ufBase, candRVA,
+                                                                        outOffsets->il2cppClassNameOffset,
+                                                                        "GameFacade")) {
+                                        resolvedFacadeRVA = candRVA;
                                     }
                                 }
                             }
                         }
+                        if (!resolvedMatchGameRVA &&
+                            (ins & 0xffc00000U) == 0x39400000U &&
+                            ((ins >> 10) & 0xfffU) == 0x130U) {
+                            uint32_t clsReg = (ins >> 5) & 0x1fU;
+                            if (clsReg < 31 && regLoadedClassSlot[clsReg] >= mr.dataStart) {
+                                uint64_t candRVA = regLoadedClassSlot[clsReg] - mr.ufBase;
+                                uint64_t gfRef = resolvedFacadeRVA ?: outOffsets->gameFacadeTypeInfoRVA;
+                                if (candRVA != gfRef &&
+                                    FFVerifyInitializedTypeInfoName(mr.ufBase, candRVA,
+                                                                        outOffsets->il2cppClassNameOffset,
+                                                                        "MatchGame")) {
+                                    resolvedMatchGameRVA = candRVA;
+                                }
+                            }
+                        }
                     }
-                    if (resolvedTypeInfoRVA) {
-                        outOffsets->gameFacadeTypeInfoRVA = resolvedTypeInfoRVA;
+                    if (resolvedFacadeRVA) {
+                        outOffsets->gameFacadeTypeInfoRVA = resolvedFacadeRVA;
                         FFLog(logger, @"Dynamic GameFacade_TypeInfo RVA = %#llx", outOffsets->gameFacadeTypeInfoRVA);
                     }
-                    for (int i = 20; i < 94; ++i) {
-                        if ((insns[i] & 0xffc00000U) == 0x39400000U &&
-                            ((insns[i] >> 10) & 0xfffU) == 0x130U) {
-                            for (int k = i - 1; k >= MAX(0, i - 6); --k) {
-                                uint32_t ldrSlot = insns[k];
-                                if ((ldrSlot & 0xffc00000U) == 0xf9400000U &&
-                                    ((ldrSlot >> 10) & 0xfffU) == 0) {
-                                    uint32_t sReg = (ldrSlot >> 5) & 0x1fU;
-                                    if (sReg < 31 && regSlot[sReg] >= mr.dataStart &&
-                                        (regSlot[sReg] - mr.ufBase) != outOffsets->gameFacadeTypeInfoRVA) {
-                                        outOffsets->matchGameTypeInfoRVA = regSlot[sReg] - mr.ufBase;
-                                        FFLog(logger, @"Dynamic MatchGame_TypeInfo RVA = %#llx", outOffsets->matchGameTypeInfoRVA);
-                                        break;
-                                    }
-                                }
-                            }
-                            if (outOffsets->matchGameTypeInfoRVA) break;
-                        }
+                    if (resolvedMatchGameRVA) {
+                        outOffsets->matchGameTypeInfoRVA = resolvedMatchGameRVA;
+                        FFLog(logger, @"Dynamic MatchGame_TypeInfo RVA = %#llx", outOffsets->matchGameTypeInfoRVA);
                     }
                 }
             }
@@ -1106,8 +1137,13 @@ BOOL FFResolveDynamicOffsets(const FFTargetProcessInfo *procInfo,
                         uint64_t tiSlot = 0;
                         if (FFDecodeADRPAdd(getEntAddr + i * 4ULL, insns[i], insns[i + 1], &tiSlot, NULL) &&
                             tiSlot >= mr.dataStart) {
-                            outOffsets->baseGameTypeInfoRVA = tiSlot - mr.ufBase;
-                            FFLog(logger, @"Dynamic BaseGame_TypeInfo RVA = %#llx", outOffsets->baseGameTypeInfoRVA);
+                            uint64_t candRVA = tiSlot - mr.ufBase;
+                            if (FFVerifyInitializedTypeInfoName(mr.ufBase, candRVA,
+                                                                outOffsets->il2cppClassNameOffset,
+                                                                "BaseGame")) {
+                                outOffsets->baseGameTypeInfoRVA = candRVA;
+                                FFLog(logger, @"Dynamic BaseGame_TypeInfo RVA = %#llx", outOffsets->baseGameTypeInfoRVA);
+                            }
                             break;
                         }
                     }
@@ -1138,8 +1174,13 @@ BOOL FFResolveDynamicOffsets(const FFTargetProcessInfo *procInfo,
                                 regSlot[rd] = regSlot[rn];
                             } else if (imm == outOffsets->il2cppClassStaticFieldsOffset &&
                                        rn < 31 && regSlot[rn] >= mr.dataStart) {
-                                outOffsets->playerTypeInfoRVA = regSlot[rn] - mr.ufBase;
-                                FFLog(logger, @"Dynamic Player_TypeInfo RVA = %#llx", outOffsets->playerTypeInfoRVA);
+                                uint64_t candRVA = regSlot[rn] - mr.ufBase;
+                                if (FFVerifyInitializedTypeInfoName(mr.ufBase, candRVA,
+                                                                    outOffsets->il2cppClassNameOffset,
+                                                                    "Player")) {
+                                    outOffsets->playerTypeInfoRVA = candRVA;
+                                    FFLog(logger, @"Dynamic Player_TypeInfo RVA = %#llx", outOffsets->playerTypeInfoRVA);
+                                }
                                 break;
                             }
                         }
@@ -1687,11 +1728,22 @@ BOOL FFResolveDynamicOffsets(const FFTargetProcessInfo *procInfo,
             }
         }
 
-        if (procInfo->hasUUID) {
+        BOOL complete = (facadeTid != UINT32_MAX &&
+                         matchGameTid != UINT32_MAX &&
+                         baseGameTid != UINT32_MAX &&
+                         playerTid != UINT32_MAX);
+        outOffsets->completeDynamic = complete;
+        outOffsets->resolvedSourceSummary = complete ? @"Động" : @"Động (cơ bản)";
+        if (complete && procInfo->hasUUID) {
             FFSaveCachedOffsets(procInfo->unityFrameworkUUID, outOffsets);
+        } else if (!complete) {
+            FFLog(logger, @"Partial metadata (gf=%u mg=%u bg=%u pl=%u) -> dùng baseline kết hợp, chưa lưu cache",
+                  facadeTid, matchGameTid, baseGameTid, playerTid);
         }
     } else {
         outOffsets->fromDynamicResolver = NO;
+        outOffsets->completeDynamic = NO;
+        outOffsets->resolvedSourceSummary = @"Baseline";
         FFLog(logger, @"Metadata dynamic parse fallback -> dùng baseline v1.135.1");
         return YES;
     }
