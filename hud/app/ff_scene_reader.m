@@ -1240,10 +1240,6 @@ static BOOL FFWriteAimFocusTarget(uint64_t localPlayer,
     return ok;
 }
 
-typedef struct {
-    float x, y, z, w;
-} FFQuat;
-
 static BOOL FFQuaternionLookRotation(FFVec3 forward, FFQuat *outQ) {
     float lenSq = forward.x * forward.x + forward.y * forward.y + forward.z * forward.z;
     if (!isfinite(lenSq) || lenSq < 1e-8f) return NO;
