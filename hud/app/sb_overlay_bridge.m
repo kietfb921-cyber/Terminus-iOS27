@@ -563,7 +563,11 @@ static BOOL SBRunSetupInSpringBoard(const RCSpringBoardSessionOps *ops,
     uint64_t cgColorCreateFn       = (uint64_t)(uintptr_t)dlsym(RTLD_DEFAULT, "CGColorCreate");
     uint64_t cgColorReleaseFn      = (uint64_t)(uintptr_t)dlsym(RTLD_DEFAULT, "CGColorRelease");
     uint64_t ctFontCreateFn        = (uint64_t)(uintptr_t)dlsym(RTLD_DEFAULT, "CTFontCreateWithName");
+    uint64_t cfRunLoopGetMainFn    = (uint64_t)(uintptr_t)dlsym(RTLD_DEFAULT, "CFRunLoopGetMain");
+    uint64_t cfRunLoopAddTimerFn   = (uint64_t)(uintptr_t)dlsym(RTLD_DEFAULT, "CFRunLoopAddTimer");
     uint64_t mlockFn               = (uint64_t)(uintptr_t)dlsym(RTLD_DEFAULT, "mlock");
+    void *rlCommonModesSym         = dlsym(RTLD_DEFAULT, "kCFRunLoopCommonModes");
+    uint64_t rlCommonModes         = rlCommonModesSym ? *(uint64_t *)rlCommonModesSym : 0;
 
     uint64_t appCls    = ops->nsClass(ops->ctx, "UIApplication", error);
     uint64_t winCls    = ops->nsClass(ops->ctx, "UIWindow", error);
@@ -584,12 +588,11 @@ static BOOL SBRunSetupInSpringBoard(const RCSpringBoardSessionOps *ops,
     uint64_t tapCls    = ops->nsClass(ops->ctx, "UITapGestureRecognizer", error);
     uint64_t invCls    = ops->nsClass(ops->ctx, "NSInvocation", error);
     uint64_t timerCls  = ops->nsClass(ops->ctx, "NSTimer", error);
-    uint64_t dlCls     = ops->nsClass(ops->ctx, "CADisplayLink", error);
     uint64_t rlCls     = ops->nsClass(ops->ctx, "NSRunLoop", error);
     SB_CHECK(cfNumberCreateFn && cgColorSpaceCreateFn && cgColorCreateFn &&
              appCls && winCls && viewCls && ivCls && btnCls && lblCls && sliderCls &&
              colorCls && imgCls && dataCls && marrCls && strCls && numCls && panCls &&
-             tapCls && invCls && (dlCls || timerCls) && rlCls);
+             tapCls && invCls && timerCls && rlCls);
 
     NSMutableDictionary<NSString *, NSNumber *> *numCache = [NSMutableDictionary dictionary];
 
@@ -943,48 +946,45 @@ static BOOL SBRunSetupInSpringBoard(const RCSpringBoardSessionOps *ops,
         }
     }
 
-    // 7. Master invocation driven by CADisplayLink (native VSync) with NSTimer fallback
+    // 7. Master invocation driven by proven 60Hz NSTimer on CFRunLoopGetMain (kCFRunLoopCommonModes)
+    // Combined with branchTable sequence-gate (`pubSeq == ackSeq` -> noopOps), idle ticks do zero PNG work
+    // while reliably running in SpringBoard behind fullscreen Metal games on iOS 18.
     uint64_t masterInv = SBCreateInv(ops, invCls, tickOps, "makeObjectsPerformSelector:", keepAlive, error);
     SB_CHECK(masterInv);
     SB_CHECK(ops->sendMsg(ops->ctx, masterInv, "setArgument:atIndex:", 2, selBoxVA, 2, 0, 0, NULL, error));
 
-    SB_PROG(0.95f, @"Đang gắn CADisplayLink VSync trên SpringBoard...");
+    SB_PROG(0.95f, @"Đang gắn timer ESP 60Hz (SeqGate) trên SpringBoard...");
     SB_CHECK(ops->sendMsg(ops->ctx, masterInv, "invoke", 0, 0, 0, 0, 0, NULL, error));
 
-    uint64_t mainNSRL = 0;
-    SB_CHECK(ops->sendMsg(ops->ctx, rlCls, "mainRunLoop", 0, 0, 0, 0, 0, &mainNSRL, error) && mainNSRL);
-    uint64_t commonModeStr = SBMakeStr(ops, strCls, keepAlive, "kCFRunLoopCommonModes", error);
-    SB_CHECK(commonModeStr);
+    SB_CHECK(atofFn != 0);
+    char timerRateBuf[16] = "0.016";
+    SB_CHECK(FFProcMemWriteForTarget(&gSB.target, gSB.ctrlVA + kSBCtrlTempCStr, timerRateBuf, sizeof("0.016")));
+    uint64_t rateArg = gSB.ctrlVA + kSBCtrlTempCStr;
+    SB_CHECK(ops->callFn(ops->ctx, atofFn, 1, &rateArg, NULL, error));
 
-    uint64_t dlObj = 0;
-    if (dlCls) {
-        ops->sendMsg(ops->ctx, dlCls, "displayLinkWithTarget:selector:", 2, masterInv, tickInvokeSel, 0, 0, &dlObj, error);
-    }
-    if (dlObj) {
-        SB_CHECK(SBKeep(ops, keepAlive, dlObj, error));
-        uint64_t prefFpsSel = ops->sel(ops->ctx, "setPreferredFramesPerSecond:");
-        uint64_t canPrefFps = 0;
-        if (prefFpsSel && ops->sendMsg(ops->ctx, dlObj, "respondsToSelector:", 1, prefFpsSel, 0, 0, 0, &canPrefFps, error) && (canPrefFps & 0xff)) {
-            ops->sendMsg(ops->ctx, dlObj, "setPreferredFramesPerSecond:", 1, 0, 0, 0, 0, NULL, error);
+    uint64_t timerObj = 0;
+    SB_CHECK(ops->sendMsg(ops->ctx, timerCls, "scheduledTimerWithTimeInterval:invocation:repeats:",
+                          2, masterInv, 1, 0, 0, &timerObj, error) && timerObj);
+    SB_CHECK(SBKeep(ops, keepAlive, timerObj, error));
+    if (cfRunLoopGetMainFn && cfRunLoopAddTimerFn && rlCommonModes) {
+        uint64_t mainRL = 0;
+        if (ops->callFn(ops->ctx, cfRunLoopGetMainFn, 0, NULL, &mainRL, error) && mainRL) {
+            uint64_t addArgs[3] = {mainRL, timerObj, rlCommonModes};
+            ops->callFn(ops->ctx, cfRunLoopAddTimerFn, 3, addArgs, NULL, error);
         }
-        SB_CHECK(ops->sendMsg(ops->ctx, dlObj, "addToRunLoop:forMode:", 2, mainNSRL, commonModeStr, 0, 0, NULL, error));
     } else {
-        SB_CHECK(timerCls && atofFn != 0);
-        char timerRateBuf[16] = "0.016";
-        SB_CHECK(FFProcMemWriteForTarget(&gSB.target, gSB.ctrlVA + kSBCtrlTempCStr, timerRateBuf, sizeof("0.016")));
-        uint64_t rateArg = gSB.ctrlVA + kSBCtrlTempCStr;
-        SB_CHECK(ops->callFn(ops->ctx, atofFn, 1, &rateArg, NULL, error));
-
-        uint64_t timerObj = 0;
-        SB_CHECK(ops->sendMsg(ops->ctx, timerCls, "scheduledTimerWithTimeInterval:invocation:repeats:",
-                              2, masterInv, 1, 0, 0, &timerObj, error) && timerObj);
-        SB_CHECK(SBKeep(ops, keepAlive, timerObj, error));
-        ops->sendMsg(ops->ctx, mainNSRL, "addTimer:forMode:", 2, timerObj, commonModeStr, 0, 0, NULL, error);
+        uint64_t mainNSRL = 0;
+        if (ops->sendMsg(ops->ctx, rlCls, "mainRunLoop", 0, 0, 0, 0, 0, &mainNSRL, error) && mainNSRL) {
+            uint64_t modeObj = rlCommonModes ?: SBMakeStr(ops, strCls, keepAlive, "kCFRunLoopCommonModes", error);
+            if (modeObj) {
+                ops->sendMsg(ops->ctx, mainNSRL, "addTimer:forMode:", 2, timerObj, modeObj, 0, 0, NULL, error);
+            }
+        }
     }
 
     SB_CHECK(ops->sendMsg(ops->ctx, overlayWin, "setHidden:", 1, 0, 0, 0, 0, NULL, error));
-    SB_PROG(1.00f, @"Hoàn tất! ESP Overlay VSync đã sẵn sàng.");
-    SB_LOG(@"[SB] 3/3 Hoàn tất! Overlay ESP (CADisplayLink VSync) đã sẵn sàng.");
+    SB_PROG(1.00f, @"Hoàn tất! ESP Overlay 60Hz đã sẵn sàng.");
+    SB_LOG(@"[SB] 3/3 Hoàn tất! Overlay ESP 60Hz (SeqGate) đã sẵn sàng.");
     (void)initialSettings; (void)symCfgCls; (void)btnCls; (void)sliderCls; (void)panCls; (void)tapCls;
     (void)eventQueue; (void)whiteCol; (void)cyanCol; (void)cardBg; (void)iconBg; (void)rowBgCol; (void)rowOnBgCol;
     (void)fovCardBg; (void)borderCol; (void)dividerCol; (void)closeBg; (void)closeFg; (void)segTrackBg;

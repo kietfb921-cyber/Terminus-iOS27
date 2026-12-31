@@ -1281,20 +1281,46 @@ BOOL FFSceneReadFrame(const FFTargetProcessInfo *procInfo,
     outScene->gamePID = procInfo->pid;
 
     // 1. Read GameFacade static_fields -> CurrentMatchGame (+0x8) or CurrentGame (+0x0, only if MatchGame subclass)
-    uint64_t facadeClass = FFProcReadU64(procInfo->unityFrameworkBase + off->gameFacadeTypeInfoRVA);
-    if (!FFIsUserPtr(facadeClass)) {
+    uint64_t facadeVA = procInfo->unityFrameworkBase + off->gameFacadeTypeInfoRVA;
+    uint64_t facadeClass = 0;
+    FFMemReadStatus facadeSt = FFMemReadOK;
+    uint64_t facadePte = 0;
+    BOOL facadeReadOK = FFProcMemReadU64Status(facadeVA, &facadeClass, &facadeSt, &facadePte);
+    if (!facadeReadOK || !FFIsUserPtr(facadeClass)) {
         FFProcMemFlushTLB();
-        facadeClass = FFProcReadU64(procInfo->unityFrameworkBase + off->gameFacadeTypeInfoRVA);
+        facadeReadOK = FFProcMemReadU64Status(facadeVA, &facadeClass, &facadeSt, &facadePte);
+    }
+    if (!facadeReadOK) {
+        if (facadeSt == FFMemReadErrPTENotResident && (facadePte & (UINT64_C(1) << 62))) {
+            snprintf(outScene->debugReason, sizeof(outScene->debugReason), "facade_comp");
+        } else {
+            snprintf(outScene->debugReason, sizeof(outScene->debugReason), "facade_nr(s=%d)", (int)facadeSt);
+        }
+        return NO;
     }
     if (!FFIsUserPtr(facadeClass)) {
         snprintf(outScene->debugReason, sizeof(outScene->debugReason), "facade=0(%llx)", facadeClass);
         return NO;
     }
-    uint64_t staticFields = FFProcReadU64(facadeClass + off->il2cppClassStaticFieldsOffset);
-    if (!FFIsUserPtr(staticFields)) {
+    uint64_t sfVA = facadeClass + off->il2cppClassStaticFieldsOffset;
+    uint64_t staticFields = 0;
+    FFMemReadStatus sfSt = FFMemReadOK;
+    uint64_t sfPte = 0;
+    BOOL sfReadOK = FFProcMemReadU64Status(sfVA, &staticFields, &sfSt, &sfPte);
+    if (!sfReadOK || !FFIsUserPtr(staticFields)) {
         FFProcMemFlushTLB();
-        facadeClass = FFProcReadU64(procInfo->unityFrameworkBase + off->gameFacadeTypeInfoRVA);
-        staticFields = FFIsUserPtr(facadeClass) ? FFProcReadU64(facadeClass + off->il2cppClassStaticFieldsOffset) : 0;
+        facadeReadOK = FFProcMemReadU64Status(facadeVA, &facadeClass, &facadeSt, &facadePte);
+        sfReadOK = (facadeReadOK && FFIsUserPtr(facadeClass))
+            ? FFProcMemReadU64Status(facadeClass + off->il2cppClassStaticFieldsOffset, &staticFields, &sfSt, &sfPte)
+            : NO;
+    }
+    if (facadeReadOK && FFIsUserPtr(facadeClass) && !sfReadOK) {
+        if (sfSt == FFMemReadErrPTENotResident && (sfPte & (UINT64_C(1) << 62))) {
+            snprintf(outScene->debugReason, sizeof(outScene->debugReason), "sf_comp");
+        } else {
+            snprintf(outScene->debugReason, sizeof(outScene->debugReason), "sf_nr(s=%d)", (int)sfSt);
+        }
+        return NO;
     }
     if (!FFIsUserPtr(staticFields)) {
         snprintf(outScene->debugReason, sizeof(outScene->debugReason), "sf=0(%llx)", staticFields);
@@ -1945,13 +1971,22 @@ void FFSceneDumpRAM(const FFTargetProcessInfo *procInfo,
           (int)procInfo->pid, procInfo->unityFrameworkBase, procInfo->globalMetadataAddr,
           off->gameFacadeTypeInfoRVA, off->cameraManagerRVA, off->fromDynamicResolver ? 1 : 0]);
 
-    uint64_t facadeCls = FFProcReadU64(procInfo->unityFrameworkBase + off->gameFacadeTypeInfoRVA);
-    uint64_t staticFields = FFIsUserPtr(facadeCls) ? FFProcReadU64(facadeCls + off->il2cppClassStaticFieldsOffset) : 0;
+    uint64_t facadeCls = 0, staticFields = 0;
+    FFMemReadStatus fSt = FFMemReadOK, sfSt = FFMemReadOK;
+    uint64_t fPte = 0, sfPte = 0;
+    BOOL fOK = FFProcMemReadU64Status(procInfo->unityFrameworkBase + off->gameFacadeTypeInfoRVA, &facadeCls, &fSt, &fPte);
+    BOOL sfOK = (fOK && FFIsUserPtr(facadeCls))
+        ? FFProcMemReadU64Status(facadeCls + off->il2cppClassStaticFieldsOffset, &staticFields, &sfSt, &sfPte)
+        : NO;
     uint64_t curGame = FFIsUserPtr(staticFields) ? FFProcReadU64(staticFields) : 0;
     uint64_t curMatchGame = FFIsUserPtr(staticFields) ? FFProcReadU64(staticFields + off->gameFacadeCurrentMatchGameOffset) : 0;
 
-    emit([NSString stringWithFormat:@"[RAM-DUMP] facadeCls=%#llx sf=%#llx CurrentGame=%#llx(%@) CurrentMatchGame=%#llx(%@)",
-          facadeCls, staticFields, curGame, FFReadObjClassName(curGame, off),
+    NSString *fTag = fOK ? @"" : [NSString stringWithFormat:@" [f:%@]", FFMemReadStatusDescription(fSt, fPte)];
+    NSString *sfTag = (fOK && FFIsUserPtr(facadeCls) && !sfOK)
+        ? [NSString stringWithFormat:@" [sf:%@]", FFMemReadStatusDescription(sfSt, sfPte)]
+        : @"";
+    emit([NSString stringWithFormat:@"[RAM-DUMP] facadeCls=%#llx%@ sf=%#llx%@ CurrentGame=%#llx(%@) CurrentMatchGame=%#llx(%@)",
+          facadeCls, fTag, staticFields, sfTag, curGame, FFReadObjClassName(curGame, off),
           curMatchGame, FFReadObjClassName(curMatchGame, off)]);
 
     uint64_t matchGameCls = off->matchGameTypeInfoRVA
@@ -1990,13 +2025,17 @@ void FFSceneDumpRAM(const FFTargetProcessInfo *procInfo,
           ccPtr, natCamFromCtrl, mgdCam, natCam2, mgdCam2, natFOV]);
 
     if (off->cameraManagerVecRVA) {
-        uint64_t mgr = FFProcReadU64(procInfo->unityFrameworkBase + off->cameraManagerVecRVA);
+        uint64_t mgr = 0;
+        FFMemReadStatus camSt = FFMemReadOK;
+        uint64_t camPte = 0;
+        BOOL camOK = FFProcMemReadU64Status(procInfo->unityFrameworkBase + off->cameraManagerVecRVA, &mgr, &camSt, &camPte);
         uint64_t buf1 = FFIsUserPtr(mgr) ? FFProcReadU64(mgr + 0x10) : 0;
         uint64_t cnt1 = FFIsUserPtr(mgr) ? FFProcReadU64(mgr + 0x20) : 0;
         uint64_t buf2 = FFIsUserPtr(mgr) ? FFProcReadU64(mgr + 0x38) : 0;
         uint64_t cnt2 = FFIsUserPtr(mgr) ? FFProcReadU64(mgr + 0x48) : 0;
-        emit([NSString stringWithFormat:@"[RAM-DUMP] CamVec(%#llx)=%#llx v1=(%#llx,%llu) v2=(%#llx,%llu)",
-              off->cameraManagerVecRVA, mgr, buf1, cnt1, buf2, cnt2]);
+        NSString *camTag = camOK ? @"" : [NSString stringWithFormat:@" [%@]", FFMemReadStatusDescription(camSt, camPte)];
+        emit([NSString stringWithFormat:@"[RAM-DUMP] CamVec(%#llx)=%#llx%@ v1=(%#llx,%llu) v2=(%#llx,%llu)",
+              off->cameraManagerVecRVA, mgr, camTag, buf1, cnt1, buf2, cnt2]);
         for (int v = 0; v < 2; ++v) {
             uint64_t b = (v == 0) ? buf1 : buf2;
             uint64_t c = (v == 0) ? cnt1 : cnt2;
@@ -2022,15 +2061,25 @@ void FFSceneDumpRAM(const FFTargetProcessInfo *procInfo,
     uint64_t playerRootCls = off->playerTypeInfoRVA
         ? FFProcReadU64(procInfo->unityFrameworkBase + off->playerTypeInfoRVA) : 0;
     if (off->baseGameTypeInfoRVA) {
-        uint64_t bgCls = FFProcReadU64(procInfo->unityFrameworkBase + off->baseGameTypeInfoRVA);
-        uint64_t bgSF = FFIsUserPtr(bgCls) ? FFProcReadU64(bgCls + off->il2cppClassStaticFieldsOffset) : 0;
+        uint64_t bgCls = 0, bgSF = 0;
+        FFMemReadStatus bgClsSt = FFMemReadOK, bgSFSt = FFMemReadOK;
+        uint64_t bgClsPte = 0, bgSFPte = 0;
+        BOOL bgClsOK = FFProcMemReadU64Status(procInfo->unityFrameworkBase + off->baseGameTypeInfoRVA, &bgCls, &bgClsSt, &bgClsPte);
+        BOOL bgSFOK = (bgClsOK && FFIsUserPtr(bgCls))
+            ? FFProcMemReadU64Status(bgCls + off->il2cppClassStaticFieldsOffset, &bgSF, &bgSFSt, &bgSFPte)
+            : NO;
         uint64_t sAllEnts = FFIsUserPtr(bgSF) ? FFProcReadU64(bgSF + 8) : 0;
         uint64_t ents[FF_MAX_PLAYERS] = {0};
         int ec = 0;
         FFCollectPlayersFromDict(sAllEnts, 0x18, 0x10, 4096, playerRootCls, procInfo->pid, off, ents, &ec, FF_MAX_PLAYERS);
         int32_t totalAll = FFIsUserPtr(sAllEnts) ? FFProcReadS32(sAllEnts + 0x20) : -1;
-        emit([NSString stringWithFormat:@"[RAM-DUMP] BaseGame.sAllEntities=%#llx total=%d players=%d playerCls=%#llx",
-              sAllEnts, totalAll, ec, playerRootCls]);
+        NSString *bgTag = !bgClsOK
+            ? [NSString stringWithFormat:@" [bg:%@]", FFMemReadStatusDescription(bgClsSt, bgClsPte)]
+            : ((FFIsUserPtr(bgCls) && !bgSFOK)
+                ? [NSString stringWithFormat:@" [bgsf:%@]", FFMemReadStatusDescription(bgSFSt, bgSFPte)]
+                : @"");
+        emit([NSString stringWithFormat:@"[RAM-DUMP] BaseGame.sAllEntities=%#llx%@ total=%d players=%d playerCls=%#llx",
+              sAllEnts, bgTag, totalAll, ec, playerRootCls]);
         for (int i = 0; i < ec && i < 6; ++i) {
             emit([NSString stringWithFormat:@"[RAM-DUMP]   allP[%d] %@", i, FFSummarizeEntity(ents[i], off)]);
         }

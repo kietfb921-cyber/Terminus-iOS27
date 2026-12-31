@@ -77,6 +77,11 @@ static atomic_bool gTestOverlayActive = false;
 static atomic_bool gDidAutoDumpMatch = false;
 static atomic_bool gDidAutoDumpZeroEnemies = false;
 static pid_t gDidAutoDumpPID = -1;
+static pid_t gConfirmedFacadePID = -1;
+static int gAutoRescanCount = 0;
+static uint64_t gLastRescanMs = 0;
+static uint64_t gLastTlbFlushMs = 0;
+static int32_t gFacadeZeroCount = 0;
 static HUDRenderTargetBuffer gTestBuf;
 static atomic_int gMatchMissCount = 0;
 static atomic_int gLastRawPlayers = 0;
@@ -332,6 +337,11 @@ static void AstraRunGameTickAsync(void) {
                 gMetaWaitCount = 0;
                 gLoggedModErrOnce = NO;
                 gResolvedPID = candidate.pid;
+                gConfirmedFacadePID = -1;
+                gAutoRescanCount = 0;
+                gLastRescanMs = 0;
+                gLastTlbFlushMs = 0;
+                gFacadeZeroCount = 0;
                 AstraEmitLog([NSString stringWithFormat:@"[Game] Phát hiện Free Fire PID %d", (int)candidate.pid]);
             }
             NSString *modErr = nil;
@@ -399,6 +409,11 @@ static void AstraRunGameTickAsync(void) {
             gLoggedModErrOnce = NO;
             gResolvedPID = -1;
             gDidAutoDumpPID = -1;
+            gConfirmedFacadePID = -1;
+            gAutoRescanCount = 0;
+            gLastRescanMs = 0;
+            gLastTlbFlushMs = 0;
+            gFacadeZeroCount = 0;
             atomic_store(&gDidAutoDumpMatch, false);
             atomic_store(&gDidAutoDumpZeroEnemies, false);
             atomic_store(&gLastInMatch, false);
@@ -407,15 +422,21 @@ static void AstraRunGameTickAsync(void) {
         }
     }
 
+    // Periodically flush software TLB (~every 500ms) so COW/compressed->decompressed heap pages never stick stale.
+    if (gGameProc.pid > 1 && atomic_load(&gHasValidOffsets) && (nowMs - gLastTlbFlushMs) >= 500) {
+        gLastTlbFlushMs = nowMs;
+        FFProcMemFlushTLB();
+    }
+
     // 2. Read scene & update overlay if attached and modules resolved
     static uint64_t sMatchEnterMs = 0;
-    static int32_t sFacadeZeroCount = 0;
     BOOL didDraw = NO;
     if (gGameProc.pid > 1 && atomic_load(&gHasValidOffsets) &&
         (settingsSnap.espEnabled || settingsSnap.wideCamEnabled || settingsSnap.aimEnabled || settingsSnap.showAimFov)) {
         FFSceneSnapshot scene = {0};
         if (FFSceneReadFrame(&gGameProc, &gGameOffsets, &settingsSnap, logicalSz, &scene) && scene.inMatch) {
-            sFacadeZeroCount = 0;
+            gFacadeZeroCount = 0;
+            gConfirmedFacadePID = gGameProc.pid;
             atomic_store(&gMatchMissCount, 0);
             atomic_store(&gLastInMatch, true);
             atomic_store(&gLastEnemies, scene.totalEnemyCount);
@@ -482,22 +503,34 @@ static void AstraRunGameTickAsync(void) {
             AstraUpdateSceneDebug(scene.debugReason, scene.rawPlayerCount,
                                   atomic_load(&gLastInMatch) ? YES : NO);
 
-            if (strncmp(scene.debugReason, "facade=0", 8) == 0 ||
-                strncmp(scene.debugReason, "sf=0", 4) == 0) {
-                sFacadeZeroCount++;
-                if (sFacadeZeroCount >= 12) {
-                    sFacadeZeroCount = 0;
+            BOOL facadeLiveConfirmed =
+                (strncmp(scene.debugReason, "facade=0", 8) != 0 &&
+                 strncmp(scene.debugReason, "facade_", 7) != 0);
+            if (facadeLiveConfirmed) {
+                gConfirmedFacadePID = gGameProc.pid;
+            }
+
+            // Never wipe verified modules or spam AUTO #1 when sf=0 / sf_comp / sf_nr (e.g. background compressed or lobby init).
+            if (strncmp(scene.debugReason, "facade=0", 8) == 0 &&
+                gConfirmedFacadePID != gGameProc.pid) {
+                gFacadeZeroCount++;
+                if (gFacadeZeroCount >= 40 &&
+                    gAutoRescanCount < 2 &&
+                    (gLastRescanMs == 0 || (nowMs - gLastRescanMs) >= 15000)) {
+                    gFacadeZeroCount = 0;
+                    gAutoRescanCount++;
+                    gLastRescanMs = nowMs;
                     FFProcMemResetModules();
                     gGameProc.unityFrameworkBase = 0;
                     gGameProc.globalMetadataAddr = 0;
                     atomic_store(&gHasValidOffsets, false);
                     gHasMetadataOffsets = NO;
                     gMetaWaitCount = 0;
-                    gDidAutoDumpPID = -1;
-                    AstraEmitLog(@"[Game] UF/facade=0 kéo dài -> tự động quét lại UnityFramework...");
+                    AstraEmitLog([NSString stringWithFormat:@"[Game] facade=0 trước init (lần %d/2) -> quét lại UnityFramework...",
+                                  gAutoRescanCount]);
                 }
             } else {
-                sFacadeZeroCount = 0;
+                gFacadeZeroCount = 0;
             }
 
             if ((nowMs - sLastAttachMs) >= 1200) {
@@ -516,6 +549,11 @@ static void AstraRunGameTickAsync(void) {
                     gMetaWaitCount = 0;
                     gResolvedPID = -1;
                     gDidAutoDumpPID = -1;
+                    gConfirmedFacadePID = -1;
+                    gAutoRescanCount = 0;
+                    gLastRescanMs = 0;
+                    gLastTlbFlushMs = 0;
+                    gFacadeZeroCount = 0;
                     atomic_store(&gDidAutoDumpMatch, false);
                     atomic_store(&gDidAutoDumpZeroEnemies, false);
                 }
@@ -737,6 +775,11 @@ void AstraHUDLaunch(AstraHUDConfig initialConfig,
         gLoggedProcMissOnce = NO;
         gLoggedModErrOnce = NO;
         gDidAutoDumpPID = -1;
+        gConfirmedFacadePID = -1;
+        gAutoRescanCount = 0;
+        gLastRescanMs = 0;
+        gLastTlbFlushMs = 0;
+        gFacadeZeroCount = 0;
         atomic_store(&gDidAutoDumpMatch, false);
         atomic_store(&gDidAutoDumpZeroEnemies, false);
         SBOverlaySetTestOverlay(atomic_load(&gTestOverlayActive));
@@ -823,6 +866,12 @@ void AstraHUDShutdown(void) {
     gHasMetadataOffsets = NO;
     gMetaWaitCount = 0;
     gResolvedPID = -1;
+    gDidAutoDumpPID = -1;
+    gConfirmedFacadePID = -1;
+    gAutoRescanCount = 0;
+    gLastRescanMs = 0;
+    gLastTlbFlushMs = 0;
+    gFacadeZeroCount = 0;
     if (krw_is_ready()) {
         krw_deinit();
     }

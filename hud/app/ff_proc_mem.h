@@ -20,6 +20,14 @@ typedef struct {
     uint64_t globalMetadataSize;
 } FFTargetProcessInfo;
 
+typedef NS_ENUM(int, FFMemReadStatus) {
+    FFMemReadOK = 0,
+    FFMemReadErrVA = 1,
+    FFMemReadErrKRW = 2,
+    FFMemReadErrPTENotResident = 3,
+    FFMemReadErrPAPT = 4,
+};
+
 /// Initializes the external kernel memory reader (probes vm_map & physical aperture on self).
 BOOL FFProcMemInit(NSString * _Nullable * _Nullable outError);
 
@@ -31,6 +39,20 @@ void FFProcMemResetModules(void);
 
 /// Flushes cached user->kernel 16KB page translations so remapped/recycled heap pages are re-walked.
 void FFProcMemFlushTLB(void);
+
+/// Diagnoses page-table translation failure reason (non-resident/compressed PTE vs KRW vs PAPT).
+FFMemReadStatus FFProcMemDiagnoseVA(uint64_t userVA,
+                                    uint64_t * _Nullable outPTE,
+                                    uint32_t * _Nullable outLevel);
+
+/// Reads a 64-bit pointer/value from target memory and reports detailed failure cause when NO.
+BOOL FFProcMemReadU64Status(uint64_t userVA,
+                            uint64_t *outValue,
+                            FFMemReadStatus * _Nullable outStatus,
+                            uint64_t * _Nullable outPTE);
+
+/// Formats a compact diagnostic string for a failed `FFMemReadStatus` / PTE pair.
+NSString *FFMemReadStatusDescription(FFMemReadStatus status, uint64_t pte);
 
 /// Attaches (read-only via kernel pmap) to a running process by name or bundle executable.
 BOOL FFProcMemAttachByNames(NSArray<NSString *> *names,

@@ -135,7 +135,15 @@ static BOOL FFMapPhysicalPage(uint64_t physPage, uint64_t *outKernelPage) {
     return NO;
 }
 
-static BOOL FFWalkPmap(uint64_t rootVA, uint64_t userVA, uint64_t *outKernelVA) {
+static BOOL FFWalkPmapWithDiag(uint64_t rootVA,
+                                uint64_t userVA,
+                                uint64_t * _Nullable outKernelVA,
+                                FFMemReadStatus * _Nullable outStatus,
+                                uint64_t * _Nullable outPTE,
+                                uint32_t * _Nullable outLevel) {
+    if (outStatus) *outStatus = FFMemReadErrVA;
+    if (outPTE) *outPTE = 0;
+    if (outLevel) *outLevel = 0;
     if (!rootVA || !userVA) return NO;
     // Userland virtual addresses live below 40/48-bit split.
     uint64_t va = userVA & 0x0000ffffffffffffULL;
@@ -150,32 +158,58 @@ static BOOL FFWalkPmap(uint64_t rootVA, uint64_t userVA, uint64_t *outKernelVA) 
 
     uint64_t tableVA = rootVA;
     for (unsigned level = 0; level < 3; ++level) {
+        if (outLevel) *outLevel = level;
         uint64_t idx = (va >> shifts[level]) & masks[level];
         uint64_t pte = 0;
-        if (!FFKRead64(tableVA + idx * 8, &pte)) return NO;
+        if (!FFKRead64(tableVA + idx * 8, &pte)) {
+            if (outStatus) *outStatus = FFMemReadErrKRW;
+            return NO;
+        }
+        if (outPTE) *outPTE = pte;
         uint64_t type = pte & 3ULL;
         if (level < 2) {
             if (level == 1 && type == 1ULL) {
                 // 32 MB L2 block descriptor on 16 KiB granule
                 uint64_t blockPA = (pte & kFFBlockMask) + (va & 0x1ffffffULL);
                 uint64_t kpage = 0;
-                if (!FFMapPhysicalPage(blockPA & ~kFFPageMask, &kpage)) return NO;
-                *outKernelVA = kpage + (va & kFFPageMask);
+                if (!FFMapPhysicalPage(blockPA & ~kFFPageMask, &kpage)) {
+                    if (outStatus) *outStatus = FFMemReadErrPAPT;
+                    return NO;
+                }
+                if (outKernelVA) *outKernelVA = kpage + (va & kFFPageMask);
+                if (outStatus) *outStatus = FFMemReadOK;
                 return YES;
             }
-            if (type != 3ULL) return NO;
+            if (type != 3ULL) {
+                if (outStatus) *outStatus = FFMemReadErrPTENotResident;
+                return NO;
+            }
             uint64_t nextPA = pte & kFFTableMask;
-            if (!FFMapPhysicalPage(nextPA, &tableVA)) return NO;
+            if (!FFMapPhysicalPage(nextPA, &tableVA)) {
+                if (outStatus) *outStatus = FFMemReadErrPAPT;
+                return NO;
+            }
         } else {
-            if (type != 3ULL) return NO;
+            if (type != 3ULL) {
+                if (outStatus) *outStatus = FFMemReadErrPTENotResident;
+                return NO;
+            }
             uint64_t pagePA = pte & kFFTableMask;
             uint64_t kpage = 0;
-            if (!FFMapPhysicalPage(pagePA, &kpage)) return NO;
-            *outKernelVA = kpage + (va & kFFPageMask);
+            if (!FFMapPhysicalPage(pagePA, &kpage)) {
+                if (outStatus) *outStatus = FFMemReadErrPAPT;
+                return NO;
+            }
+            if (outKernelVA) *outKernelVA = kpage + (va & kFFPageMask);
+            if (outStatus) *outStatus = FFMemReadOK;
             return YES;
         }
     }
     return NO;
+}
+
+static BOOL FFWalkPmap(uint64_t rootVA, uint64_t userVA, uint64_t *outKernelVA) {
+    return FFWalkPmapWithDiag(rootVA, userVA, outKernelVA, NULL, NULL, NULL);
 }
 
 static BOOL FFWalkPmapPTE(uint64_t rootVA, uint64_t userVA, uint64_t *outPTE) {
@@ -684,7 +718,11 @@ BOOL FFProcMemReadForTarget(const FFTargetProcessInfo *target, uint64_t userVA, 
         if (krw_kreadbuf(kva, dst, chunk) != KRWStatusOK) {
             uint64_t userPage = cursor & ~kFFPageMask;
             uint32_t slotIdx = (uint32_t)(((userPage >> 14) ^ (uint64_t)target->pid) & (FF_TLB_SIZE - 1));
-            gMem.tlb[slotIdx].gen = 0;
+            pthread_mutex_lock(&gFFMemLock);
+            if (gMem.tlb[slotIdx].pid == target->pid && gMem.tlb[slotIdx].userPage == userPage) {
+                gMem.tlb[slotIdx].gen = 0;
+            }
+            pthread_mutex_unlock(&gFFMemLock);
             return NO;
         }
         cursor += chunk;
@@ -720,6 +758,9 @@ BOOL FFProcMemWriteNoReadbackForTarget(const FFTargetProcessInfo *target, uint64
     if (!target || !target->pmapRootVA) return NO;
     if (size == 0) return YES;
     if (!input) return NO;
+    if (!krw_uses_socket_carrier()) {
+        return FFProcMemWriteForTarget(target, userVA, input, size);
+    }
     const uint8_t *src = (const uint8_t *)input;
     uint64_t cursor = userVA;
     size_t remaining = size;
@@ -738,7 +779,11 @@ BOOL FFProcMemWriteNoReadbackForTarget(const FFTargetProcessInfo *target, uint64
         while (pos + 8 <= chunk) {
             uint64_t word = 0;
             memcpy(&word, src + pos, 8);
-            if (krw_kwrite64_exact_noreadback(kva + pos, word) != KRWStatusOK) return NO;
+            if (krw_kwrite64_exact_noreadback(kva + pos, word) != KRWStatusOK) {
+                if (krw_kwritebuf(kva + pos, src + pos, chunk - pos) != KRWStatusOK) return NO;
+                pos = chunk;
+                break;
+            }
             pos += 8;
         }
         if (pos < chunk) {
@@ -779,6 +824,56 @@ BOOL FFProcMemWriteNoReadback(uint64_t userVA, const void *input, size_t size) {
 uint64_t FFProcReadU64(uint64_t userVA) {
     uint64_t v = 0;
     return FFProcMemRead(userVA, &v, sizeof(v)) ? v : 0;
+}
+
+FFMemReadStatus FFProcMemDiagnoseVA(uint64_t userVA, uint64_t *outPTE, uint32_t *outLevel) {
+    if (outPTE) *outPTE = 0;
+    if (outLevel) *outLevel = 0;
+    if (!gMem.hasTarget || !gMem.target.pmapRootVA) return FFMemReadErrKRW;
+    FFMemReadStatus st = FFMemReadErrVA;
+    FFWalkPmapWithDiag(gMem.target.pmapRootVA, userVA, NULL, &st, outPTE, outLevel);
+    return st;
+}
+
+BOOL FFProcMemReadU64Status(uint64_t userVA,
+                            uint64_t *outValue,
+                            FFMemReadStatus *outStatus,
+                            uint64_t *outPTE) {
+    uint64_t v = 0;
+    if (FFProcMemRead(userVA, &v, sizeof(v))) {
+        if (outValue) *outValue = v;
+        if (outStatus) *outStatus = FFMemReadOK;
+        if (outPTE) *outPTE = 0;
+        return YES;
+    }
+    if (outValue) *outValue = 0;
+    uint64_t pte = 0;
+    FFMemReadStatus st = FFProcMemDiagnoseVA(userVA, &pte, NULL);
+    if (outStatus) *outStatus = st;
+    if (outPTE) *outPTE = pte;
+    return NO;
+}
+
+NSString *FFMemReadStatusDescription(FFMemReadStatus status, uint64_t pte) {
+    switch (status) {
+        case FFMemReadOK:
+            return @"ok";
+        case FFMemReadErrVA:
+            return @"bad_va";
+        case FFMemReadErrKRW:
+            return @"krw_err";
+        case FFMemReadErrPTENotResident:
+            if ((pte & (UINT64_C(1) << 62)) != 0) {
+                return [NSString stringWithFormat:@"comp(pte=%#llx)", pte];
+            }
+            if (pte == 0) {
+                return @"unmapped(0)";
+            }
+            return [NSString stringWithFormat:@"nonres(pte=%#llx)", pte];
+        case FFMemReadErrPAPT:
+            return [NSString stringWithFormat:@"papt_miss(pte=%#llx)", pte];
+    }
+    return @"err";
 }
 uint32_t FFProcReadU32(uint64_t userVA) {
     uint32_t v = 0;
@@ -1016,9 +1111,15 @@ BOOL FFProcMemLocateGameModules(FFTargetProcessInfo *info, NSString **outError) 
     uint64_t metaSize = gMem.target.globalMetadataSize;
 
     // Re-validate cached UnityFramework mapping so a temporary launch mmap can never stick.
+    // Avoid discarding a verified UF base if the clean Mach-O header page was temporarily evicted while backgrounded.
     if (ufBase) {
-        BOOL ufValid = FFIsUserPageExecutable(&gMem.target, ufBase) &&
-                       (FFProcReadU32(ufBase) == MH_MAGIC_64);
+        uint64_t hdrPte = 0;
+        BOOL hasHdrPTE = FFWalkPmapPTE(gMem.target.pmapRootVA, ufBase, &hdrPte);
+        uint32_t hdrMagic = 0;
+        BOOL readMagicOK = FFProcMemRead(ufBase, &hdrMagic, sizeof(hdrMagic));
+        BOOL ufValid = readMagicOK
+            ? ((hdrMagic == MH_MAGIC_64) && FFIsUserPageExecutable(&gMem.target, ufBase))
+            : !hasHdrPTE;
         if (ufValid && metaAddr && ufSize > 0x1000000ULL &&
             metaAddr >= ufBase && metaAddr < ufBase + ufSize) {
             ufValid = NO;
