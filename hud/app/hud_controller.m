@@ -517,7 +517,7 @@ static void AstraRunGameTickAsync(void) {
                     AstraEmitLog(line);
                 });
                 (void)sCombatProbeAttempts;
-                sLastCombatProbeMs = AstraNowMs();
+                sLastCombatProbeMs = (uint64_t)([[NSDate date] timeIntervalSince1970] * 1000.0);
             }
             if ((scene.totalEnemyCount == 0 && sMatchEnterMs > 0 && (nowMs - sMatchEnterMs) >= 3500) ||
                 strcmp(scene.debugReason, "nocam") == 0) {
