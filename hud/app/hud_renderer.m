@@ -35,7 +35,7 @@ static const HUDDrawCache *HUDSharedDrawCache(void) {
         CGFloat cSh[4] = {0.0, 0.0, 0.0, 1.0};
         CGFloat cWh[4] = {1.0, 1.0, 1.0, 1.0};
         CGFloat cCr[4] = {1.0, 0.16, 0.22, 1.0};
-        CGFloat cIc[4] = {0.85, 0.95, 1.0, 1.0};
+        CGFloat cIc[4] = {0.74, 0.93, 1.0, 1.0};
         CGFloat cCy[4] = {0.25, 0.95, 1.0, 1.0};
         cache.colShadow  = CGColorCreate(cache.rgbSpace, cSh);
         cache.colWhite   = CGColorCreate(cache.rgbSpace, cWh);
@@ -129,9 +129,9 @@ static void HUDDrawOutlinedText(CGContextRef ctx,
 
         CGContextSaveGState(ctx);
         CGContextSetTextMatrix(ctx, CGAffineTransformMakeScale(1.0, -1.0));
-        const CGFloat ox[5] = {-0.85, 0.85, 0.0, 0.0, 0.75};
-        const CGFloat oy[5] = {0.0, 0.0, -0.85, 0.85, 1.0};
-        for (int k = 0; k < 5; ++k) {
+        const CGFloat ox[6] = {-0.85, 0.85, 0.0, 0.0, -0.65, 0.65};
+        const CGFloat oy[6] = {0.0, 0.0, -0.85, 0.85, 0.95, 0.95};
+        for (int k = 0; k < 6; ++k) {
             CGContextSetTextPosition(ctx, textX + ox[k], baselineY + oy[k]);
             CTLineDraw(shLine, ctx);
         }
@@ -147,70 +147,6 @@ static void HUDDrawOutlinedText(CGContextRef ctx,
     }
     if (fgLine) CFRelease(fgLine);
     if (shLine) CFRelease(shLine);
-}
-
-static void HUDDrawRoundedPillText(CGContextRef ctx,
-                                   NSString *text,
-                                   CGPoint centerPos,
-                                   CGFloat fontSize,
-                                   CGColorRef fgColor,
-                                   HUDRenderTargetBuffer *buf,
-                                   NSInteger uiOrientation) {
-    if (text.length == 0 || !HUDIsPointPlausible(centerPos)) return;
-    CTFontRef font = HUDCachedFontForSize(fontSize);
-    if (!font || !fgColor) return;
-
-    NSDictionary *attrs = @{
-        (__bridge NSString *)kCTFontAttributeName: (__bridge id)font,
-        (__bridge NSString *)kCTForegroundColorAttributeName: (__bridge id)fgColor,
-    };
-    CFAttributedStringRef attrStr = CFAttributedStringCreate(
-        kCFAllocatorDefault,
-        (__bridge CFStringRef)text,
-        (__bridge CFDictionaryRef)attrs);
-    if (!attrStr) return;
-
-    CTLineRef line = CTLineCreateWithAttributedString(attrStr);
-    CFRelease(attrStr);
-    if (!line) return;
-
-    CGFloat ascent = 0.0, descent = 0.0, leading = 0.0;
-    double lineWidth = CTLineGetTypographicBounds(line, &ascent, &descent, &leading);
-    CGFloat padX = 5.0;
-    CGFloat padY = 2.0;
-    CGFloat pillW = (CGFloat)lineWidth + padX * 2.0;
-    CGFloat pillH = ascent + descent + padY * 2.0;
-    CGRect pillRect = CGRectMake(centerPos.x - pillW * 0.5,
-                                 centerPos.y - pillH * 0.5,
-                                 pillW,
-                                 pillH);
-
-    // Opaque high-contrast pill backing avoids per-pixel alpha unpremultiplication division and shrinks PNG size
-    CGFloat radius = pillH * 0.42;
-    CGPathRef pillPath = CGPathCreateWithRoundedRect(pillRect, radius, radius, NULL);
-    CGContextSaveGState(ctx);
-    CGContextAddPath(ctx, pillPath);
-    CGContextSetRGBFillColor(ctx, 0.04, 0.06, 0.10, 1.0);
-    CGContextFillPath(ctx);
-
-    CGContextAddPath(ctx, pillPath);
-    CGContextSetRGBStrokeColor(ctx, 0.25, 0.29, 0.36, 1.0);
-    CGContextSetLineWidth(ctx, 0.7);
-    CGContextStrokePath(ctx);
-    CGPathRelease(pillPath);
-
-    CGContextSetTextMatrix(ctx, CGAffineTransformMakeScale(1.0, -1.0));
-    CGFloat textX = pillRect.origin.x + padX;
-    CGFloat baselineY = pillRect.origin.y + padY + ascent;
-    CGContextSetTextPosition(ctx, textX, baselineY);
-    CTLineDraw(line, ctx);
-    CGContextRestoreGState(ctx);
-
-    if (buf) {
-        HUDExpandDirtyPortraitRect(buf, uiOrientation, pillRect, 2.0);
-    }
-
-    CFRelease(line);
 }
 
 BOOL HUDRendererPrepareBuffer(HUDRenderTargetBuffer *buf,
@@ -371,6 +307,8 @@ void HUDRendererRenderScene(HUDRenderTargetBuffer *buf,
     const HUDDrawCache *cache = HUDSharedDrawCache();
     CGContextRef ctx = buf->cgContext;
     CGContextSaveGState(ctx);
+    CGContextSetLineCap(ctx, kCGLineCapRound);
+    CGContextSetLineJoin(ctx, kCGLineJoinRound);
     CGFloat logicalW = buf->widthPt;
     CGFloat logicalH = buf->heightPt;
     if (uiOrientation == 3) {
@@ -509,8 +447,8 @@ void HUDRendererRenderScene(HUDRenderTargetBuffer *buf,
             if (pct < 0.0f) pct = 0.0f;
             if (pct > 1.0f) pct = 1.0f;
 
-            CGFloat barW = 3.6;
-            CGFloat barGap = 4.5;
+            CGFloat barW = 3.0;
+            CGFloat barGap = 3.6;
             CGFloat barH = fmax(10.0, CGRectGetHeight(box));
             CGFloat barX = CGRectGetMinX(box) - barGap - barW;
             CGFloat barY = CGRectGetMinY(box);
@@ -557,7 +495,7 @@ void HUDRendererRenderScene(HUDRenderTargetBuffer *buf,
             }
         }
 
-        // 5. Player Name label above box & Distance label below box
+        // 5. Player Name label above box & Distance label below box (clean typography, no backing card)
         if (settings->showName) {
             NSString *nameStr = (p->name[0] != '\0')
                 ? [NSString stringWithUTF8String:p->name]
@@ -565,7 +503,7 @@ void HUDRendererRenderScene(HUDRenderTargetBuffer *buf,
             if (!nameStr || nameStr.length == 0) nameStr = @"Player";
             HUDDrawOutlinedText(ctx,
                                 nameStr,
-                                CGPointMake(CGRectGetMidX(box), CGRectGetMinY(box) - 8.5),
+                                CGPointMake(CGRectGetMidX(box), CGRectGetMinY(box) - 9.0),
                                 11.0,
                                 cache->colWhite,
                                 buf,
@@ -576,7 +514,7 @@ void HUDRendererRenderScene(HUDRenderTargetBuffer *buf,
             NSString *distStr = [NSString stringWithFormat:@"%.0fm", p->distanceMeters];
             HUDDrawOutlinedText(ctx,
                                 distStr,
-                                CGPointMake(CGRectGetMidX(box), CGRectGetMaxY(box) + 8.5),
+                                CGPointMake(CGRectGetMidX(box), CGRectGetMaxY(box) + 9.0),
                                 10.0,
                                 cache->colIceDist,
                                 buf,
@@ -588,41 +526,41 @@ void HUDRendererRenderScene(HUDRenderTargetBuffer *buf,
     if (!CGPathIsEmpty(tracerShadowPath)) {
         CGContextAddPath(ctx, tracerShadowPath);
         CGContextSetRGBStrokeColor(ctx, 0.0, 0.0, 0.0, 0.85);
-        CGContextSetLineWidth(ctx, 1.65);
+        CGContextSetLineWidth(ctx, 1.55);
         CGContextStrokePath(ctx);
 
         CGContextAddPath(ctx, tracerWhitePath);
         CGContextSetRGBStrokeColor(ctx, 1.0, 1.0, 1.0, 1.0);
-        CGContextSetLineWidth(ctx, 0.95);
+        CGContextSetLineWidth(ctx, 0.90);
         CGContextStrokePath(ctx);
     }
     if (boxCount > 0) {
         CGContextAddRects(ctx, boxRects, (size_t)boxCount);
         CGContextSetRGBStrokeColor(ctx, 0.0, 0.0, 0.0, 0.92);
-        CGContextSetLineWidth(ctx, 1.8);
+        CGContextSetLineWidth(ctx, 1.65);
         CGContextStrokePath(ctx);
 
         CGContextAddRects(ctx, boxRects, (size_t)boxCount);
         CGContextSetRGBStrokeColor(ctx, 1.0, 1.0, 1.0, 1.0);
-        CGContextSetLineWidth(ctx, 1.0);
+        CGContextSetLineWidth(ctx, 0.95);
         CGContextStrokePath(ctx);
     }
     if (!CGPathIsEmpty(skelShadowPath)) {
         CGContextAddPath(ctx, skelShadowPath);
         CGContextSetRGBStrokeColor(ctx, 0.0, 0.0, 0.0, 0.95);
-        CGContextSetLineWidth(ctx, 2.5);
+        CGContextSetLineWidth(ctx, 1.95);
         CGContextStrokePath(ctx);
     }
     if (!CGPathIsEmpty(skelWhitePath)) {
         CGContextAddPath(ctx, skelWhitePath);
         CGContextSetRGBStrokeColor(ctx, 1.0, 1.0, 1.0, 1.0);
-        CGContextSetLineWidth(ctx, 1.4);
+        CGContextSetLineWidth(ctx, 1.15);
         CGContextStrokePath(ctx);
     }
     if (!CGPathIsEmpty(skelRedPath)) {
         CGContextAddPath(ctx, skelRedPath);
         CGContextSetRGBStrokeColor(ctx, 1.0, 0.16, 0.24, 1.0);
-        CGContextSetLineWidth(ctx, 1.5);
+        CGContextSetLineWidth(ctx, 1.30);
         CGContextStrokePath(ctx);
     }
 
@@ -918,6 +856,8 @@ NSData *HUDRendererBuildDiagnosticTestPNG(HUDRenderTargetBuffer *buf,
     const HUDDrawCache *cache = HUDSharedDrawCache();
     CGContextRef ctx = buf->cgContext;
     CGContextSaveGState(ctx);
+    CGContextSetLineCap(ctx, kCGLineCapRound);
+    CGContextSetLineJoin(ctx, kCGLineJoinRound);
     CGFloat logicalW = buf->widthPt;
     CGFloat logicalH = buf->heightPt;
     if (uiOrientation == 3) {

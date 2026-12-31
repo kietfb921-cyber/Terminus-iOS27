@@ -129,13 +129,14 @@ void FFPopulateBaselineOffsets(FFGameOffsets *o) {
     o->followCamRotationOffset = 0x150;
 
     o->transformNodeTransformOffset = 0x10;
+    o->entityCachedTransformDictOffset = 0x48;
 
     o->boneOffsets[FFBoneHead] = 0xa98;
     o->boneOffsets[FFBoneNeck] = 0x25c0;
     o->boneOffsets[FFBoneSpine] = 0xa80;
     o->boneOffsets[FFBoneHips] = 0xaa0;
-    o->boneOffsets[FFBoneLeftShoulder] = 0xa88;
-    o->boneOffsets[FFBoneRightShoulder] = 0xa88;
+    o->boneOffsets[FFBoneLeftShoulder] = 0;
+    o->boneOffsets[FFBoneRightShoulder] = 0;
     o->boneOffsets[FFBoneLeftUpperArm] = 0x2590;
     o->boneOffsets[FFBoneRightUpperArm] = 0x2598;
     o->boneOffsets[FFBoneLeftForeArm] = 0x7b0;
@@ -147,6 +148,7 @@ void FFPopulateBaselineOffsets(FFGameOffsets *o) {
     o->boneOffsets[FFBoneLeftFoot] = 0x25a0;
     o->boneOffsets[FFBoneRightFoot] = 0x25a8;
     o->boneOffsets[FFBoneRoot] = 0x748;
+    o->spineChestOffset = 0xa88;
 
     // Eager Player::BNADPKBHBPA bone fields populated at avatar spawn/load
     o->eagerBoneOffsets[FFBoneHead] = 0x720;
@@ -164,6 +166,13 @@ void FFPopulateBaselineOffsets(FFGameOffsets *o) {
 
     o->playerBoneResolverOffset = 0x16b8;
     o->boneResolverDictOffset = 0x10;
+
+    o->playerLastAimInfoOffset = 0xf18;
+    o->playerLastAimTargetOffset = 0xf30;
+    o->aimInfoGameObjOffset = 0x18;
+    o->aimInfoColliderOffset = 0x20;
+    o->aimInfoPointOffset = 0x28;
+    o->aimInfoNormalOffset = 0x34;
 
     o->iceWallLevelIceWallOffset = 0x90;
     o->levelIceWallPosOffset = 0x1ec;
@@ -829,7 +838,7 @@ static NSString *FFCachePathForUUID(const uint8_t uuid[16]) {
     NSMutableString *hex = [NSMutableString stringWithCapacity:32];
     for (int i = 0; i < 16; ++i) [hex appendFormat:@"%02x", uuid[i]];
     NSString *docs = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents"];
-    return [docs stringByAppendingPathComponent:[NSString stringWithFormat:@"ff_offsets_v11_%@.plist", hex]];
+    return [docs stringByAppendingPathComponent:[NSString stringWithFormat:@"ff_offsets_v12_%@.plist", hex]];
 }
 
 static BOOL FFLoadCachedOffsets(const uint8_t uuid[16], FFGameOffsets *outOffsets) {
@@ -843,7 +852,10 @@ static BOOL FFLoadCachedOffsets(const uint8_t uuid[16], FFGameOffsets *outOffset
         !tmp.matchGameTypeInfoRVA || !tmp.baseGameTypeInfoRVA || !tmp.playerTypeInfoRVA ||
         tmp.matchGameTypeInfoRVA == tmp.gameFacadeTypeInfoRVA ||
         !tmp.playerTeamByteOffset || !tmp.gblbSightFlagOffset || !tmp.weaponStateMgrOffset ||
-        !tmp.playerBoneResolverOffset || !tmp.boneResolverDictOffset) return NO;
+        !tmp.playerBoneResolverOffset || !tmp.boneResolverDictOffset ||
+        !tmp.entityCachedTransformDictOffset ||
+        !tmp.playerLastAimInfoOffset || !tmp.playerLastAimTargetOffset ||
+        !tmp.aimInfoColliderOffset || !tmp.aimInfoPointOffset) return NO;
     tmp.resolvedSourceSummary = @"Động (Cache)";
     *outOffsets = tmp;
     return YES;
@@ -1053,6 +1065,13 @@ BOOL FFResolveDynamicOffsets(const FFTargetProcessInfo *procInfo,
         uint32_t repPoolTid = FFFindTypeDef(&ctx, "GCommon", "ReplicationDataPool");
         uint32_t repDataTid = FFFindTypeDef(&ctx, "GCommon", "ReplicationData");
         uint32_t tfNodeTid = FFFindTypeDef(&ctx, "GCommon", "TransformNode");
+        uint32_t entityTid = FFFindTypeDef(&ctx, "GCommon", "Entity");
+        if (entityTid != UINT32_MAX) {
+            uint32_t fCachedDic = FFFindFieldOffsetInType(&ctx, entityTid, "m_cachedTransformNodeDic", NULL);
+            if (fCachedDic != UINT32_MAX && fCachedDic >= 0x20 && fCachedDic <= 0x100) {
+                outOffsets->entityCachedTransformDictOffset = fCachedDic;
+            }
+        }
         uint32_t followCamTid = FFFindTypeDef(&ctx, "COW.GamePlay", "FollowCamera");
         uint32_t fovLerpTid = FFFindTypeDef(&ctx, "COW.GamePlay", "INFAMJJMHMD");
         uint32_t camCtrlTid = FFFindTypeDef(&ctx, "COW.GamePlay", "CameraControllerManager");
@@ -1670,8 +1689,6 @@ BOOL FFResolveDynamicOffsets(const FFTargetProcessInfo *procInfo,
                 {FFBoneNeck, "get_NeckBone"},
                 {FFBoneSpine, "get_SpineBoneTransform"},
                 {FFBoneHips, "get_HipsBoneTransform"},
-                {FFBoneLeftShoulder, "get_ShoulderBoneTransform"},
-                {FFBoneRightShoulder, "get_ShoulderBoneTransform"},
                 {FFBoneLeftUpperArm, "get_ArmBoneLeft"},
                 {FFBoneRightUpperArm, "get_ArmBoneRight"},
                 {FFBoneLeftForeArm, "get_LeftForeArmTF"},
@@ -1689,6 +1706,82 @@ BOOL FFResolveDynamicOffsets(const FFTargetProcessInfo *procInfo,
                 uint32_t boff = FFExtractGetterFieldOffset(fn, NO, YES);
                 if (boff >= 0x100 && boff < 0x3800) {
                     outOffsets->boneOffsets[boneMap[b].slot] = boff;
+                }
+            }
+            {
+                uint64_t shFn = FFFindACMethodAddr(&ctx, mr.ufBase, playerTid, "get_ShoulderBoneTransform", 0);
+                uint32_t shOff = FFExtractGetterFieldOffset(shFn, NO, YES);
+                if (shOff >= 0x100 && shOff < 0x3800) {
+                    outOffsets->spineChestOffset = shOff;
+                }
+            }
+
+            // Live PhysX crosshair raycast fields (LastAimingInfoFromWeapon & LastAimingTargetFromWeapon)
+            {
+                uint64_t aimInfoFn = FFFindACMethodAddr(&ctx, mr.ufBase, playerTid, "get_LastAimingInfoFromWeapon", 0);
+                uint32_t aimInfoOff = FFExtractGetterFieldOffset(aimInfoFn, NO, YES);
+                if (aimInfoOff >= 0x400 && aimInfoOff < 0x3800) {
+                    outOffsets->playerLastAimInfoOffset = aimInfoOff;
+                }
+                uint32_t fAdj = FFFindFieldOffsetInType(&ctx, playerTid, "LastAimingInfoFromWeaponAdjusted", NULL);
+                uint32_t aimInfoTypeIdx = UINT32_MAX;
+                uint32_t pu[24] = {0};
+                if (FFProcMemRead(ctx.metaBase + ctx.tdOff + (uint64_t)playerTid * ctx.tdStride, pu, ctx.tdStride)) {
+                    uint32_t pfStart = pu[8];
+                    uint32_t pfCnt = pu[17] & 0xffffU;
+                    uint64_t pfoArr = FFProcReadU64(ctx.fieldOffsetsTable + (uint64_t)playerTid * 8ULL);
+                    if (pfoArr && pfStart != 0xffffffffU) {
+                        uint32_t bestTargetOff = UINT32_MAX;
+                        for (uint32_t k = 0; k < pfCnt; ++k) {
+                            uint32_t f[3] = {0};
+                            if (!FFProcMemRead(ctx.metaBase + ctx.fOff + (uint64_t)(pfStart + k) * 12ULL, f, 12)) break;
+                            uint32_t foff = FFProcReadU32(pfoArr + (uint64_t)k * 4ULL);
+                            if (foff == outOffsets->playerLastAimInfoOffset) {
+                                aimInfoTypeIdx = f[1];
+                            }
+                            if (fAdj != UINT32_MAX && foff > fAdj && foff <= fAdj + 0x18U) {
+                                uint32_t tt = 0, subTid = UINT32_MAX;
+                                if (FFReadIl2CppTypeInfo(&ctx, f[1], &tt, &subTid) && tt == 18 && foff < bestTargetOff) {
+                                    bestTargetOff = foff;
+                                }
+                            }
+                        }
+                        if (bestTargetOff != UINT32_MAX) {
+                            outOffsets->playerLastAimTargetOffset = bestTargetOff;
+                        }
+                    }
+                }
+                if (aimInfoTypeIdx != UINT32_MAX) {
+                    uint32_t hitInfoTid = FFResolveTypeDefIndexFromIl2CppType(&ctx, aimInfoTypeIdx);
+                    if (hitInfoTid != UINT32_MAX) {
+                        uint32_t hu[24] = {0};
+                        if (FFProcMemRead(ctx.metaBase + ctx.tdOff + (uint64_t)hitInfoTid * ctx.tdStride, hu, ctx.tdStride)) {
+                            uint32_t hfStart = hu[8], hfCnt = hu[17] & 0xffffU;
+                            uint64_t hfoArr = FFProcReadU64(ctx.fieldOffsetsTable + (uint64_t)hitInfoTid * 8ULL);
+                            uint32_t vecCount = 0;
+                            if (hfoArr && hfStart != 0xffffffffU) {
+                                for (uint32_t k = 0; k < hfCnt; ++k) {
+                                    uint32_t f[3] = {0};
+                                    if (!FFProcMemRead(ctx.metaBase + ctx.fOff + (uint64_t)(hfStart + k) * 12ULL, f, 12)) break;
+                                    uint32_t foff = FFProcReadU32(hfoArr + (uint64_t)k * 4ULL);
+                                    uint32_t tt = 0, subTid = UINT32_MAX;
+                                    if (!FFReadIl2CppTypeInfo(&ctx, f[1], &tt, &subTid) || subTid == UINT32_MAX) continue;
+                                    uint32_t su[24] = {0};
+                                    if (!FFProcMemRead(ctx.metaBase + ctx.tdOff + (uint64_t)subTid * ctx.tdStride, su, ctx.tdStride)) continue;
+                                    NSString *sname = FFMetaStr(&ctx, su[0]);
+                                    if (tt == 18 && [sname isEqualToString:@"GameObject"] && foff >= 0x10 && foff <= 0x40) {
+                                        outOffsets->aimInfoGameObjOffset = foff;
+                                    } else if (tt == 18 && [sname isEqualToString:@"Collider"] && foff >= 0x10 && foff <= 0x40) {
+                                        outOffsets->aimInfoColliderOffset = foff;
+                                    } else if (tt == 17 && [sname isEqualToString:@"Vector3"] && foff >= 0x20 && foff <= 0x60) {
+                                        if (vecCount == 0) outOffsets->aimInfoPointOffset = foff;
+                                        else if (vecCount == 1) outOffsets->aimInfoNormalOffset = foff;
+                                        vecCount++;
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
 

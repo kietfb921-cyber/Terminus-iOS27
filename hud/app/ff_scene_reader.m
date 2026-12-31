@@ -2,6 +2,7 @@
 #import "ff_proc_mem.h"
 #import <math.h>
 #import <string.h>
+#import <time.h>
 
 typedef struct {
     float x, y, z, w;
@@ -40,6 +41,24 @@ static inline FFVec3 FFV3Sub(FFVec3 a, FFVec3 b) {
 static inline float FFV3Dist(FFVec3 a, FFVec3 b) {
     FFVec3 d = FFV3Sub(a, b);
     return sqrtf(d.x * d.x + d.y * d.y + d.z * d.z);
+}
+
+static inline float FFV3LenSq(FFVec3 v) {
+    return v.x * v.x + v.y * v.y + v.z * v.z;
+}
+
+static inline float FFV3Len(FFVec3 v) {
+    return sqrtf(FFV3LenSq(v));
+}
+
+static inline float FFV3Dot(FFVec3 a, FFVec3 b) {
+    return a.x * b.x + a.y * b.y + a.z * b.z;
+}
+
+static inline double FFNowSeconds(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
 }
 
 static inline FFVec3 FFRotateByQuat(FFVec4 q, FFVec3 v) {
@@ -319,13 +338,9 @@ static BOOL FFTfReadCachedNode(uint64_t tfAccess,
     return YES;
 }
 
-static BOOL FFReadNativeTransformWorldPos(uint64_t nativeTf,
-                                          const FFGameOffsets *off,
-                                          FFVec3 *outPos) {
-    if (!FFIsUserPtr(nativeTf)) return NO;
-
-    uint64_t tfAccess = FFProcReadU64(nativeTf + off->transformDataOffset);
-    int32_t index = FFProcReadS32(nativeTf + off->transformIndexOffset);
+static BOOL FFReadHierarchyIndexWorldPos(uint64_t tfAccess,
+                                           int32_t index,
+                                           FFVec3 *outPos) {
     if (!FFIsUserPtr(tfAccess) || index < 0 || index > 65536) return NO;
 
     uint64_t matrixArray = 0, parentArray = 0;
@@ -357,10 +372,18 @@ static BOOL FFReadNativeTransformWorldPos(uint64_t nativeTf,
     return YES;
 }
 
-static BOOL FFReadTransformWorldPos(uint64_t objOrTransformPtr,
-                                    const FFGameOffsets *off,
-                                    FFVec3 *outPos) {
-    if (!FFIsUserPtr(objOrTransformPtr)) return NO;
+static BOOL FFReadNativeTransformWorldPos(uint64_t nativeTf,
+                                          const FFGameOffsets *off,
+                                          FFVec3 *outPos) {
+    if (!FFIsUserPtr(nativeTf)) return NO;
+    uint64_t tfAccess = FFProcReadU64(nativeTf + off->transformDataOffset);
+    int32_t index = FFProcReadS32(nativeTf + off->transformIndexOffset);
+    return FFReadHierarchyIndexWorldPos(tfAccess, index, outPos);
+}
+
+static uint64_t FFExtractNativeTransformPtr(uint64_t objOrTransformPtr,
+                                            const FFGameOffsets *off) {
+    if (!FFIsUserPtr(objOrTransformPtr)) return 0;
 
     static uint32_t sTfResetGen = 0;
     static pid_t sTfPID = -1;
@@ -375,7 +398,7 @@ static BOOL FFReadTransformWorldPos(uint64_t objOrTransformPtr,
 
     uint64_t tfPtr = objOrTransformPtr;
     uint64_t klass = FFProcReadU64(tfPtr);
-    if (!FFIsUserPtr(klass)) return NO;
+    if (!FFIsUserPtr(klass)) return 0;
 
     BOOL isTransform = NO;
     if (klass == sTransformKlass) {
@@ -394,13 +417,33 @@ static BOOL FFReadTransformWorldPos(uint64_t objOrTransformPtr,
         }
     }
     if (!isTransform) {
-        // TransformNode wraps UnityEngine.Transform at +0x10
+        // TransformNode / ADMNGLOGIDL wraps UnityEngine.Transform at +0x10
         tfPtr = FFProcReadU64(tfPtr + off->transformNodeTransformOffset);
-        if (!FFIsUserPtr(tfPtr)) return NO;
+        if (!FFIsUserPtr(tfPtr)) return 0;
     }
 
     // UnityEngine.Transform->m_CachedPtr (+0x10) -> C++ Unity::Transform
-    uint64_t nativeTf = FFProcReadU64(tfPtr + 0x10);
+    return FFProcReadU64(tfPtr + 0x10);
+}
+
+static BOOL FFReadTransformHierarchyRef(uint64_t objOrTransformPtr,
+                                        const FFGameOffsets *off,
+                                        uint64_t *outTfAccess,
+                                        int32_t *outIndex) {
+    uint64_t nativeTf = FFExtractNativeTransformPtr(objOrTransformPtr, off);
+    if (!FFIsUserPtr(nativeTf)) return NO;
+    uint64_t tfAccess = FFProcReadU64(nativeTf + off->transformDataOffset);
+    int32_t index = FFProcReadS32(nativeTf + off->transformIndexOffset);
+    if (!FFIsUserPtr(tfAccess) || index < 0 || index > 65536) return NO;
+    if (outTfAccess) *outTfAccess = tfAccess;
+    if (outIndex) *outIndex = index;
+    return YES;
+}
+
+static BOOL FFReadTransformWorldPos(uint64_t objOrTransformPtr,
+                                    const FFGameOffsets *off,
+                                    FFVec3 *outPos) {
+    uint64_t nativeTf = FFExtractNativeTransformPtr(objOrTransformPtr, off);
     return FFReadNativeTransformWorldPos(nativeTf, off, outPos);
 }
 
@@ -1328,16 +1371,6 @@ static void FFApplyBoneDictName(const char *name,
                 outNodes[sl] = nodePtr;
                 ioPriMask[sl] = kExactMap[i].pri;
             }
-            if (strcmp(name, "bone_Spine1") == 0) {
-                if (1 >= ioPriMask[FFBoneLeftShoulder]) {
-                    outNodes[FFBoneLeftShoulder] = nodePtr;
-                    ioPriMask[FFBoneLeftShoulder] = 1;
-                }
-                if (1 >= ioPriMask[FFBoneRightShoulder]) {
-                    outNodes[FFBoneRightShoulder] = nodePtr;
-                    ioPriMask[FFBoneRightShoulder] = 1;
-                }
-            }
             return;
         }
     }
@@ -1347,7 +1380,7 @@ static void FFApplyBoneDictName(const char *name,
         static const struct { const char *sub; FFBoneSlot slot; } kBipMap[] = {
             {"Head",       FFBoneHead},
             {"Neck",       FFBoneNeck},
-            {"Spine1",     FFBoneLeftShoulder},
+            {"Spine1",     FFBoneSpine},
             {"Spine",      FFBoneSpine},
             {"Pelvis",     FFBoneHips},
             {"L Clavicle", FFBoneLeftShoulder},
@@ -1368,19 +1401,10 @@ static void FFApplyBoneDictName(const char *name,
         for (size_t i = 0; i < sizeof(kBipMap) / sizeof(kBipMap[0]); ++i) {
             if (strstr(name, kBipMap[i].sub) != NULL) {
                 FFBoneSlot sl = kBipMap[i].slot;
-                if (2 > ioPriMask[sl]) {
+                uint8_t pri = (strcmp(kBipMap[i].sub, "Spine1") == 0) ? 1 : 2;
+                if (pri > ioPriMask[sl]) {
                     outNodes[sl] = nodePtr;
-                    ioPriMask[sl] = 2;
-                }
-                if (strcmp(kBipMap[i].sub, "Spine1") == 0) {
-                    if (1 > ioPriMask[FFBoneSpine]) {
-                        outNodes[FFBoneSpine] = nodePtr;
-                        ioPriMask[FFBoneSpine] = 1;
-                    }
-                    if (1 > ioPriMask[FFBoneRightShoulder]) {
-                        outNodes[FFBoneRightShoulder] = nodePtr;
-                        ioPriMask[FFBoneRightShoulder] = 1;
-                    }
+                    ioPriMask[sl] = pri;
                 }
                 return;
             }
@@ -1388,62 +1412,29 @@ static void FFApplyBoneDictName(const char *name,
     }
 }
 
-static void FFGetPlayerBoneDictNodes(uint64_t playerPtr,
-                                     pid_t gamePID,
-                                     const FFGameOffsets *off,
-                                     uint64_t outNodes[FFBoneCount]) {
-    memset(outNodes, 0, sizeof(uint64_t) * FFBoneCount);
-    if (!FFIsUserPtr(playerPtr) || !off || !off->playerBoneResolverOffset || !off->boneResolverDictOffset) return;
+static void FFScanBoneNodeDict(uint64_t dictPtr,
+                               uint64_t outNodes[FFBoneCount],
+                               uint32_t ioPriMask[FFBoneCount],
+                               uint64_t *outEntriesPtr,
+                               int32_t *outDictCount) {
+    if (outEntriesPtr) *outEntriesPtr = 0;
+    if (outDictCount) *outDictCount = 0;
+    if (!FFIsUserPtr(dictPtr)) return;
 
-    uint64_t resolver = FFProcReadU64(playerPtr + off->playerBoneResolverOffset);
-    if (!FFIsUserPtr(resolver)) return;
-    uint64_t dict = FFProcReadU64(resolver + off->boneResolverDictOffset);
-    if (!FFIsUserPtr(dict)) return;
-
-    uint64_t entries = FFProcReadU64(dict + 0x18);
-    int32_t count = FFProcReadS32(dict + 0x20);
-    if (!FFIsUserPtr(entries) || count <= 0 || count > 160) return;
-
-    typedef struct {
-        uint64_t playerPtr;
-        uint64_t resolverPtr;
-        uint64_t entriesPtr;
-        int32_t dictCount;
-        uint64_t nodes[FFBoneCount];
-    } FFBoneDictCacheEntry;
-    static uint32_t sBoneCacheResetGen = 0;
-    static pid_t sBoneCachePID = -1;
-    static FFBoneDictCacheEntry sBoneCache[64];
-    static int sBoneCacheNext = 0;
-
-    if (sBoneCacheResetGen != gSceneResetGen || sBoneCachePID != gamePID) {
-        sBoneCacheResetGen = gSceneResetGen;
-        sBoneCachePID = gamePID;
-        memset(sBoneCache, 0, sizeof(sBoneCache));
-        sBoneCacheNext = 0;
-    }
-
-    for (int i = 0; i < 64; ++i) {
-        if (sBoneCache[i].playerPtr == playerPtr &&
-            sBoneCache[i].resolverPtr == resolver &&
-            sBoneCache[i].entriesPtr == entries &&
-            sBoneCache[i].dictCount == count) {
-            memcpy(outNodes, sBoneCache[i].nodes, sizeof(uint64_t) * FFBoneCount);
-            return;
-        }
-    }
+    uint64_t entries = FFProcReadU64(dictPtr + 0x18);
+    int32_t count = FFProcReadS32(dictPtr + 0x20);
+    if (!FFIsUserPtr(entries) || count <= 0 || count > 256) return;
+    if (outEntriesPtr) *outEntriesPtr = entries;
+    if (outDictCount) *outDictCount = count;
 
     uint32_t arrLen = FFProcReadU32(entries + 0x18);
     int32_t scanCount = ((uint32_t)count > arrLen) ? (int32_t)arrLen : count;
-    if (scanCount <= 0 || scanCount > 96) {
-        if (scanCount > 96) scanCount = 96;
-        else return;
-    }
+    if (scanCount <= 0) return;
+    if (scanCount > 128) scanCount = 128;
 
-    uint8_t entryBuf[96 * 24] = {0};
+    uint8_t entryBuf[128 * 24] = {0};
     if (!FFProcMemRead(entries + 0x20, entryBuf, (size_t)scanCount * 24ULL)) return;
 
-    uint32_t priMask[FFBoneCount] = {0};
     for (int32_t i = 0; i < scanCount; ++i) {
         const uint8_t *e = entryBuf + (size_t)i * 24ULL;
         int32_t hashCode = *(const int32_t *)e;
@@ -1466,8 +1457,68 @@ static void FFGetPlayerBoneDictNodes(uint64_t playerPtr,
             ascii[c] = (u < 0x80) ? (char)u : '?';
         }
         ascii[n] = '\0';
-        FFApplyBoneDictName(ascii, nodeVal, outNodes, priMask);
+        FFApplyBoneDictName(ascii, nodeVal, outNodes, ioPriMask);
     }
+}
+
+static void FFGetPlayerBoneDictNodes(uint64_t playerPtr,
+                                     pid_t gamePID,
+                                     const FFGameOffsets *off,
+                                     uint64_t outNodes[FFBoneCount]) {
+    memset(outNodes, 0, sizeof(uint64_t) * FFBoneCount);
+    if (!FFIsUserPtr(playerPtr) || !off) return;
+
+    uint64_t entDict = off->entityCachedTransformDictOffset
+        ? FFProcReadU64(playerPtr + off->entityCachedTransformDictOffset) : 0;
+    uint64_t entEntries = FFIsUserPtr(entDict) ? FFProcReadU64(entDict + 0x18) : 0;
+    int32_t entCount = FFIsUserPtr(entDict) ? FFProcReadS32(entDict + 0x20) : 0;
+
+    uint64_t resDict = 0;
+    if (off->playerBoneResolverOffset && off->boneResolverDictOffset) {
+        uint64_t resolver = FFProcReadU64(playerPtr + off->playerBoneResolverOffset);
+        if (FFIsUserPtr(resolver)) {
+            resDict = FFProcReadU64(resolver + off->boneResolverDictOffset);
+        }
+    }
+    uint64_t resEntries = FFIsUserPtr(resDict) ? FFProcReadU64(resDict + 0x18) : 0;
+    int32_t resCount = FFIsUserPtr(resDict) ? FFProcReadS32(resDict + 0x20) : 0;
+
+    if (!FFIsUserPtr(entEntries) && !FFIsUserPtr(resEntries)) return;
+
+    typedef struct {
+        uint64_t playerPtr;
+        uint64_t entEntries;
+        uint64_t resEntries;
+        int32_t entCount;
+        int32_t resCount;
+        uint64_t nodes[FFBoneCount];
+    } FFBoneDictCacheEntry;
+    static uint32_t sBoneCacheResetGen = 0;
+    static pid_t sBoneCachePID = -1;
+    static FFBoneDictCacheEntry sBoneCache[64];
+    static int sBoneCacheNext = 0;
+
+    if (sBoneCacheResetGen != gSceneResetGen || sBoneCachePID != gamePID) {
+        sBoneCacheResetGen = gSceneResetGen;
+        sBoneCachePID = gamePID;
+        memset(sBoneCache, 0, sizeof(sBoneCache));
+        sBoneCacheNext = 0;
+    }
+
+    for (int i = 0; i < 64; ++i) {
+        if (sBoneCache[i].playerPtr == playerPtr &&
+            sBoneCache[i].entEntries == entEntries &&
+            sBoneCache[i].resEntries == resEntries &&
+            sBoneCache[i].entCount == entCount &&
+            sBoneCache[i].resCount == resCount) {
+            memcpy(outNodes, sBoneCache[i].nodes, sizeof(uint64_t) * FFBoneCount);
+            return;
+        }
+    }
+
+    uint32_t priMask[FFBoneCount] = {0};
+    FFScanBoneNodeDict(entDict, outNodes, priMask, NULL, NULL);
+    FFScanBoneNodeDict(resDict, outNodes, priMask, NULL, NULL);
 
     FFBoneDictCacheEntry *slot = NULL;
     for (int i = 0; i < 64; ++i) {
@@ -1475,10 +1526,50 @@ static void FFGetPlayerBoneDictNodes(uint64_t playerPtr,
     }
     if (!slot) slot = &sBoneCache[(sBoneCacheNext++) & 63];
     slot->playerPtr = playerPtr;
-    slot->resolverPtr = resolver;
-    slot->entriesPtr = entries;
-    slot->dictCount = count;
+    slot->entEntries = entEntries;
+    slot->resEntries = resEntries;
+    slot->entCount = entCount;
+    slot->resCount = resCount;
     memcpy(slot->nodes, outNodes, sizeof(uint64_t) * FFBoneCount);
+}
+
+static BOOL FFReadPlayerBonePosAndNode(uint64_t playerPtr,
+                                       const FFGameOffsets *off,
+                                       const uint64_t *dictNodes,
+                                       FFBoneSlot slot,
+                                       FFVec3 *outPos,
+                                       uint64_t *outNodePtr) {
+    if (!FFIsUserPtr(playerPtr) || !off || slot >= FFBoneCount) return NO;
+    uint32_t boff = off->boneOffsets[slot];
+    if (boff) {
+        uint64_t node = FFProcReadU64(playerPtr + boff);
+        if (FFReadTransformWorldPos(node, off, outPos)) {
+            if (outNodePtr) *outNodePtr = node;
+            return YES;
+        }
+    }
+    uint32_t eoff = off->eagerBoneOffsets[slot];
+    if (eoff && eoff != boff) {
+        uint64_t enode = FFProcReadU64(playerPtr + eoff);
+        if (FFReadTransformWorldPos(enode, off, outPos)) {
+            if (outNodePtr) *outNodePtr = enode;
+            return YES;
+        }
+    }
+    if (dictNodes && FFIsUserPtr(dictNodes[slot])) {
+        if (FFReadTransformWorldPos(dictNodes[slot], off, outPos)) {
+            if (outNodePtr) *outNodePtr = dictNodes[slot];
+            return YES;
+        }
+    }
+    if (slot == FFBoneSpine && off->spineChestOffset) {
+        uint64_t snode = FFProcReadU64(playerPtr + off->spineChestOffset);
+        if (FFReadTransformWorldPos(snode, off, outPos)) {
+            if (outNodePtr) *outNodePtr = snode;
+            return YES;
+        }
+    }
+    return NO;
 }
 
 static BOOL FFReadPlayerBonePos(uint64_t playerPtr,
@@ -1486,19 +1577,429 @@ static BOOL FFReadPlayerBonePos(uint64_t playerPtr,
                                 const uint64_t *dictNodes,
                                 FFBoneSlot slot,
                                 FFVec3 *outPos) {
-    if (!FFIsUserPtr(playerPtr) || !off || slot >= FFBoneCount) return NO;
-    uint32_t boff = off->boneOffsets[slot];
-    if (boff) {
-        uint64_t node = FFProcReadU64(playerPtr + boff);
-        if (FFReadTransformWorldPos(node, off, outPos)) return YES;
+    return FFReadPlayerBonePosAndNode(playerPtr, off, dictNodes, slot, outPos, NULL);
+}
+
+static void FFRecoverLegChain(uint64_t tfAccess,
+                              uint64_t matrixArray,
+                              uint64_t parentArray,
+                              int32_t hipsIdx,
+                              FFVec3 hipsPos,
+                              int32_t footIdx,
+                              FFVec3 footPos,
+                              FFVec3 *ioThighPos,
+                              BOOL *ioThighValid,
+                              FFVec3 *ioKneePos,
+                              BOOL *ioKneeValid) {
+    if ((*ioThighValid && *ioKneeValid) || hipsIdx < 0 || footIdx < 0) return;
+    int32_t rawChain[10];
+    int rawLen = 0;
+    FFTransformNode tmp = {0};
+    int32_t cur = -1;
+    if (!FFTfReadCachedNode(tfAccess, matrixArray, parentArray, footIdx, &tmp, &cur)) return;
+    for (int step = 0; step < 10 && cur >= 0 && cur < 65536; ++step) {
+        if (cur == hipsIdx) break;
+        rawChain[rawLen++] = cur;
+        int32_t nextP = -1;
+        if (!FFTfReadCachedNode(tfAccess, matrixArray, parentArray, cur, &tmp, &nextP)) break;
+        cur = nextP;
     }
-    uint32_t eoff = off->eagerBoneOffsets[slot];
-    if (eoff && eoff != boff) {
-        uint64_t enode = FFProcReadU64(playerPtr + eoff);
-        if (FFReadTransformWorldPos(enode, off, outPos)) return YES;
+    if (cur != hipsIdx || rawLen == 0) return;
+
+    // Collect spatially distinct intermediate joints from bottom (near Foot) to top (near Hips)
+    FFVec3 joints[10];
+    int jCount = 0;
+    FFVec3 prevPos = footPos;
+    for (int k = 0; k < rawLen; ++k) {
+        FFVec3 p = {0};
+        if (!FFReadHierarchyIndexWorldPos(tfAccess, rawChain[k], &p)) continue;
+        if (FFV3Dist(p, prevPos) < 0.03f) continue;
+        if (FFV3Dist(p, hipsPos) < 0.03f) continue;
+        joints[jCount++] = p;
+        prevPos = p;
     }
-    if (dictNodes && FFIsUserPtr(dictNodes[slot])) {
-        if (FFReadTransformWorldPos(dictNodes[slot], off, outPos)) return YES;
+    if (jCount >= 2) {
+        if (!*ioKneeValid) {
+            *ioKneePos = joints[0];
+            *ioKneeValid = YES;
+        }
+        if (!*ioThighValid) {
+            *ioThighPos = joints[jCount - 1];
+            *ioThighValid = YES;
+        }
+    } else if (jCount == 1) {
+        float dHip = FFV3Dist(joints[0], hipsPos);
+        float dFoot = FFV3Dist(joints[0], footPos);
+        if (dHip < dFoot && !*ioThighValid) {
+            *ioThighPos = joints[0];
+            *ioThighValid = YES;
+        } else if (!*ioKneeValid) {
+            *ioKneePos = joints[0];
+            *ioKneeValid = YES;
+        }
+    }
+}
+
+static void FFRecoverSkeletonFromHierarchy(const FFGameOffsets *off,
+                                         const uint64_t nodePtrs[FFBoneCount],
+                                         FFVec3 ioPos[FFBoneCount],
+                                         BOOL ioValid[FFBoneCount]) {
+    BOOL needSpine = !ioValid[FFBoneSpine];
+    BOOL needLeftLeg = (!ioValid[FFBoneLeftThigh] || !ioValid[FFBoneLeftKnee]);
+    BOOL needRightLeg = (!ioValid[FFBoneRightThigh] || !ioValid[FFBoneRightKnee]);
+    BOOL needShoulders = (!ioValid[FFBoneLeftShoulder] && !ioValid[FFBoneRightShoulder]);
+    if (!needSpine && !needLeftLeg && !needRightLeg && !needShoulders) return;
+    if (!ioValid[FFBoneHips] || !FFIsUserPtr(nodePtrs[FFBoneHips])) return;
+
+    uint64_t hipsTf = 0;
+    int32_t hipsIdx = -1;
+    if (!FFReadTransformHierarchyRef(nodePtrs[FFBoneHips], off, &hipsTf, &hipsIdx)) return;
+
+    uint64_t matrixArray = 0, parentArray = 0;
+    if (!FFTfLookupArrays(hipsTf, &matrixArray, &parentArray)) return;
+
+    if (needLeftLeg && ioValid[FFBoneLeftFoot] && FFIsUserPtr(nodePtrs[FFBoneLeftFoot])) {
+        uint64_t fTf = 0;
+        int32_t fIdx = -1;
+        if (FFReadTransformHierarchyRef(nodePtrs[FFBoneLeftFoot], off, &fTf, &fIdx) && fTf == hipsTf) {
+            FFRecoverLegChain(hipsTf, matrixArray, parentArray,
+                              hipsIdx, ioPos[FFBoneHips],
+                              fIdx, ioPos[FFBoneLeftFoot],
+                              &ioPos[FFBoneLeftThigh], &ioValid[FFBoneLeftThigh],
+                              &ioPos[FFBoneLeftKnee], &ioValid[FFBoneLeftKnee]);
+        }
+    }
+
+    if (needRightLeg && ioValid[FFBoneRightFoot] && FFIsUserPtr(nodePtrs[FFBoneRightFoot])) {
+        uint64_t fTf = 0;
+        int32_t fIdx = -1;
+        if (FFReadTransformHierarchyRef(nodePtrs[FFBoneRightFoot], off, &fTf, &fIdx) && fTf == hipsTf) {
+            FFRecoverLegChain(hipsTf, matrixArray, parentArray,
+                              hipsIdx, ioPos[FFBoneHips],
+                              fIdx, ioPos[FFBoneRightFoot],
+                              &ioPos[FFBoneRightThigh], &ioValid[FFBoneRightThigh],
+                              &ioPos[FFBoneRightKnee], &ioValid[FFBoneRightKnee]);
+        }
+    }
+
+    if (needSpine && ioValid[FFBoneNeck] && FFIsUserPtr(nodePtrs[FFBoneNeck])) {
+        uint64_t nTf = 0;
+        int32_t nIdx = -1;
+        if (FFReadTransformHierarchyRef(nodePtrs[FFBoneNeck], off, &nTf, &nIdx) && nTf == hipsTf) {
+            int32_t rawChain[8];
+            int rawLen = 0;
+            FFTransformNode tmp = {0};
+            int32_t cur = -1;
+            if (FFTfReadCachedNode(hipsTf, matrixArray, parentArray, nIdx, &tmp, &cur)) {
+                for (int step = 0; step < 8 && cur >= 0 && cur < 65536; ++step) {
+                    if (cur == hipsIdx) break;
+                    rawChain[rawLen++] = cur;
+                    int32_t nextP = -1;
+                    if (!FFTfReadCachedNode(hipsTf, matrixArray, parentArray, cur, &tmp, &nextP)) break;
+                    cur = nextP;
+                }
+            }
+            if (cur == hipsIdx && rawLen > 0) {
+                FFVec3 sPos[8];
+                int sCount = 0;
+                for (int k = 0; k < rawLen; ++k) {
+                    FFVec3 p = {0};
+                    if (!FFReadHierarchyIndexWorldPos(hipsTf, rawChain[k], &p)) continue;
+                    if (FFV3Dist(p, ioPos[FFBoneNeck]) < 0.04f || FFV3Dist(p, ioPos[FFBoneHips]) < 0.04f) continue;
+                    sPos[sCount++] = p;
+                }
+                if (sCount > 0) {
+                    ioPos[FFBoneSpine] = sPos[sCount / 2];
+                    ioValid[FFBoneSpine] = YES;
+                }
+            }
+        }
+    }
+
+    if (needShoulders && ioValid[FFBoneLeftUpperArm] && ioValid[FFBoneRightUpperArm] &&
+        FFIsUserPtr(nodePtrs[FFBoneLeftUpperArm]) && FFIsUserPtr(nodePtrs[FFBoneRightUpperArm])) {
+        uint64_t lTf = 0, rTf = 0;
+        int32_t lIdx = -1, rIdx = -1;
+        if (FFReadTransformHierarchyRef(nodePtrs[FFBoneLeftUpperArm], off, &lTf, &lIdx) && lTf == hipsTf &&
+            FFReadTransformHierarchyRef(nodePtrs[FFBoneRightUpperArm], off, &rTf, &rIdx) && rTf == hipsTf) {
+            FFTransformNode tmp = {0};
+            int32_t lParent = -1, rParent = -1;
+            if (FFTfReadCachedNode(hipsTf, matrixArray, parentArray, lIdx, &tmp, &lParent) &&
+                FFTfReadCachedNode(hipsTf, matrixArray, parentArray, rIdx, &tmp, &rParent) &&
+                lParent >= 0 && rParent >= 0 && lParent != rParent &&
+                lParent != hipsIdx && rParent != hipsIdx) {
+                FFVec3 lPos = {0}, rPos = {0};
+                if (FFReadHierarchyIndexWorldPos(hipsTf, lParent, &lPos) &&
+                    FFReadHierarchyIndexWorldPos(hipsTf, rParent, &rPos) &&
+                    (!ioValid[FFBoneNeck] ||
+                     (FFV3Dist(lPos, ioPos[FFBoneNeck]) > 0.03f && FFV3Dist(rPos, ioPos[FFBoneNeck]) > 0.03f))) {
+                    ioPos[FFBoneLeftShoulder] = lPos;
+                    ioValid[FFBoneLeftShoulder] = YES;
+                    ioPos[FFBoneRightShoulder] = rPos;
+                    ioValid[FFBoneRightShoulder] = YES;
+                }
+            }
+        }
+    }
+}
+
+#pragma mark - Live PhysX Crosshair Wall/Container Occlusion
+
+#define FF_MAX_WALL_BLOCKED_TARGETS 24
+#define FF_MAX_WALL_PATCHES 48
+
+typedef struct {
+    BOOL hasWorldObstacle;
+    uint64_t hitTargetPtr;
+    uint64_t colliderPtr;
+    FFVec3 hitPos;
+    FFVec3 hitNormal;
+    FFVec3 hitDir;
+    float hitDist;
+} FFCrosshairPhysXHit;
+
+typedef struct {
+    uint64_t playerPtr;
+    FFVec3 aimAnchor;
+    FFVec3 camAnchor;
+    FFVec3 hitPos;
+    FFVec3 hitNormal;
+    double expiresAt;
+} FFWallBlockedTarget;
+
+typedef struct {
+    uint64_t colliderPtr;
+    FFVec3 hitPos;
+    FFVec3 hitNormal;
+    double expiresAt;
+} FFWallSurfacePatch;
+
+static uint32_t gWallCacheResetGen = 0;
+static pid_t gWallCachePID = -1;
+static uint64_t gWallCacheLocalPlayer = 0;
+static FFWallBlockedTarget gWallBlockedTargets[FF_MAX_WALL_BLOCKED_TARGETS];
+static int gWallBlockedNext = 0;
+static FFWallSurfacePatch gWallPatches[FF_MAX_WALL_PATCHES];
+static int gWallPatchNext = 0;
+
+static void FFResetWallOcclusionCachesIfNeeded(pid_t pid, uint64_t localPlayer) {
+    if (gWallCacheResetGen != gSceneResetGen ||
+        gWallCachePID != pid ||
+        gWallCacheLocalPlayer != localPlayer) {
+        gWallCacheResetGen = gSceneResetGen;
+        gWallCachePID = pid;
+        gWallCacheLocalPlayer = localPlayer;
+        memset(gWallBlockedTargets, 0, sizeof(gWallBlockedTargets));
+        gWallBlockedNext = 0;
+        memset(gWallPatches, 0, sizeof(gWallPatches));
+        gWallPatchNext = 0;
+    }
+}
+
+static void FFUpdatePhysXWallCaches(uint64_t localPlayer,
+                                    FFVec3 rayOrigin,
+                                    FFVec3 camForward,
+                                    const FFGameOffsets *off,
+                                    double nowSec,
+                                    FFCrosshairPhysXHit *outHit) {
+    memset(outHit, 0, sizeof(*outHit));
+    if (!FFIsUserPtr(localPlayer) || !off ||
+        !off->playerLastAimInfoOffset || !off->aimInfoColliderOffset || !off->aimInfoPointOffset) {
+        return;
+    }
+
+    uint64_t aimInfoPtr = FFProcReadU64(localPlayer + off->playerLastAimInfoOffset);
+    uint64_t aimTargetPtr = off->playerLastAimTargetOffset
+        ? FFProcReadU64(localPlayer + off->playerLastAimTargetOffset) : 0;
+    if (!FFIsUserPtr(aimTargetPtr)) aimTargetPtr = 0;
+    outHit->hitTargetPtr = aimTargetPtr;
+    if (!FFIsUserPtr(aimInfoPtr)) return;
+
+    uint64_t hitCol = FFProcReadU64(aimInfoPtr + off->aimInfoColliderOffset);
+    if (!FFIsUserPtr(hitCol)) return;
+
+    FFVec3 hitPos = {0}, hitNormal = {0};
+    if (!FFProcMemRead(aimInfoPtr + off->aimInfoPointOffset, &hitPos, sizeof(hitPos))) return;
+    if (!isfinite(hitPos.x) || !isfinite(hitPos.y) || !isfinite(hitPos.z)) return;
+    if (off->aimInfoNormalOffset) {
+        FFProcMemRead(aimInfoPtr + off->aimInfoNormalOffset, &hitNormal, sizeof(hitNormal));
+    }
+
+    FFVec3 toHit = FFV3Sub(hitPos, rayOrigin);
+    float hitDist = FFV3Len(toHit);
+    if (!isfinite(hitDist) || hitDist < 0.35f || hitDist > 320.0f) return;
+
+    FFVec3 hitDir = {toHit.x / hitDist, toHit.y / hitDist, toHit.z / hitDist};
+    float fwdCos = FFV3Dot(hitDir, camForward);
+    if (fwdCos < 0.88f) return;
+
+    float nLen = (isfinite(hitNormal.x) && isfinite(hitNormal.y) && isfinite(hitNormal.z))
+        ? FFV3Len(hitNormal) : 0.0f;
+    if (nLen > 0.5f && nLen < 1.5f) {
+        hitNormal.x /= nLen;
+        hitNormal.y /= nLen;
+        hitNormal.z /= nLen;
+    } else {
+        hitNormal = (FFVec3){0, 0, 0};
+    }
+
+    if (aimTargetPtr != 0) {
+        // FreeFire's own PhysX ray hit an enemy directly -> clear stale wall blocks along this clear sightline
+        for (int i = 0; i < FF_MAX_WALL_BLOCKED_TARGETS; ++i) {
+            if (gWallBlockedTargets[i].playerPtr == aimTargetPtr) {
+                gWallBlockedTargets[i].playerPtr = 0;
+            }
+        }
+        float segLenSq = hitDist * hitDist;
+        for (int i = 0; i < FF_MAX_WALL_PATCHES; ++i) {
+            FFWallSurfacePatch *wp = &gWallPatches[i];
+            if (wp->expiresAt <= nowSec) continue;
+            FFVec3 toPatch = FFV3Sub(wp->hitPos, rayOrigin);
+            float proj = FFV3Dot(toPatch, hitDir);
+            if (proj > 0.35f && proj < hitDist - 0.35f && proj * proj < segLenSq) {
+                FFVec3 closest = {rayOrigin.x + hitDir.x * proj,
+                                  rayOrigin.y + hitDir.y * proj,
+                                  rayOrigin.z + hitDir.z * proj};
+                if (FFV3Dist(closest, wp->hitPos) < 0.90f) {
+                    wp->expiresAt = 0.0;
+                }
+            }
+        }
+        return;
+    }
+
+    // PhysX hit a non-target solid world collider (container, wall, crate, rock, vehicle)
+    outHit->hasWorldObstacle = YES;
+    outHit->colliderPtr = hitCol;
+    outHit->hitPos = hitPos;
+    outHit->hitNormal = hitNormal;
+    outHit->hitDir = hitDir;
+    outHit->hitDist = hitDist;
+
+    // Cache non-horizontal obstacle patches (containers, walls, pillars, crates; skip flat ground/floors)
+    if (FFV3LenSq(hitNormal) > 0.5f && fabsf(hitNormal.y) < 0.78f) {
+        int reuse = -1;
+        int expired = -1;
+        for (int i = 0; i < FF_MAX_WALL_PATCHES; ++i) {
+            FFWallSurfacePatch *wp = &gWallPatches[i];
+            if (wp->expiresAt <= nowSec) {
+                if (expired < 0) expired = i;
+                continue;
+            }
+            if (FFV3Dot(wp->hitNormal, hitNormal) > 0.92f && FFV3Dist(wp->hitPos, hitPos) < 0.50f) {
+                reuse = i;
+                break;
+            }
+        }
+        int dstIdx = (reuse >= 0) ? reuse : ((expired >= 0) ? expired : ((gWallPatchNext++) % FF_MAX_WALL_PATCHES));
+        gWallPatches[dstIdx].colliderPtr = hitCol;
+        gWallPatches[dstIdx].hitPos = hitPos;
+        gWallPatches[dstIdx].hitNormal = hitNormal;
+        gWallPatches[dstIdx].expiresAt = nowSec + 3.5;
+    }
+}
+
+static void FFRecordBlockedTarget(uint64_t playerPtr,
+                                  FFVec3 aimPos,
+                                  FFVec3 rayOrigin,
+                                  const FFCrosshairPhysXHit *curHit,
+                                  double nowSec) {
+    int reuse = -1;
+    int expired = -1;
+    for (int i = 0; i < FF_MAX_WALL_BLOCKED_TARGETS; ++i) {
+        if (gWallBlockedTargets[i].playerPtr == playerPtr) {
+            reuse = i;
+            break;
+        }
+        if ((gWallBlockedTargets[i].playerPtr == 0 || gWallBlockedTargets[i].expiresAt <= nowSec) && expired < 0) {
+            expired = i;
+        }
+    }
+    int dst = (reuse >= 0) ? reuse : ((expired >= 0) ? expired : ((gWallBlockedNext++) % FF_MAX_WALL_BLOCKED_TARGETS));
+    gWallBlockedTargets[dst].playerPtr = playerPtr;
+    gWallBlockedTargets[dst].aimAnchor = aimPos;
+    gWallBlockedTargets[dst].camAnchor = rayOrigin;
+    gWallBlockedTargets[dst].hitPos = curHit->hitPos;
+    gWallBlockedTargets[dst].hitNormal = curHit->hitNormal;
+    gWallBlockedTargets[dst].expiresAt = nowSec + 2.0;
+}
+
+static BOOL FFIsTargetInWallMemory(uint64_t playerPtr,
+                                   FFVec3 checkPos,
+                                   FFVec3 rayOrigin,
+                                   double nowSec,
+                                   BOOL isPrimaryAimPoint) {
+    for (int i = 0; i < FF_MAX_WALL_BLOCKED_TARGETS; ++i) {
+        FFWallBlockedTarget *e = &gWallBlockedTargets[i];
+        if (e->playerPtr != playerPtr) continue;
+        if (e->expiresAt <= nowSec || FFV3Dist(rayOrigin, e->camAnchor) > 1.40f) {
+            if (isPrimaryAimPoint) e->playerPtr = 0;
+            return NO;
+        }
+        float moveTol = isPrimaryAimPoint ? 0.65f : 1.35f;
+        if (FFV3Dist(checkPos, e->aimAnchor) > moveTol) {
+            if (isPrimaryAimPoint) e->playerPtr = 0;
+            return NO;
+        }
+        if (FFV3LenSq(e->hitNormal) > 0.5f &&
+            FFV3Dot(FFV3Sub(rayOrigin, e->hitPos), e->hitNormal) < -0.10f) {
+            if (isPrimaryAimPoint) e->playerPtr = 0;
+            return NO;
+        }
+        return YES;
+    }
+    return NO;
+}
+
+static BOOL FFCrosshairHitBlocksSegment(uint64_t playerPtr,
+                                        FFVec3 rayOrigin,
+                                        FFVec3 targetPt,
+                                        const FFCrosshairPhysXHit *curHit,
+                                        double nowSec,
+                                        BOOL recordOnBlock) {
+    if (!curHit || !curHit->hasWorldObstacle || curHit->hitTargetPtr == playerPtr) return NO;
+    FFVec3 toPt = FFV3Sub(targetPt, rayOrigin);
+    float targetDist = FFV3Len(toPt);
+    if (!isfinite(targetDist) || targetDist <= curHit->hitDist + 0.45f) return NO;
+
+    FFVec3 dir = {toPt.x / targetDist, toPt.y / targetDist, toPt.z / targetDist};
+    float cosAng = FFV3Dot(dir, curHit->hitDir);
+    if (cosAng < 0.988f) return NO;
+
+    FFVec3 ptAtWall = {
+        rayOrigin.x + dir.x * curHit->hitDist,
+        rayOrigin.y + dir.y * curHit->hitDist,
+        rayOrigin.z + dir.z * curHit->hitDist,
+    };
+    float perpDist = FFV3Dist(ptAtWall, curHit->hitPos);
+    if (perpDist > (recordOnBlock ? 0.48f : 0.62f)) return NO;
+
+    if (recordOnBlock) {
+        FFRecordBlockedTarget(playerPtr, targetPt, rayOrigin, curHit, nowSec);
+    }
+    return YES;
+}
+
+static BOOL FFSegmentBlockedByWallPatches(FFVec3 rayOrigin, FFVec3 targetPt, double nowSec) {
+    FFVec3 seg = FFV3Sub(targetPt, rayOrigin);
+    for (int i = 0; i < FF_MAX_WALL_PATCHES; ++i) {
+        const FFWallSurfacePatch *wp = &gWallPatches[i];
+        if (wp->expiresAt <= nowSec) continue;
+        // Must stay on the front side of the cached obstacle face
+        if (FFV3Dot(FFV3Sub(rayOrigin, wp->hitPos), wp->hitNormal) < 0.08f) continue;
+
+        float denom = FFV3Dot(seg, wp->hitNormal);
+        if (denom >= -0.05f) continue;
+
+        float t = FFV3Dot(FFV3Sub(wp->hitPos, rayOrigin), wp->hitNormal) / denom;
+        if (t <= 0.04f || t >= 0.94f) continue;
+
+        float dx = (rayOrigin.x + seg.x * t) - wp->hitPos.x;
+        float dy = (rayOrigin.y + seg.y * t) - wp->hitPos.y;
+        float dz = (rayOrigin.z + seg.z * t) - wp->hitPos.z;
+        if (fabsf(dy) <= 0.95f && (dx * dx + dz * dz) <= (0.85f * 0.85f)) {
+            return YES;
+        }
     }
     return NO;
 }
@@ -1685,13 +2186,22 @@ BOOL FFSceneReadFrame(const FFTargetProcessInfo *procInfo,
     }
     FFMat4 viewProj = FFMat4Mul(&projMat, &worldToCam);
 
-    // Derive camera world position from inverse of WorldToCamera rotation*translation (-R^T * t)
+    // Derive camera world position & forward vector from WorldToCamera
     FFVec3 camPos = {
         -(worldToCam.m[0] * worldToCam.m[12] + worldToCam.m[1] * worldToCam.m[13] + worldToCam.m[2] * worldToCam.m[14]),
         -(worldToCam.m[4] * worldToCam.m[12] + worldToCam.m[5] * worldToCam.m[13] + worldToCam.m[6] * worldToCam.m[14]),
         -(worldToCam.m[8] * worldToCam.m[12] + worldToCam.m[9] * worldToCam.m[13] + worldToCam.m[10] * worldToCam.m[14]),
     };
     outScene->cameraPos = camPos;
+    float fwLenSq = worldToCam.m[2] * worldToCam.m[2] +
+                    worldToCam.m[6] * worldToCam.m[6] +
+                    worldToCam.m[10] * worldToCam.m[10];
+    float fwInv = (fwLenSq > 1e-8f) ? (1.0f / sqrtf(fwLenSq)) : 0.0f;
+    FFVec3 camForward = {
+        -worldToCam.m[2] * fwInv,
+        -worldToCam.m[6] * fwInv,
+        -worldToCam.m[10] * fwInv,
+    };
 
     // 3. Collect all Player instances across Match, MatchGame.m_ReplicationEntitis & BaseGame.sAllEntities
     uint64_t playerRootCls = off->playerTypeInfoRVA
@@ -1764,6 +2274,15 @@ BOOL FFSceneReadFrame(const FFTargetProcessInfo *procInfo,
         if (FFReadTransformWorldPos(followCamTf, off, &followCamPos) && FFV3Dist(followCamPos, camPos) < 2.5f) {
             rayOrigin = followCamPos;
         }
+    }
+
+    double nowSec = FFNowSeconds();
+    FFCrosshairPhysXHit curPhysXHit;
+    FFResetWallOcclusionCachesIfNeeded(procInfo->pid, localPlayer);
+    if (FFIsUserPtr(localPlayer) && fwInv > 0.0f && settings && (settings->showSkeleton || settings->aimEnabled)) {
+        FFUpdatePhysXWallCaches(localPlayer, rayOrigin, camForward, off, nowSec, &curPhysXHit);
+    } else {
+        memset(&curPhysXHit, 0, sizeof(curPhysXHit));
     }
 
     // 5. Build pending 3D enemy snapshots (re-projected after entity reads for zero-trailing camera sync)
@@ -1849,6 +2368,7 @@ BOOL FFSceneReadFrame(const FFTargetProcessInfo *procInfo,
             hasRoot = FFReadComponentWorldPos(p, off, &rootWorld);
         }
         if (!hasRoot && !hasHead) continue;
+        BOOL hasRealHead = hasHead;
         if (!hasRoot) rootWorld = (FFVec3){headWorld.x, headWorld.y - 1.65f, headWorld.z};
         if (!hasHead) headWorld = (FFVec3){rootWorld.x, rootWorld.y + 1.65f, rootWorld.z};
 
@@ -1856,9 +2376,24 @@ BOOL FFSceneReadFrame(const FFTargetProcessInfo *procInfo,
         if (dist > espMaxDist) continue;
 
         uint64_t dictNodes[FFBoneCount] = {0};
+        FFVec3 posePos[FFBoneCount] = {{0}};
+        uint64_t poseNodePtrs[FFBoneCount] = {0};
+        BOOL poseValid[FFBoneCount] = {NO};
         BOOL needDictBones = (settings && (settings->showSkeleton || (settings->aimEnabled && settings->aimBone > 0)));
         if (needDictBones) {
             FFGetPlayerBoneDictNodes(p, procInfo->pid, off, dictNodes);
+            for (NSUInteger b = 0; b < FFBoneRoot; ++b) {
+                poseValid[b] = FFReadPlayerBonePosAndNode(p, off, dictNodes, (FFBoneSlot)b,
+                                                          &posePos[b], &poseNodePtrs[b]);
+            }
+            if (!poseValid[FFBoneHead] && hasRealHead) {
+                posePos[FFBoneHead] = headWorld;
+                poseValid[FFBoneHead] = YES;
+                if (off->playerHeadTFOffset) {
+                    poseNodePtrs[FFBoneHead] = FFProcReadU64(p + off->playerHeadTFOffset);
+                }
+            }
+            FFRecoverSkeletonFromHierarchy(off, poseNodePtrs, posePos, poseValid);
         }
 
         // Bot identification via Player +0x518 (IsClientBot), +0x519 (IsSamoAI), +0xb9a (IsHangUpBotAgent), & NPC subclasses
@@ -1878,37 +2413,39 @@ BOOL FFSceneReadFrame(const FFTargetProcessInfo *procInfo,
         BOOL showInESP = (!isBot || (settings && settings->showBots));
         if (showInESP) totalEnemies++;
 
-        // Renderer occlusion / frustum culling ONLY gates Aimbot and red occluded skeleton lines (keeps wallhack ESP).
+        // Renderer occlusion + IceWalls + live PhysX container/wall blocker detection
         BOOL rendererVisible = FFCheckRendererVisibleFromAvatarMgr(avatarMgr, off);
 
-        // Evaluate Aimbot candidate inside FOV circle (0=Head cranium center, 1=Neck, 2=Belly/Spine)
+        // Evaluate Aimbot candidate inside FOV circle (strictly nearest to crosshair, skipping occluded targets)
         if (settings && settings->aimEnabled && rendererVisible && !(settings->aimIgnoreBots && isBot)) {
             // Bias slightly (+0.055m) above `bone_Head` pivot to land dead-center inside `HeadCollider` sphere (not chest/neck)
             FFVec3 aimPos = {headWorld.x, headWorld.y + 0.055f, headWorld.z};
             if (aimBoneMode == 1) {
-                FFVec3 neckPos = {0};
-                if (FFReadPlayerBonePos(p, off, dictNodes, FFBoneNeck, &neckPos)) {
-                    aimPos = neckPos;
+                if (poseValid[FFBoneNeck]) {
+                    aimPos = posePos[FFBoneNeck];
                 } else {
                     aimPos = (FFVec3){headWorld.x, headWorld.y - 0.12f, headWorld.z};
                 }
             } else if (aimBoneMode == 2) {
-                FFVec3 bellyPos = {0};
-                if (FFReadPlayerBonePos(p, off, dictNodes, FFBoneSpine, &bellyPos)) {
-                    aimPos = bellyPos;
-                } else if (FFReadPlayerBonePos(p, off, dictNodes, FFBoneLeftShoulder, &bellyPos)) {
-                    aimPos = bellyPos;
+                if (poseValid[FFBoneSpine]) {
+                    aimPos = posePos[FFBoneSpine];
                 } else {
                     aimPos = (FFVec3){rootWorld.x, rootWorld.y + 1.05f, rootWorld.z};
                 }
             }
 
-            BOOL wallBlocked = NO;
-            for (int w = 0; w < iceWallCount; ++w) {
-                if (FFSegmentIntersectsOBB(rayOrigin, aimPos, &iceWalls[w])) {
-                    wallBlocked = YES;
-                    break;
+            BOOL wallBlocked = FFIsTargetInWallMemory(p, aimPos, rayOrigin, nowSec, YES);
+            if (!wallBlocked) {
+                for (int w = 0; w < iceWallCount; ++w) {
+                    if (FFSegmentIntersectsOBB(rayOrigin, aimPos, &iceWalls[w])) {
+                        wallBlocked = YES;
+                        break;
+                    }
                 }
+            }
+            if (!wallBlocked) {
+                wallBlocked = FFCrosshairHitBlocksSegment(p, rayOrigin, aimPos, &curPhysXHit, nowSec, YES) ||
+                              FFSegmentBlockedByWallPatches(rayOrigin, aimPos, nowSec);
             }
 
             CGPoint aimScreen = CGPointZero;
@@ -1948,8 +2485,8 @@ BOOL FFSceneReadFrame(const FFTargetProcessInfo *procInfo,
 
         if (settings && settings->showSkeleton) {
             for (NSUInteger b = 0; b < FFBoneRoot; ++b) {
-                FFVec3 bpos = {0};
-                if (!FFReadPlayerBonePos(p, off, dictNodes, (FFBoneSlot)b, &bpos)) continue;
+                if (!poseValid[b]) continue;
+                FFVec3 bpos = posePos[b];
                 item.boneValid[b] = YES;
                 item.bonesWorld[b] = bpos;
                 BOOL occluded = !rendererVisible;
@@ -1960,6 +2497,11 @@ BOOL FFSceneReadFrame(const FFTargetProcessInfo *procInfo,
                             break;
                         }
                     }
+                }
+                if (!occluded) {
+                    occluded = FFSegmentBlockedByWallPatches(rayOrigin, bpos, nowSec) ||
+                               FFCrosshairHitBlocksSegment(p, rayOrigin, bpos, &curPhysXHit, nowSec, NO) ||
+                               FFIsTargetInWallMemory(p, bpos, rayOrigin, nowSec, NO);
                 }
                 item.boneOccluded[b] = occluded;
             }

@@ -146,17 +146,27 @@ typedef struct {
     uint32_t rendererSceneHandleOffset;         // +0x168 (native Unity::Renderer != -1)
     uint32_t followCamRotationOffset;           // +0x150 (Quaternion on FollowCamera)
 
-    // TransformNode wrapper
+    // TransformNode wrapper & Entity transform cache
     uint32_t transformNodeTransformOffset;      // +0x10
+    uint32_t entityCachedTransformDictOffset;   // +0x48 (GCommon.Entity.m_cachedTransformNodeDic)
 
     // Skeleton Bone Transform / TransformNode field offsets on Player
     uint32_t boneOffsets[FFBoneCount];
     uint32_t eagerBoneOffsets[FFBoneCount];
+    uint32_t spineChestOffset;                  // +0xa88 (get_ShoulderBoneTransform -> bone_Spine1)
     BOOL boneIsRawTransform[FFBoneCount];
 
     // JOACEPLLDFP bone resolver dictionary on Player (+0x16b8 -> +0x10 Dict<string, ADMNGLOGIDL>)
     uint32_t playerBoneResolverOffset;          // +0x16b8
     uint32_t boneResolverDictOffset;            // +0x10
+
+    // Live PhysX crosshair raycast results updated by Player.UpdateAiming
+    uint32_t playerLastAimInfoOffset;           // +0xf18 (COW.GamePlay.JNHPMNJDKEN*)
+    uint32_t playerLastAimTargetOffset;         // +0xf30 (FDAJGPHKDCE* Attackable target or 0 if obstacle)
+    uint32_t aimInfoGameObjOffset;              // +0x18 (UnityEngine.GameObject)
+    uint32_t aimInfoColliderOffset;             // +0x20 (UnityEngine.Collider)
+    uint32_t aimInfoPointOffset;                // +0x28 (Vector3 hitPoint)
+    uint32_t aimInfoNormalOffset;               // +0x34 (Vector3 hitNormal)
 
     // IceWall (Gloo Wall) offsets
     uint32_t iceWallLevelIceWallOffset;         // +0x90
