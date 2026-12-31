@@ -25,6 +25,12 @@ typedef struct {
     FFVec3 halfExtents;
 } FFIceWallOBB;
 
+static BOOL gFOVModified = NO;
+static float gOriginalFOV = 60.0f;
+static uint32_t gSceneResetGen = 1;
+static pid_t gSceneActivePID = -1;
+static BOOL gAimTargetActive = NO;
+
 #pragma mark - Math Helpers
 
 static inline FFVec3 FFV3Sub(FFVec3 a, FFVec3 b) {
@@ -630,12 +636,6 @@ static void FFCollectPlayersFromHashSet(uint64_t setObj,
 }
 
 #pragma mark - Camera Resolution & FOV Control
-
-static BOOL gFOVModified = NO;
-static float gOriginalFOV = 60.0f;
-static uint32_t gSceneResetGen = 1;
-static pid_t gSceneActivePID = -1;
-static BOOL gAimTargetActive = NO;
 
 void FFSceneResetState(void) {
     gFOVModified = NO;

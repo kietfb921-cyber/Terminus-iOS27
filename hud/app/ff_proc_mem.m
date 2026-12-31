@@ -31,8 +31,6 @@ typedef struct {
 #define FF_PAPT_MAX 64
 #define FF_TLB_SIZE 2048
 
-extern KRWStatus krw_kwrite64_exact_noreadback(uint64_t addr, uint64_t value);
-
 typedef struct {
     uint64_t userPage;
     uint64_t kernelPage;
