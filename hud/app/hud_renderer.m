@@ -614,13 +614,15 @@ void HUDRendererRenderScene(HUDRenderTargetBuffer *buf,
         CGContextStrokePath(ctx);
     }
     if (boxCount > 0) {
+        CGContextAddRects(ctx, boxRects, (size_t)boxCount);
         CGContextSetRGBStrokeColor(ctx, 0.0, 0.0, 0.0, 0.92);
         CGContextSetLineWidth(ctx, 1.8);
-        CGContextStrokeRects(ctx, boxRects, (size_t)boxCount);
+        CGContextStrokePath(ctx);
 
+        CGContextAddRects(ctx, boxRects, (size_t)boxCount);
         CGContextSetRGBStrokeColor(ctx, 1.0, 1.0, 1.0, 1.0);
         CGContextSetLineWidth(ctx, 1.0);
-        CGContextStrokeRects(ctx, boxRects, (size_t)boxCount);
+        CGContextStrokePath(ctx);
     }
     if (!CGPathIsEmpty(skelShadowPath)) {
         CGContextAddPath(ctx, skelShadowPath);
