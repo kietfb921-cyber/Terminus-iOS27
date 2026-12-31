@@ -7,6 +7,27 @@ struct AstraLogEntry: Identifiable {
     let text: String
 }
 
+struct AstraSettingsSignature: Equatable {
+    var espEnabled: Bool
+    var showBots: Bool
+    var showLine: Bool
+    var showBox: Bool
+    var showHP: Bool
+    var showName: Bool
+    var showDistance: Bool
+    var showSkeleton: Bool
+    var espMaxDistance: Double
+    var wideCamEnabled: Bool
+    var wideCamFOV: Double
+    var aimEnabled: Bool
+    var showAimFov: Bool
+    var aimIgnoreBots: Bool
+    var aimFovRadius: Double
+    var aimBone: Int32
+    var aimTrigger: Int32
+    var orientationMode: Int
+}
+
 final class AstraHUDModel: ObservableObject {
     @Published var phase: AstraPhase = .idle
     @Published var progress: Float = 0.0
@@ -133,6 +154,29 @@ final class AstraHUDModel: ObservableObject {
         ud.set(orientationMode, forKey: DefaultsKey.orientationMode)
     }
 
+    var settingsSignature: AstraSettingsSignature {
+        AstraSettingsSignature(
+            espEnabled: espEnabled,
+            showBots: showBots,
+            showLine: showLine,
+            showBox: showBox,
+            showHP: showHP,
+            showName: showName,
+            showDistance: showDistance,
+            showSkeleton: showSkeleton,
+            espMaxDistance: espMaxDistance,
+            wideCamEnabled: wideCamEnabled,
+            wideCamFOV: wideCamFOV,
+            aimEnabled: aimEnabled,
+            showAimFov: showAimFov,
+            aimIgnoreBots: aimIgnoreBots,
+            aimFovRadius: aimFovRadius,
+            aimBone: aimBone,
+            aimTrigger: aimTrigger,
+            orientationMode: orientationMode
+        )
+    }
+
     func pushConfigLive() {
         guard !isRestoringSettings else { return }
         saveConfig()
@@ -208,6 +252,7 @@ final class AstraHUDModel: ObservableObject {
                 self?.appendLog(line)
             }
         )
+        AstraHUDSetOrientationMode(orientationMode)
     }
 
     func toggleFloatingVisibility() {
@@ -714,24 +759,9 @@ struct AstraSettingsSheet: View {
             }
         }
         .preferredColorScheme(.dark)
-        .onChange(of: model.espEnabled) { _, _ in model.pushConfigLive() }
-        .onChange(of: model.showBots) { _, _ in model.pushConfigLive() }
-        .onChange(of: model.showLine) { _, _ in model.pushConfigLive() }
-        .onChange(of: model.showBox) { _, _ in model.pushConfigLive() }
-        .onChange(of: model.showHP) { _, _ in model.pushConfigLive() }
-        .onChange(of: model.showName) { _, _ in model.pushConfigLive() }
-        .onChange(of: model.showDistance) { _, _ in model.pushConfigLive() }
-        .onChange(of: model.showSkeleton) { _, _ in model.pushConfigLive() }
-        .onChange(of: model.espMaxDistance) { _, _ in model.pushConfigLive() }
-        .onChange(of: model.aimEnabled) { _, _ in model.pushConfigLive() }
-        .onChange(of: model.showAimFov) { _, _ in model.pushConfigLive() }
-        .onChange(of: model.aimIgnoreBots) { _, _ in model.pushConfigLive() }
-        .onChange(of: model.aimFovRadius) { _, _ in model.pushConfigLive() }
-        .onChange(of: model.aimBone) { _, _ in model.pushConfigLive() }
-        .onChange(of: model.aimTrigger) { _, _ in model.pushConfigLive() }
-        .onChange(of: model.wideCamEnabled) { _, _ in model.pushConfigLive() }
-        .onChange(of: model.wideCamFOV) { _, _ in model.pushConfigLive() }
-        .onChange(of: model.orientationMode) { _, _ in model.pushConfigLive() }
+        .onChange(of: model.settingsSignature) { _, _ in
+            model.pushConfigLive()
+        }
     }
 
     private var espSection: some View {
