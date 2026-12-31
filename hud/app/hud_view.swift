@@ -22,7 +22,7 @@ final class AstraHUDModel: ObservableObject {
     ]
     @Published var logSerial: Int = 1
 
-    // Default telemetry presets controlled live from the SpringBoard Floating Menu
+    // Persistent HUD presets stored via UserDefaults
     @Published var espEnabled: Bool = true
     @Published var showBots: Bool = false
     @Published var showLine: Bool = true
@@ -42,7 +42,100 @@ final class AstraHUDModel: ObservableObject {
     @Published var aimTrigger: Int32 = 3
     @Published var orientationMode: Int = 0
 
+    private var isRestoringSettings: Bool = false
+
+    private enum DefaultsKey {
+        static let espEnabled      = "AstraHUD.espEnabled"
+        static let showBots        = "AstraHUD.showBots"
+        static let showLine        = "AstraHUD.showLine"
+        static let showBox         = "AstraHUD.showBox"
+        static let showHP          = "AstraHUD.showHP"
+        static let showName        = "AstraHUD.showName"
+        static let showDistance    = "AstraHUD.showDistance"
+        static let showSkeleton    = "AstraHUD.showSkeleton"
+        static let espMaxDistance  = "AstraHUD.espMaxDistance"
+        static let wideCamEnabled  = "AstraHUD.wideCamEnabled"
+        static let wideCamFOV      = "AstraHUD.wideCamFOV"
+        static let aimEnabled      = "AstraHUD.aimEnabled"
+        static let showAimFov      = "AstraHUD.showAimFov"
+        static let aimIgnoreBots   = "AstraHUD.aimIgnoreBots"
+        static let aimFovRadius    = "AstraHUD.aimFovRadius"
+        static let aimBone         = "AstraHUD.aimBone"
+        static let aimTrigger      = "AstraHUD.aimTrigger"
+        static let orientationMode = "AstraHUD.orientationMode"
+    }
+
+    init() {
+        loadSavedConfig()
+    }
+
+    private static func loadBool(_ key: String, defaultVal: Bool) -> Bool {
+        let ud = UserDefaults.standard
+        return ud.object(forKey: key) != nil ? ud.bool(forKey: key) : defaultVal
+    }
+
+    private static func loadDouble(_ key: String, defaultVal: Double, minVal: Double, maxVal: Double) -> Double {
+        let ud = UserDefaults.standard
+        guard let num = ud.object(forKey: key) as? NSNumber else { return defaultVal }
+        let v = num.doubleValue
+        guard v.isFinite else { return defaultVal }
+        return min(max(v, minVal), maxVal)
+    }
+
+    private static func loadInt(_ key: String, defaultVal: Int, minVal: Int, maxVal: Int) -> Int {
+        let ud = UserDefaults.standard
+        guard let num = ud.object(forKey: key) as? NSNumber else { return defaultVal }
+        return min(max(num.intValue, minVal), maxVal)
+    }
+
+    private func loadSavedConfig() {
+        isRestoringSettings = true
+        defer { isRestoringSettings = false }
+        espEnabled      = Self.loadBool(DefaultsKey.espEnabled, defaultVal: true)
+        showBots        = Self.loadBool(DefaultsKey.showBots, defaultVal: false)
+        showLine        = Self.loadBool(DefaultsKey.showLine, defaultVal: true)
+        showBox         = Self.loadBool(DefaultsKey.showBox, defaultVal: true)
+        showHP          = Self.loadBool(DefaultsKey.showHP, defaultVal: true)
+        showName        = Self.loadBool(DefaultsKey.showName, defaultVal: true)
+        showDistance    = Self.loadBool(DefaultsKey.showDistance, defaultVal: true)
+        showSkeleton    = Self.loadBool(DefaultsKey.showSkeleton, defaultVal: true)
+        espMaxDistance  = Self.loadDouble(DefaultsKey.espMaxDistance, defaultVal: 300.0, minVal: 50.0, maxVal: 500.0)
+        wideCamEnabled  = Self.loadBool(DefaultsKey.wideCamEnabled, defaultVal: false)
+        wideCamFOV      = Self.loadDouble(DefaultsKey.wideCamFOV, defaultVal: 60.0, minVal: 50.0, maxVal: 115.0)
+        aimEnabled      = Self.loadBool(DefaultsKey.aimEnabled, defaultVal: false)
+        showAimFov      = Self.loadBool(DefaultsKey.showAimFov, defaultVal: true)
+        aimIgnoreBots   = Self.loadBool(DefaultsKey.aimIgnoreBots, defaultVal: false)
+        aimFovRadius    = Self.loadDouble(DefaultsKey.aimFovRadius, defaultVal: 110.0, minVal: 40.0, maxVal: 260.0)
+        aimBone         = Int32(Self.loadInt(DefaultsKey.aimBone, defaultVal: 0, minVal: 0, maxVal: 2))
+        aimTrigger      = Int32(Self.loadInt(DefaultsKey.aimTrigger, defaultVal: 3, minVal: 0, maxVal: 3))
+        orientationMode = Self.loadInt(DefaultsKey.orientationMode, defaultVal: 0, minVal: 0, maxVal: 3)
+    }
+
+    private func saveConfig() {
+        let ud = UserDefaults.standard
+        ud.set(espEnabled, forKey: DefaultsKey.espEnabled)
+        ud.set(showBots, forKey: DefaultsKey.showBots)
+        ud.set(showLine, forKey: DefaultsKey.showLine)
+        ud.set(showBox, forKey: DefaultsKey.showBox)
+        ud.set(showHP, forKey: DefaultsKey.showHP)
+        ud.set(showName, forKey: DefaultsKey.showName)
+        ud.set(showDistance, forKey: DefaultsKey.showDistance)
+        ud.set(showSkeleton, forKey: DefaultsKey.showSkeleton)
+        ud.set(espMaxDistance, forKey: DefaultsKey.espMaxDistance)
+        ud.set(wideCamEnabled, forKey: DefaultsKey.wideCamEnabled)
+        ud.set(wideCamFOV, forKey: DefaultsKey.wideCamFOV)
+        ud.set(aimEnabled, forKey: DefaultsKey.aimEnabled)
+        ud.set(showAimFov, forKey: DefaultsKey.showAimFov)
+        ud.set(aimIgnoreBots, forKey: DefaultsKey.aimIgnoreBots)
+        ud.set(aimFovRadius, forKey: DefaultsKey.aimFovRadius)
+        ud.set(Int(aimBone), forKey: DefaultsKey.aimBone)
+        ud.set(Int(aimTrigger), forKey: DefaultsKey.aimTrigger)
+        ud.set(orientationMode, forKey: DefaultsKey.orientationMode)
+    }
+
     func pushConfigLive() {
+        guard !isRestoringSettings else { return }
+        saveConfig()
         AstraHUDUpdateConfig(makeConfig())
         AstraHUDSetOrientationMode(orientationMode)
     }
@@ -90,6 +183,7 @@ final class AstraHUDModel: ObservableObject {
             },
             { [weak self] updated in
                 guard let self = self else { return }
+                self.isRestoringSettings = true
                 self.espEnabled = updated.espEnabled
                 self.showBots = updated.showBots
                 self.showLine = updated.showLine
@@ -107,6 +201,8 @@ final class AstraHUDModel: ObservableObject {
                 self.aimFovRadius = Double(updated.aimFovRadius)
                 self.aimBone = updated.aimBone
                 self.aimTrigger = updated.aimTrigger
+                self.isRestoringSettings = false
+                self.saveConfig()
             },
             { [weak self] line in
                 self?.appendLog(line)
@@ -618,24 +714,24 @@ struct AstraSettingsSheet: View {
             }
         }
         .preferredColorScheme(.dark)
-        .onChange(of: model.espEnabled) { _ in model.pushConfigLive() }
-        .onChange(of: model.showBots) { _ in model.pushConfigLive() }
-        .onChange(of: model.showLine) { _ in model.pushConfigLive() }
-        .onChange(of: model.showBox) { _ in model.pushConfigLive() }
-        .onChange(of: model.showHP) { _ in model.pushConfigLive() }
-        .onChange(of: model.showName) { _ in model.pushConfigLive() }
-        .onChange(of: model.showDistance) { _ in model.pushConfigLive() }
-        .onChange(of: model.showSkeleton) { _ in model.pushConfigLive() }
-        .onChange(of: model.espMaxDistance) { _ in model.pushConfigLive() }
-        .onChange(of: model.aimEnabled) { _ in model.pushConfigLive() }
-        .onChange(of: model.showAimFov) { _ in model.pushConfigLive() }
-        .onChange(of: model.aimIgnoreBots) { _ in model.pushConfigLive() }
-        .onChange(of: model.aimFovRadius) { _ in model.pushConfigLive() }
-        .onChange(of: model.aimBone) { _ in model.pushConfigLive() }
-        .onChange(of: model.aimTrigger) { _ in model.pushConfigLive() }
-        .onChange(of: model.wideCamEnabled) { _ in model.pushConfigLive() }
-        .onChange(of: model.wideCamFOV) { _ in model.pushConfigLive() }
-        .onChange(of: model.orientationMode) { _ in model.pushConfigLive() }
+        .onChange(of: model.espEnabled) { _, _ in model.pushConfigLive() }
+        .onChange(of: model.showBots) { _, _ in model.pushConfigLive() }
+        .onChange(of: model.showLine) { _, _ in model.pushConfigLive() }
+        .onChange(of: model.showBox) { _, _ in model.pushConfigLive() }
+        .onChange(of: model.showHP) { _, _ in model.pushConfigLive() }
+        .onChange(of: model.showName) { _, _ in model.pushConfigLive() }
+        .onChange(of: model.showDistance) { _, _ in model.pushConfigLive() }
+        .onChange(of: model.showSkeleton) { _, _ in model.pushConfigLive() }
+        .onChange(of: model.espMaxDistance) { _, _ in model.pushConfigLive() }
+        .onChange(of: model.aimEnabled) { _, _ in model.pushConfigLive() }
+        .onChange(of: model.showAimFov) { _, _ in model.pushConfigLive() }
+        .onChange(of: model.aimIgnoreBots) { _, _ in model.pushConfigLive() }
+        .onChange(of: model.aimFovRadius) { _, _ in model.pushConfigLive() }
+        .onChange(of: model.aimBone) { _, _ in model.pushConfigLive() }
+        .onChange(of: model.aimTrigger) { _, _ in model.pushConfigLive() }
+        .onChange(of: model.wideCamEnabled) { _, _ in model.pushConfigLive() }
+        .onChange(of: model.wideCamFOV) { _, _ in model.pushConfigLive() }
+        .onChange(of: model.orientationMode) { _, _ in model.pushConfigLive() }
     }
 
     private var espSection: some View {
@@ -747,6 +843,7 @@ struct AstraSettingsSheet: View {
                 Text("Tự Động").tag(0)
                 Text("Ngang Trái").tag(1)
                 Text("Ngang Phải").tag(2)
+                Text("Dọc").tag(3)
             }
             .pickerStyle(.segmented)
         }

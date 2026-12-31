@@ -33,9 +33,9 @@ BOOL SBOverlayStart(FFHUDSettings *ioSettings,
 /// Shows or hides all HUD windows cleanly (icon + overlay) without restarting the session.
 void SBOverlaySetActive(BOOL active);
 
-/// Pushes a newly rendered PNG frame buffer to SpringBoard's overlay image view.
+/// Pushes a newly rendered PNG frame buffer to SpringBoard's overlay image view with cropped frame rect.
 /// Pass nil or empty data to clear to transparent.
-void SBOverlayPushPNGFrame(NSData * _Nullable pngData);
+void SBOverlayPushPNGFrame(NSData * _Nullable pngData, CGRect dirtyFramePt);
 
 /// Polls SpringBoard button/slider events, updates menu labels/toggles/transforms,
 /// and mutates `ioSettings` in place whenever the user interacts with the floating menu.

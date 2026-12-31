@@ -5,77 +5,123 @@
 #import <stdlib.h>
 #import <string.h>
 
+typedef struct {
+    CGColorSpaceRef rgbSpace;
+    CTFontRef fontBold21;
+    CTFontRef fontBold10_5;
+    CTFontRef fontSemi10;
+    CTFontRef fontSemi12_5;
+    CGColorRef colShadow;
+    CGColorRef colWhite;
+    CGColorRef colCrimson;
+    CGColorRef colIceDist;
+    CGColorRef colCyan;
+} HUDDrawCache;
+
+static const HUDDrawCache *HUDSharedDrawCache(void) {
+    static HUDDrawCache cache;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        cache.rgbSpace = CGColorSpaceCreateDeviceRGB();
+        cache.fontBold21 = CTFontCreateWithName(CFSTR(".SFUI-Bold"), 21.0, NULL);
+        if (!cache.fontBold21) cache.fontBold21 = CTFontCreateUIFontForLanguage(kCTFontUIFontSystem, 21.0, NULL);
+        cache.fontBold10_5 = CTFontCreateWithName(CFSTR(".SFUI-Semibold"), 10.5, NULL);
+        if (!cache.fontBold10_5) cache.fontBold10_5 = CTFontCreateUIFontForLanguage(kCTFontUIFontSystem, 10.5, NULL);
+        cache.fontSemi10 = CTFontCreateWithName(CFSTR(".SFUI-Semibold"), 10.0, NULL);
+        if (!cache.fontSemi10) cache.fontSemi10 = CTFontCreateUIFontForLanguage(kCTFontUIFontSystem, 10.0, NULL);
+        cache.fontSemi12_5 = CTFontCreateWithName(CFSTR(".SFUI-Semibold"), 12.5, NULL);
+        if (!cache.fontSemi12_5) cache.fontSemi12_5 = CTFontCreateUIFontForLanguage(kCTFontUIFontSystem, 12.5, NULL);
+
+        CGFloat cSh[4] = {0.0, 0.0, 0.0, 1.0};
+        CGFloat cWh[4] = {1.0, 1.0, 1.0, 1.0};
+        CGFloat cCr[4] = {1.0, 0.16, 0.22, 1.0};
+        CGFloat cIc[4] = {0.85, 0.95, 1.0, 1.0};
+        CGFloat cCy[4] = {0.25, 0.95, 1.0, 1.0};
+        cache.colShadow  = CGColorCreate(cache.rgbSpace, cSh);
+        cache.colWhite   = CGColorCreate(cache.rgbSpace, cWh);
+        cache.colCrimson = CGColorCreate(cache.rgbSpace, cCr);
+        cache.colIceDist = CGColorCreate(cache.rgbSpace, cIc);
+        cache.colCyan    = CGColorCreate(cache.rgbSpace, cCy);
+    });
+    return &cache;
+}
+
+static CTFontRef HUDCachedFontForSize(CGFloat fontSize) {
+    const HUDDrawCache *c = HUDSharedDrawCache();
+    if (fontSize >= 18.0) return c->fontBold21;
+    if (fontSize >= 12.0) return c->fontSemi12_5;
+    if (fontSize >= 10.3) return c->fontBold10_5;
+    return c->fontSemi10;
+}
+
 static BOOL HUDIsPointPlausible(CGPoint pt) {
     return isfinite(pt.x) && isfinite(pt.y) && fabs(pt.x) < 6000.0 && fabs(pt.y) < 6000.0;
 }
 
-static void HUDSetRGBAStroke(CGContextRef ctx, CGFloat r, CGFloat g, CGFloat b, CGFloat a, CGFloat width) {
-    CGContextSetRGBStrokeColor(ctx, r, g, b, a);
-    CGContextSetLineWidth(ctx, width);
+static CGRect HUDTransformLogicalRectToPortrait(const HUDRenderTargetBuffer *buf,
+                                                NSInteger uiOrientation,
+                                                CGRect r) {
+    CGFloat minX = CGRectGetMinX(r), maxX = CGRectGetMaxX(r);
+    CGFloat minY = CGRectGetMinY(r), maxY = CGRectGetMaxY(r);
+    CGRect p = r;
+    if (uiOrientation == 3) {
+        p = CGRectMake(buf->widthPt - maxY, minX, maxY - minY, maxX - minX);
+    } else if (uiOrientation == 4) {
+        p = CGRectMake(minY, buf->heightPt - maxX, maxY - minY, maxX - minX);
+    }
+    CGRect bounds = CGRectMake(0.0, 0.0, buf->widthPt, buf->heightPt);
+    return CGRectIntersection(p, bounds);
 }
 
-static void HUDDrawContrastedLine(CGContextRef ctx,
-                                  CGPoint a,
-                                  CGPoint b,
-                                  CGFloat r,
-                                  CGFloat g,
-                                  CGFloat bcol,
-                                  CGFloat alpha,
-                                  CGFloat coreWidth,
-                                  CGFloat outlineExtra) {
-    if (!HUDIsPointPlausible(a) || !HUDIsPointPlausible(b)) return;
-    CGContextBeginPath(ctx);
-    CGContextMoveToPoint(ctx, a.x, a.y);
-    CGContextAddLineToPoint(ctx, b.x, b.y);
-    HUDSetRGBAStroke(ctx, 0.0, 0.0, 0.0, 0.42, coreWidth + outlineExtra);
-    CGContextStrokePath(ctx);
-
-    CGContextBeginPath(ctx);
-    CGContextMoveToPoint(ctx, a.x, a.y);
-    CGContextAddLineToPoint(ctx, b.x, b.y);
-    HUDSetRGBAStroke(ctx, r, g, bcol, alpha, coreWidth);
-    CGContextStrokePath(ctx);
+static void HUDExpandDirtyPortraitRect(HUDRenderTargetBuffer *buf,
+                                       NSInteger uiOrientation,
+                                       CGRect logicalRect,
+                                       CGFloat marginPt) {
+    CGRect padded = CGRectInset(logicalRect, -marginPt, -marginPt);
+    CGRect pr = HUDTransformLogicalRectToPortrait(buf, uiOrientation, padded);
+    if (CGRectIsNull(pr) || CGRectIsEmpty(pr)) return;
+    if (CGRectIsEmpty(buf->dirtyRectPt)) {
+        buf->dirtyRectPt = pr;
+    } else {
+        buf->dirtyRectPt = CGRectUnion(buf->dirtyRectPt, pr);
+    }
 }
 
 static void HUDDrawOutlinedText(CGContextRef ctx,
-                                 NSString *text,
-                                 CGPoint centerPos,
-                                 CGFloat fontSize,
-                                 CGFloat textR,
-                                 CGFloat textG,
-                                 CGFloat textB) {
+                                NSString *text,
+                                CGPoint centerPos,
+                                CGFloat fontSize,
+                                CGColorRef fgColor,
+                                HUDRenderTargetBuffer *buf,
+                                NSInteger uiOrientation) {
     if (text.length == 0 || !HUDIsPointPlausible(centerPos)) return;
-
-    CTFontRef font = CTFontCreateWithName(CFSTR(".SFUI-Bold"), fontSize, NULL);
-    if (!font) {
-        font = CTFontCreateUIFontForLanguage(kCTFontUIFontSystem, fontSize, NULL);
-    }
-    if (!font) return;
-
-    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
-    CGFloat fgComps[4] = {textR, textG, textB, 1.0};
-    CGFloat shComps[4] = {0.0, 0.0, 0.0, 0.88};
-    CGColorRef fgColor = CGColorCreate(cs, fgComps);
-    CGColorRef shColor = CGColorCreate(cs, shComps);
+    const HUDDrawCache *cache = HUDSharedDrawCache();
+    CTFontRef font = HUDCachedFontForSize(fontSize);
+    if (!font || !fgColor || !cache->colShadow) return;
 
     NSDictionary *fgAttrs = @{
         (__bridge NSString *)kCTFontAttributeName: (__bridge id)font,
         (__bridge NSString *)kCTForegroundColorAttributeName: (__bridge id)fgColor,
     };
-
+    NSDictionary *shAttrs = @{
+        (__bridge NSString *)kCTFontAttributeName: (__bridge id)font,
+        (__bridge NSString *)kCTForegroundColorAttributeName: (__bridge id)cache->colShadow,
+    };
     CFAttributedStringRef fgAttrStr = CFAttributedStringCreate(
         kCFAllocatorDefault, (__bridge CFStringRef)text, (__bridge CFDictionaryRef)fgAttrs);
-    if (!fgAttrStr) {
-        CGColorRelease(fgColor);
-        CGColorRelease(shColor);
-        CGColorSpaceRelease(cs);
-        CFRelease(font);
+    CFAttributedStringRef shAttrStr = CFAttributedStringCreate(
+        kCFAllocatorDefault, (__bridge CFStringRef)text, (__bridge CFDictionaryRef)shAttrs);
+    if (!fgAttrStr || !shAttrStr) {
+        if (fgAttrStr) CFRelease(fgAttrStr);
+        if (shAttrStr) CFRelease(shAttrStr);
         return;
     }
 
     CTLineRef fgLine = CTLineCreateWithAttributedString(fgAttrStr);
+    CTLineRef shLine = CTLineCreateWithAttributedString(shAttrStr);
     CFRelease(fgAttrStr);
-    if (fgLine) {
+    CFRelease(shAttrStr);
+    if (fgLine && shLine) {
         CGFloat ascent = 0.0, descent = 0.0, leading = 0.0;
         double lineWidth = CTLineGetTypographicBounds(fgLine, &ascent, &descent, &leading);
         CGFloat textX = centerPos.x - (CGFloat)lineWidth * 0.5;
@@ -83,37 +129,32 @@ static void HUDDrawOutlinedText(CGContextRef ctx,
 
         CGContextSaveGState(ctx);
         CGContextSetTextMatrix(ctx, CGAffineTransformMakeScale(1.0, -1.0));
-        // Clean Retina drop shadow + crisp subtle edge (no blocky pixel halo)
-        CGContextSetShadowWithColor(ctx, CGSizeMake(0.0, 1.0), 2.5, shColor);
+        CGContextSetTextPosition(ctx, textX + 0.9, baselineY + 0.9);
+        CTLineDraw(shLine, ctx);
         CGContextSetTextPosition(ctx, textX, baselineY);
         CTLineDraw(fgLine, ctx);
         CGContextRestoreGState(ctx);
-        CFRelease(fgLine);
+
+        if (buf) {
+            CGRect r = CGRectMake(textX - 2.0, centerPos.y - (ascent + descent) * 0.6 - 2.0,
+                                  (CGFloat)lineWidth + 6.0, ascent + descent + 6.0);
+            HUDExpandDirtyPortraitRect(buf, uiOrientation, r, 2.0);
+        }
     }
-    CGColorRelease(fgColor);
-    CGColorRelease(shColor);
-    CGColorSpaceRelease(cs);
-    CFRelease(font);
+    if (fgLine) CFRelease(fgLine);
+    if (shLine) CFRelease(shLine);
 }
 
 static void HUDDrawRoundedPillText(CGContextRef ctx,
                                    NSString *text,
                                    CGPoint centerPos,
                                    CGFloat fontSize,
-                                   CGFloat textR,
-                                   CGFloat textG,
-                                   CGFloat textB) {
+                                   CGColorRef fgColor,
+                                   HUDRenderTargetBuffer *buf,
+                                   NSInteger uiOrientation) {
     if (text.length == 0 || !HUDIsPointPlausible(centerPos)) return;
-
-    CTFontRef font = CTFontCreateWithName(CFSTR(".SFUI-Semibold"), fontSize, NULL);
-    if (!font) {
-        font = CTFontCreateUIFontForLanguage(kCTFontUIFontSystem, fontSize, NULL);
-    }
-    if (!font) return;
-
-    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
-    CGFloat fgComps[4] = {textR, textG, textB, 0.98};
-    CGColorRef fgColor = CGColorCreate(cs, fgComps);
+    CTFontRef font = HUDCachedFontForSize(fontSize);
+    if (!font || !fgColor) return;
 
     NSDictionary *attrs = @{
         (__bridge NSString *)kCTFontAttributeName: (__bridge id)font,
@@ -123,21 +164,11 @@ static void HUDDrawRoundedPillText(CGContextRef ctx,
         kCFAllocatorDefault,
         (__bridge CFStringRef)text,
         (__bridge CFDictionaryRef)attrs);
-    if (!attrStr) {
-        CGColorRelease(fgColor);
-        CGColorSpaceRelease(cs);
-        CFRelease(font);
-        return;
-    }
+    if (!attrStr) return;
 
     CTLineRef line = CTLineCreateWithAttributedString(attrStr);
     CFRelease(attrStr);
-    if (!line) {
-        CGColorRelease(fgColor);
-        CGColorSpaceRelease(cs);
-        CFRelease(font);
-        return;
-    }
+    if (!line) return;
 
     CGFloat ascent = 0.0, descent = 0.0, leading = 0.0;
     double lineWidth = CTLineGetTypographicBounds(line, &ascent, &descent, &leading);
@@ -150,21 +181,20 @@ static void HUDDrawRoundedPillText(CGContextRef ctx,
                                  pillW,
                                  pillH);
 
-    // Subtle frosted dark pill behind label for legibility against bright terrain
+    // Opaque high-contrast pill backing avoids per-pixel alpha unpremultiplication division and shrinks PNG size
     CGFloat radius = pillH * 0.42;
     CGPathRef pillPath = CGPathCreateWithRoundedRect(pillRect, radius, radius, NULL);
     CGContextSaveGState(ctx);
     CGContextAddPath(ctx, pillPath);
-    CGContextSetRGBFillColor(ctx, 0.04, 0.06, 0.10, 0.62);
+    CGContextSetRGBFillColor(ctx, 0.04, 0.06, 0.10, 1.0);
     CGContextFillPath(ctx);
 
     CGContextAddPath(ctx, pillPath);
-    CGContextSetRGBStrokeColor(ctx, 1.0, 1.0, 1.0, 0.18);
-    CGContextSetLineWidth(ctx, 0.6);
+    CGContextSetRGBStrokeColor(ctx, 0.25, 0.29, 0.36, 1.0);
+    CGContextSetLineWidth(ctx, 0.7);
     CGContextStrokePath(ctx);
     CGPathRelease(pillPath);
 
-    // CoreText expects Y-up text matrix even inside a flipped CoreGraphics context.
     CGContextSetTextMatrix(ctx, CGAffineTransformMakeScale(1.0, -1.0));
     CGFloat textX = pillRect.origin.x + padX;
     CGFloat baselineY = pillRect.origin.y + padY + ascent;
@@ -172,10 +202,11 @@ static void HUDDrawRoundedPillText(CGContextRef ctx,
     CTLineDraw(line, ctx);
     CGContextRestoreGState(ctx);
 
+    if (buf) {
+        HUDExpandDirtyPortraitRect(buf, uiOrientation, pillRect, 2.0);
+    }
+
     CFRelease(line);
-    CGColorRelease(fgColor);
-    CGColorSpaceRelease(cs);
-    CFRelease(font);
 }
 
 BOOL HUDRendererPrepareBuffer(HUDRenderTargetBuffer *buf,
@@ -271,6 +302,16 @@ void HUDRendererDestroyBuffer(HUDRenderTargetBuffer *buf) {
     buf->widthPx = 0;
     buf->heightPx = 0;
     buf->byteCount = 0;
+    buf->dirtyRectPt = CGRectZero;
+    buf->prevDirtyRectPt = CGRectZero;
+    if (buf->zStreamPtr) {
+        if (buf->zStreamReady) {
+            deflateEnd((z_stream *)buf->zStreamPtr);
+            buf->zStreamReady = NO;
+        }
+        free(buf->zStreamPtr);
+        buf->zStreamPtr = NULL;
+    }
 }
 
 static void HUDSelectHealthColor(float pct,
@@ -300,12 +341,30 @@ void HUDRendererRenderScene(HUDRenderTargetBuffer *buf,
     if (outHasDrawableContent) *outHasDrawableContent = NO;
     if (!buf || !buf->pixels || !buf->cgContext) return;
 
-    memset(buf->pixels, 0, buf->byteCount);
+    // Clear only previous dirty row band when localized (avoids clearing 1.5-3.3 MB when idle/sparse)
+    if (!CGRectIsEmpty(buf->prevDirtyRectPt) && buf->heightPt > 1.0 && buf->bytesPerRow > 0) {
+        CGFloat minYPx = floor(CGRectGetMinY(buf->prevDirtyRectPt) * buf->scale) - 2.0;
+        CGFloat maxYPx = ceil(CGRectGetMaxY(buf->prevDirtyRectPt) * buf->scale) + 2.0;
+        int32_t y0 = (int32_t)fmax(0.0, minYPx);
+        int32_t y1 = (int32_t)fmin((double)buf->heightPx, maxYPx);
+        if (y1 > y0 && (uint32_t)(y1 - y0) * 4 < buf->heightPx * 3) {
+            memset((uint8_t *)buf->pixels + (size_t)y0 * buf->bytesPerRow,
+                   0,
+                   (size_t)(y1 - y0) * buf->bytesPerRow);
+        } else {
+            memset(buf->pixels, 0, buf->byteCount);
+        }
+    } else {
+        memset(buf->pixels, 0, buf->byteCount);
+    }
+    buf->dirtyRectPt = CGRectZero;
 
     if (!settings || (!settings->espEnabled && !settings->showAimFov) || !scene || !scene->inMatch) {
+        buf->prevDirtyRectPt = CGRectZero;
         return;
     }
 
+    const HUDDrawCache *cache = HUDSharedDrawCache();
     CGContextRef ctx = buf->cgContext;
     CGContextSaveGState(ctx);
     CGFloat logicalW = buf->widthPt;
@@ -331,35 +390,41 @@ void HUDRendererRenderScene(HUDRenderTargetBuffer *buf,
     if (settings->showAimFov) {
         CGFloat radius = fmax(40.0, fmin(260.0, (CGFloat)settings->aimFovRadius));
         CGRect fovRect = CGRectMake(logicalW * 0.5 - radius, logicalH * 0.5 - radius, radius * 2.0, radius * 2.0);
-        CGContextSetRGBStrokeColor(ctx, 0.0, 0.0, 0.0, 0.35);
+        CGContextSetRGBStrokeColor(ctx, 0.0, 0.0, 0.0, 1.0);
         CGContextSetLineWidth(ctx, 2.0);
         CGContextStrokeEllipseInRect(ctx, fovRect);
 
         if (scene->aimLocked) {
-            CGContextSetRGBStrokeColor(ctx, 1.0, 0.24, 0.30, 0.92);
+            CGContextSetRGBStrokeColor(ctx, 1.0, 0.24, 0.30, 1.0);
         } else {
-            CGContextSetRGBStrokeColor(ctx, 1.0, 1.0, 1.0, 0.78);
+            CGContextSetRGBStrokeColor(ctx, 1.0, 1.0, 1.0, 1.0);
         }
         CGContextSetLineWidth(ctx, 1.1);
         CGContextStrokeEllipseInRect(ctx, fovRect);
+        HUDExpandDirtyPortraitRect(buf, uiOrientation, fovRect, 3.0);
         drewAny = YES;
     }
 
     if (!settings->espEnabled) {
         CGContextRestoreGState(ctx);
+        buf->prevDirtyRectPt = buf->dirtyRectPt;
         if (outHasDrawableContent) *outHasDrawableContent = drewAny;
         return;
     }
 
-    // Top-center Enemy counter ("Enemies: N") — counts ALL alive enemies (including behind camera)
+    // Top-center Enemy counter ("Enemies: N") — skip when 0 alive enemies so empty HUD costs 0 transport
     int32_t displayTotal = scene->totalEnemyCount > 0 ? scene->totalEnemyCount : scene->playerCount;
-    NSString *enemyHeader = [NSString stringWithFormat:@"Enemies: %d", (int)displayTotal];
-    HUDDrawOutlinedText(ctx,
-                        enemyHeader,
-                        CGPointMake(logicalW * 0.5, 44.0),
-                        21.0,
-                        1.0, 0.16, 0.22);
-    drewAny = YES;
+    if (displayTotal > 0) {
+        NSString *enemyHeader = [NSString stringWithFormat:@"Enemies: %d", (int)displayTotal];
+        HUDDrawOutlinedText(ctx,
+                            enemyHeader,
+                            CGPointMake(logicalW * 0.5, 44.0),
+                            21.0,
+                            cache->colCrimson,
+                            buf,
+                            uiOrientation);
+        drewAny = YES;
+    }
 
     typedef struct {
         FFBoneSlot a;
@@ -384,6 +449,14 @@ void HUDRendererRenderScene(HUDRenderTargetBuffer *buf,
         {FFBoneRightThigh, FFBoneRightFoot},
     };
     static const size_t kBoneSegmentCount = sizeof(kBoneSegments) / sizeof(kBoneSegments[0]);
+
+    CGMutablePathRef tracerShadowPath = CGPathCreateMutable();
+    CGMutablePathRef tracerWhitePath  = CGPathCreateMutable();
+    CGMutablePathRef skelShadowPath   = CGPathCreateMutable();
+    CGMutablePathRef skelWhitePath    = CGPathCreateMutable();
+    CGMutablePathRef skelRedPath      = CGPathCreateMutable();
+    CGRect boxRects[FF_MAX_PLAYERS];
+    int boxCount = 0;
 
     for (int i = 0; i < scene->playerCount && i < FF_MAX_PLAYERS; ++i) {
         const FFPlayerSnapshot *p = &scene->players[i];
@@ -410,22 +483,28 @@ void HUDRendererRenderScene(HUDRenderTargetBuffer *buf,
         if (!hasBox) continue;
 
         drewAny = YES;
+        HUDExpandDirtyPortraitRect(buf, uiOrientation, box, 4.0);
 
-        // 1. Top-Center crisp white tracer line
+        // 1. Top-Center crisp white tracer line (batched)
         if (settings->showLine) {
             CGPoint targetTop = CGPointMake(CGRectGetMidX(box), CGRectGetMinY(box));
-            HUDDrawContrastedLine(ctx, topCenter, targetTop, 1.0, 1.0, 1.0, 0.92, 0.95, 0.7);
+            if (HUDIsPointPlausible(targetTop)) {
+                CGPathMoveToPoint(tracerShadowPath, NULL, topCenter.x, topCenter.y);
+                CGPathAddLineToPoint(tracerShadowPath, NULL, targetTop.x, targetTop.y);
+                CGPathMoveToPoint(tracerWhitePath, NULL, topCenter.x, topCenter.y);
+                CGPathAddLineToPoint(tracerWhitePath, NULL, targetTop.x, targetTop.y);
+                HUDExpandDirtyPortraitRect(buf, uiOrientation,
+                                           CGRectMake(fmin(topCenter.x, targetTop.x),
+                                                      fmin(topCenter.y, targetTop.y),
+                                                      fabs(targetTop.x - topCenter.x),
+                                                      fabs(targetTop.y - topCenter.y)),
+                                           2.5);
+            }
         }
 
-        // 2. Crisp white 2D Bounding Box
-        if (settings->showBox) {
-            CGContextSetRGBStrokeColor(ctx, 0.0, 0.0, 0.0, 0.45);
-            CGContextSetLineWidth(ctx, 1.8);
-            CGContextStrokeRect(ctx, box);
-
-            CGContextSetRGBStrokeColor(ctx, 1.0, 1.0, 1.0, 0.96);
-            CGContextSetLineWidth(ctx, 1.0);
-            CGContextStrokeRect(ctx, box);
+        // 2. Collect 2D Bounding Box for batched CGContextStrokeRects
+        if (settings->showBox && boxCount < FF_MAX_PLAYERS) {
+            boxRects[boxCount++] = box;
         }
 
         // 3. Left-side vertical Health Bar (>75% Green, 50-75% Orange, 25-50% Yellow, <25% Red)
@@ -441,10 +520,11 @@ void HUDRendererRenderScene(HUDRenderTargetBuffer *buf,
             CGFloat barX = CGRectGetMinX(box) - barGap - barW;
             CGFloat barY = CGRectGetMinY(box);
             CGRect trackRect = CGRectMake(barX, barY, barW, barH);
+            HUDExpandDirtyPortraitRect(buf, uiOrientation, trackRect, 2.0);
 
-            CGContextSetRGBFillColor(ctx, 0.04, 0.05, 0.08, 0.78);
+            CGContextSetRGBFillColor(ctx, 0.04, 0.05, 0.08, 1.0);
             CGContextFillRect(ctx, trackRect);
-            CGContextSetRGBStrokeColor(ctx, 0.0, 0.0, 0.0, 0.92);
+            CGContextSetRGBStrokeColor(ctx, 0.0, 0.0, 0.0, 1.0);
             CGContextSetLineWidth(ctx, 0.8);
             CGContextStrokeRect(ctx, trackRect);
 
@@ -456,12 +536,12 @@ void HUDRendererRenderScene(HUDRenderTargetBuffer *buf,
                                              barY + barH - 0.6 - fillH,
                                              barW - 1.2,
                                              fillH);
-                CGContextSetRGBFillColor(ctx, hr, hg, hb, 0.98);
+                CGContextSetRGBFillColor(ctx, hr, hg, hb, 1.0);
                 CGContextFillRect(ctx, fillRect);
             }
         }
 
-        // 4. Skeleton (White when visible, Red on any occluded bone segment)
+        // 4. Skeleton segments (batched into white vs red paths)
         if (settings->showSkeleton) {
             for (size_t s = 0; s < kBoneSegmentCount; ++s) {
                 FFBoneSlot aIdx = kBoneSegments[s].a;
@@ -469,41 +549,28 @@ void HUDRendererRenderScene(HUDRenderTargetBuffer *buf,
                 const FFBonePoint *ba = &p->bones[aIdx];
                 const FFBonePoint *bb = &p->bones[bIdx];
 
-                // Fallback direct Neck -> UpperArm if Shoulder node isn't valid
-                if ((aIdx == FFBoneLeftShoulder || aIdx == FFBoneRightShoulder) && !ba->valid) {
-                    continue;
-                }
+                if ((aIdx == FFBoneLeftShoulder || aIdx == FFBoneRightShoulder) && !ba->valid) continue;
                 if ((bIdx == FFBoneLeftShoulder || bIdx == FFBoneRightShoulder) && !bb->valid) {
                     FFBoneSlot armIdx = (bIdx == FFBoneLeftShoulder) ? FFBoneLeftUpperArm : FFBoneRightUpperArm;
                     bb = &p->bones[armIdx];
                 }
-                if (!ba->valid || !bb->valid) continue;
+                if (!ba->valid || !bb->valid ||
+                    !HUDIsPointPlausible(ba->screenPos) || !HUDIsPointPlausible(bb->screenPos)) continue;
 
                 BOOL segOccluded = (ba->occluded || bb->occluded);
-                if (segOccluded) {
-                    HUDDrawContrastedLine(ctx, ba->screenPos, bb->screenPos,
-                                          1.0, 0.16, 0.24, 0.98, 1.5, 1.2);
-                } else {
-                    HUDDrawContrastedLine(ctx, ba->screenPos, bb->screenPos,
-                                          1.0, 1.0, 1.0, 0.95, 1.4, 1.1);
-                }
+                CGMutablePathRef targetPath = segOccluded ? skelRedPath : skelWhitePath;
+                CGPathMoveToPoint(skelShadowPath, NULL, ba->screenPos.x, ba->screenPos.y);
+                CGPathAddLineToPoint(skelShadowPath, NULL, bb->screenPos.x, bb->screenPos.y);
+                CGPathMoveToPoint(targetPath, NULL, ba->screenPos.x, ba->screenPos.y);
+                CGPathAddLineToPoint(targetPath, NULL, bb->screenPos.x, bb->screenPos.y);
             }
 
             if (p->bones[FFBoneHead].valid && HUDIsPointPlausible(p->bones[FFBoneHead].screenPos)) {
                 CGFloat headR = fmax(2.6, fmin(9.5, CGRectGetHeight(box) * 0.085));
                 CGPoint hp = p->bones[FFBoneHead].screenPos;
                 CGRect hr = CGRectMake(hp.x - headR, hp.y - headR, headR * 2.0, headR * 2.0);
-                CGContextSetRGBStrokeColor(ctx, 0.0, 0.0, 0.0, 0.55);
-                CGContextSetLineWidth(ctx, 2.4);
-                CGContextStrokeEllipseInRect(ctx, hr);
-
-                if (p->bones[FFBoneHead].occluded) {
-                    CGContextSetRGBStrokeColor(ctx, 1.0, 0.16, 0.24, 0.98);
-                } else {
-                    CGContextSetRGBStrokeColor(ctx, 1.0, 1.0, 1.0, 0.96);
-                }
-                CGContextSetLineWidth(ctx, 1.3);
-                CGContextStrokeEllipseInRect(ctx, hr);
+                CGPathAddEllipseInRect(skelShadowPath, NULL, hr);
+                CGPathAddEllipseInRect(p->bones[FFBoneHead].occluded ? skelRedPath : skelWhitePath, NULL, hr);
             }
         }
 
@@ -517,7 +584,9 @@ void HUDRendererRenderScene(HUDRenderTargetBuffer *buf,
                                    nameStr,
                                    CGPointMake(CGRectGetMidX(box), CGRectGetMinY(box) - 10.0),
                                    10.5,
-                                   1.0, 1.0, 1.0);
+                                   cache->colWhite,
+                                   buf,
+                                   uiOrientation);
         }
 
         if (settings->showDistance) {
@@ -526,11 +595,60 @@ void HUDRendererRenderScene(HUDRenderTargetBuffer *buf,
                                    distStr,
                                    CGPointMake(CGRectGetMidX(box), CGRectGetMaxY(box) + 10.0),
                                    10.0,
-                                   0.85, 0.95, 1.0);
+                                   cache->colIceDist,
+                                   buf,
+                                   uiOrientation);
         }
     }
 
+    // Flush batched tracer, box, and skeleton paths
+    if (!CGPathIsEmpty(tracerShadowPath)) {
+        CGContextAddPath(ctx, tracerShadowPath);
+        CGContextSetRGBStrokeColor(ctx, 0.0, 0.0, 0.0, 0.85);
+        CGContextSetLineWidth(ctx, 1.65);
+        CGContextStrokePath(ctx);
+
+        CGContextAddPath(ctx, tracerWhitePath);
+        CGContextSetRGBStrokeColor(ctx, 1.0, 1.0, 1.0, 1.0);
+        CGContextSetLineWidth(ctx, 0.95);
+        CGContextStrokePath(ctx);
+    }
+    if (boxCount > 0) {
+        CGContextSetRGBStrokeColor(ctx, 0.0, 0.0, 0.0, 0.92);
+        CGContextSetLineWidth(ctx, 1.8);
+        CGContextStrokeRects(ctx, boxRects, (size_t)boxCount);
+
+        CGContextSetRGBStrokeColor(ctx, 1.0, 1.0, 1.0, 1.0);
+        CGContextSetLineWidth(ctx, 1.0);
+        CGContextStrokeRects(ctx, boxRects, (size_t)boxCount);
+    }
+    if (!CGPathIsEmpty(skelShadowPath)) {
+        CGContextAddPath(ctx, skelShadowPath);
+        CGContextSetRGBStrokeColor(ctx, 0.0, 0.0, 0.0, 0.95);
+        CGContextSetLineWidth(ctx, 2.5);
+        CGContextStrokePath(ctx);
+    }
+    if (!CGPathIsEmpty(skelWhitePath)) {
+        CGContextAddPath(ctx, skelWhitePath);
+        CGContextSetRGBStrokeColor(ctx, 1.0, 1.0, 1.0, 1.0);
+        CGContextSetLineWidth(ctx, 1.4);
+        CGContextStrokePath(ctx);
+    }
+    if (!CGPathIsEmpty(skelRedPath)) {
+        CGContextAddPath(ctx, skelRedPath);
+        CGContextSetRGBStrokeColor(ctx, 1.0, 0.16, 0.24, 1.0);
+        CGContextSetLineWidth(ctx, 1.5);
+        CGContextStrokePath(ctx);
+    }
+
+    CGPathRelease(tracerShadowPath);
+    CGPathRelease(tracerWhitePath);
+    CGPathRelease(skelShadowPath);
+    CGPathRelease(skelWhitePath);
+    CGPathRelease(skelRedPath);
+
     CGContextRestoreGState(ctx);
+    buf->prevDirtyRectPt = buf->dirtyRectPt;
     if (outHasDrawableContent) {
         *outHasDrawableContent = drewAny;
     }
@@ -566,6 +684,17 @@ static void HUDAppendPNGChunk(NSMutableData *out, const char type[4], const void
     [out appendBytes:crcBE length:4];
 }
 
+static const uint16_t *HUDInvAlphaLUT(void) {
+    static uint16_t lut[256];
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        for (uint32_t a = 1; a < 255; ++a) {
+            lut[a] = (uint16_t)((255U * 256U + (a >> 1)) / a);
+        }
+    });
+    return lut;
+}
+
 static NSData *HUDEncodeRGBAPixelsFast(const uint8_t *rgbaPixels,
                                        uint32_t widthPx,
                                        uint32_t heightPx,
@@ -573,7 +702,9 @@ static NSData *HUDEncodeRGBAPixelsFast(const uint8_t *rgbaPixels,
                                        uint8_t **ioRawBuf,
                                        size_t *ioRawCap,
                                        uint8_t **ioZBuf,
-                                       size_t *ioZCap) {
+                                       size_t *ioZCap,
+                                       void **ioZStreamPtr,
+                                       BOOL *ioZStreamReady) {
     if (!rgbaPixels || widthPx == 0 || heightPx == 0) return nil;
 
     size_t rowBytes = (size_t)widthPx * 4;
@@ -597,7 +728,9 @@ static NSData *HUDEncodeRGBAPixelsFast(const uint8_t *rgbaPixels,
         ownRaw = YES;
     }
 
-    // Fast scanline assembly: skip runs of transparent 0x00000000 pixels 64 bits at a time!
+    const uint16_t *invLUT = HUDInvAlphaLUT();
+
+    // Fast scanline assembly: skip runs of transparent 0x00000000 pixels 64 bits at a time + LUT unpremul
     for (uint32_t y = 0; y < heightPx; ++y) {
         const uint8_t *src = rgbaPixels + (size_t)y * bytesPerRow;
         uint8_t *dst = rawStream + (size_t)y * scanlineBytes;
@@ -609,11 +742,11 @@ static NSData *HUDEncodeRGBAPixelsFast(const uint8_t *rgbaPixels,
         for (; x + 8 <= rowBytes; x += 8) {
             uint64_t v64;
             memcpy(&v64, pxOut + x, 8);
-            if (v64 == 0) continue; // Fast-path skip 2 transparent pixels at once
+            if (v64 == 0) continue;
             for (size_t k = 0; k < 8; k += 4) {
                 uint8_t a = pxOut[x + k + 3];
                 if (a > 0 && a < 255) {
-                    uint32_t invA = (255U * 256U) / a;
+                    uint32_t invA = invLUT[a];
                     uint32_t r = ((uint32_t)pxOut[x + k]     * invA) >> 8;
                     uint32_t g = ((uint32_t)pxOut[x + k + 1] * invA) >> 8;
                     uint32_t b = ((uint32_t)pxOut[x + k + 2] * invA) >> 8;
@@ -626,9 +759,10 @@ static NSData *HUDEncodeRGBAPixelsFast(const uint8_t *rgbaPixels,
         for (; x < rowBytes; x += 4) {
             uint8_t a = pxOut[x + 3];
             if (a > 0 && a < 255) {
-                uint32_t r = ((uint32_t)pxOut[x]     * 255U) / a;
-                uint32_t g = ((uint32_t)pxOut[x + 1] * 255U) / a;
-                uint32_t b = ((uint32_t)pxOut[x + 2] * 255U) / a;
+                uint32_t invA = invLUT[a];
+                uint32_t r = ((uint32_t)pxOut[x]     * invA) >> 8;
+                uint32_t g = ((uint32_t)pxOut[x + 1] * invA) >> 8;
+                uint32_t b = ((uint32_t)pxOut[x + 2] * invA) >> 8;
                 pxOut[x]     = r > 255 ? 255 : (uint8_t)r;
                 pxOut[x + 1] = g > 255 ? 255 : (uint8_t)g;
                 pxOut[x + 2] = b > 255 ? 255 : (uint8_t)b;
@@ -636,22 +770,52 @@ static NSData *HUDEncodeRGBAPixelsFast(const uint8_t *rgbaPixels,
         }
     }
 
-    // Z_RLE deflate: 3x-4x faster than standard compress2 on sparse transparent HUD overlays!
-    z_stream zs;
-    memset(&zs, 0, sizeof(zs));
-    if (deflateInit2(&zs, Z_BEST_SPEED, Z_DEFLATED, 15, 8, Z_RLE) != Z_OK) {
-        if (ownRaw) free(rawStream);
-        return nil;
+    z_stream localZS;
+    z_stream *zs = &localZS;
+    BOOL ownZS = YES;
+    if (ioZStreamPtr && ioZStreamReady) {
+        if (!*ioZStreamPtr) {
+            *ioZStreamPtr = calloc(1, sizeof(z_stream));
+        }
+        if (*ioZStreamPtr) {
+            zs = (z_stream *)(*ioZStreamPtr);
+            ownZS = NO;
+            if (!*ioZStreamReady) {
+                memset(zs, 0, sizeof(*zs));
+                if (deflateInit2(zs, Z_BEST_SPEED, Z_DEFLATED, 15, 8, Z_RLE) != Z_OK) {
+                    if (ownRaw) free(rawStream);
+                    return nil;
+                }
+                *ioZStreamReady = YES;
+            } else {
+                if (deflateReset(zs) != Z_OK) {
+                    deflateEnd(zs);
+                    memset(zs, 0, sizeof(*zs));
+                    if (deflateInit2(zs, Z_BEST_SPEED, Z_DEFLATED, 15, 8, Z_RLE) != Z_OK) {
+                        *ioZStreamReady = NO;
+                        if (ownRaw) free(rawStream);
+                        return nil;
+                    }
+                }
+            }
+        }
+    }
+    if (ownZS) {
+        memset(zs, 0, sizeof(*zs));
+        if (deflateInit2(zs, Z_BEST_SPEED, Z_DEFLATED, 15, 8, Z_RLE) != Z_OK) {
+            if (ownRaw) free(rawStream);
+            return nil;
+        }
     }
 
-    uLong bound = deflateBound(&zs, (uLong)rawLen);
+    uLong bound = deflateBound(zs, (uLong)rawLen);
     uint8_t *zbuf = NULL;
     BOOL ownZ = NO;
     if (ioZBuf && ioZCap) {
         if (*ioZCap < (size_t)bound) {
             uint8_t *nb = realloc(*ioZBuf, (size_t)bound);
             if (!nb) {
-                deflateEnd(&zs);
+                if (ownZS) deflateEnd(zs);
                 if (ownRaw) free(rawStream);
                 return nil;
             }
@@ -662,20 +826,20 @@ static NSData *HUDEncodeRGBAPixelsFast(const uint8_t *rgbaPixels,
     } else {
         zbuf = malloc((size_t)bound);
         if (!zbuf) {
-            deflateEnd(&zs);
+            if (ownZS) deflateEnd(zs);
             if (ownRaw) free(rawStream);
             return nil;
         }
         ownZ = YES;
     }
 
-    zs.next_in = (Bytef *)rawStream;
-    zs.avail_in = (uInt)rawLen;
-    zs.next_out = (Bytef *)zbuf;
-    zs.avail_out = (uInt)bound;
-    int zrc = deflate(&zs, Z_FINISH);
-    uLong zLen = zs.total_out;
-    deflateEnd(&zs);
+    zs->next_in = (Bytef *)rawStream;
+    zs->avail_in = (uInt)rawLen;
+    zs->next_out = (Bytef *)zbuf;
+    zs->avail_out = (uInt)bound;
+    int zrc = deflate(zs, Z_FINISH);
+    uLong zLen = zs->total_out;
+    if (ownZS) deflateEnd(zs);
     if (ownRaw) free(rawStream);
     if (zrc != Z_STREAM_END) {
         if (ownZ) free(zbuf);
@@ -706,19 +870,55 @@ NSData *HUDEncodeRGBAPixelsToPNG(const uint8_t *rgbaPixels,
                                 uint32_t widthPx,
                                 uint32_t heightPx,
                                 size_t bytesPerRow) {
-    return HUDEncodeRGBAPixelsFast(rgbaPixels, widthPx, heightPx, bytesPerRow, NULL, NULL, NULL, NULL);
+    return HUDEncodeRGBAPixelsFast(rgbaPixels, widthPx, heightPx, bytesPerRow,
+                                   NULL, NULL, NULL, NULL, NULL, NULL);
 }
 
-NSData *HUDRendererEncodePNG(HUDRenderTargetBuffer *buf) {
-    if (!buf || !buf->pixels) return nil;
-    return HUDEncodeRGBAPixelsFast((const uint8_t *)buf->pixels,
-                                   buf->widthPx,
-                                   buf->heightPx,
+NSData *HUDRendererEncodePNG(HUDRenderTargetBuffer *buf, CGRect *outDirtyRectPt) {
+    if (!buf || !buf->pixels || buf->widthPx == 0 || buf->heightPx == 0) return nil;
+
+    uint32_t cropX = 0, cropY = 0, cropW = buf->widthPx, cropH = buf->heightPx;
+    CGRect framePt = CGRectMake(0.0, 0.0, buf->widthPt, buf->heightPt);
+
+    if (!CGRectIsEmpty(buf->dirtyRectPt) && buf->scale > 0.0) {
+        int32_t x0 = (int32_t)floor(CGRectGetMinX(buf->dirtyRectPt) * buf->scale) - 2;
+        int32_t y0 = (int32_t)floor(CGRectGetMinY(buf->dirtyRectPt) * buf->scale) - 2;
+        int32_t x1 = (int32_t)ceil(CGRectGetMaxX(buf->dirtyRectPt) * buf->scale) + 2;
+        int32_t y1 = (int32_t)ceil(CGRectGetMaxY(buf->dirtyRectPt) * buf->scale) + 2;
+        if (x0 < 0) x0 = 0;
+        if (y0 < 0) y0 = 0;
+        if (x1 > (int32_t)buf->widthPx) x1 = (int32_t)buf->widthPx;
+        if (y1 > (int32_t)buf->heightPx) y1 = (int32_t)buf->heightPx;
+        if (x1 > x0 && y1 > y0) {
+            uint64_t cropArea = (uint64_t)(x1 - x0) * (uint64_t)(y1 - y0);
+            uint64_t fullArea = (uint64_t)buf->widthPx * (uint64_t)buf->heightPx;
+            if (cropArea * 4ULL < fullArea * 3ULL) {
+                cropX = (uint32_t)x0;
+                cropY = (uint32_t)y0;
+                cropW = (uint32_t)(x1 - x0);
+                cropH = (uint32_t)(y1 - y0);
+                framePt = CGRectMake((CGFloat)cropX / buf->scale,
+                                     (CGFloat)cropY / buf->scale,
+                                     (CGFloat)cropW / buf->scale,
+                                     (CGFloat)cropH / buf->scale);
+            }
+        }
+    }
+
+    if (outDirtyRectPt) *outDirtyRectPt = framePt;
+    const uint8_t *startPx = (const uint8_t *)buf->pixels +
+                             (size_t)cropY * buf->bytesPerRow +
+                             (size_t)cropX * 4ULL;
+    return HUDEncodeRGBAPixelsFast(startPx,
+                                   cropW,
+                                   cropH,
                                    buf->bytesPerRow,
                                    &buf->pngRawBuf,
                                    &buf->pngRawCap,
                                    &buf->pngZBuf,
-                                   &buf->pngZCap);
+                                   &buf->pngZCap,
+                                   &buf->zStreamPtr,
+                                   &buf->zStreamReady);
 }
 
 NSData *HUDRendererBuildDiagnosticTestPNG(HUDRenderTargetBuffer *buf,
@@ -728,7 +928,9 @@ NSData *HUDRendererBuildDiagnosticTestPNG(HUDRenderTargetBuffer *buf,
                                           NSString *extraLabel) {
     if (!HUDRendererPrepareBuffer(buf, portraitPts, scale)) return nil;
     memset(buf->pixels, 0, buf->byteCount);
+    buf->dirtyRectPt = CGRectZero;
 
+    const HUDDrawCache *cache = HUDSharedDrawCache();
     CGContextRef ctx = buf->cgContext;
     CGContextSaveGState(ctx);
     CGFloat logicalW = buf->widthPt;
@@ -747,7 +949,7 @@ NSData *HUDRendererBuildDiagnosticTestPNG(HUDRenderTargetBuffer *buf,
 
     // Crisp outer border & test pill drawn through the PNG image pipeline
     CGRect edgeBox = CGRectMake(8.0, 8.0, logicalW - 16.0, logicalH - 16.0);
-    CGContextSetRGBStrokeColor(ctx, 0.18, 0.90, 1.00, 0.55);
+    CGContextSetRGBStrokeColor(ctx, 0.18, 0.90, 1.00, 1.0);
     CGContextSetLineWidth(ctx, 1.5);
     CGContextStrokeRect(ctx, edgeBox);
 
@@ -758,8 +960,12 @@ NSData *HUDRendererBuildDiagnosticTestPNG(HUDRenderTargetBuffer *buf,
                            banner,
                            CGPointMake(logicalW * 0.5, 62.0),
                            12.5,
-                           0.25, 0.95, 1.0);
+                           cache->colCyan,
+                           buf,
+                           uiOrientation);
 
     CGContextRestoreGState(ctx);
-    return HUDRendererEncodePNG(buf);
+    buf->dirtyRectPt = CGRectMake(0.0, 0.0, buf->widthPt, buf->heightPt);
+    buf->prevDirtyRectPt = buf->dirtyRectPt;
+    return HUDRendererEncodePNG(buf, NULL);
 }

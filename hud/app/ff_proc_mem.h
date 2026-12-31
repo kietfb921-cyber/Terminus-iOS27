@@ -54,10 +54,12 @@ BOOL FFProcMemRead(uint64_t userVA, void *output, size_t size);
 
 /// Writes `size` bytes to writable target process virtual memory `userVA` (only used when user enables FOV slider).
 BOOL FFProcMemWrite(uint64_t userVA, const void *input, size_t size);
+BOOL FFProcMemWriteNoReadback(uint64_t userVA, const void *input, size_t size);
 
 /// Target-scoped read/write helpers for simultaneous secondary process access (e.g. SpringBoard overlay buffers).
 BOOL FFProcMemReadForTarget(const FFTargetProcessInfo *target, uint64_t userVA, void *output, size_t size);
 BOOL FFProcMemWriteForTarget(const FFTargetProcessInfo *target, uint64_t userVA, const void *input, size_t size);
+BOOL FFProcMemWriteNoReadbackForTarget(const FFTargetProcessInfo *target, uint64_t userVA, const void *input, size_t size);
 uint64_t FFProcReadU64ForTarget(const FFTargetProcessInfo *target, uint64_t userVA);
 float FFProcReadF32ForTarget(const FFTargetProcessInfo *target, uint64_t userVA);
 

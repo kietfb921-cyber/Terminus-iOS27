@@ -29,7 +29,9 @@ typedef struct {
 } FFPAPTRange;
 
 #define FF_PAPT_MAX 64
-#define FF_TLB_SIZE 512
+#define FF_TLB_SIZE 2048
+
+extern KRWStatus krw_kwrite64_exact_noreadback(uint64_t addr, uint64_t value);
 
 typedef struct {
     uint64_t userPage;
@@ -716,6 +718,41 @@ BOOL FFProcMemWriteForTarget(const FFTargetProcessInfo *target, uint64_t userVA,
     return YES;
 }
 
+BOOL FFProcMemWriteNoReadbackForTarget(const FFTargetProcessInfo *target, uint64_t userVA, const void *input, size_t size) {
+    if (!target || !target->pmapRootVA) return NO;
+    if (size == 0) return YES;
+    if (!input) return NO;
+    const uint8_t *src = (const uint8_t *)input;
+    uint64_t cursor = userVA;
+    size_t remaining = size;
+    while (remaining > 0) {
+        uint64_t kva = 0;
+        if (!FFTranslateVAForTarget(target, cursor, &kva)) return NO;
+        size_t pageLeft = (size_t)(kFFPageSize - (cursor & kFFPageMask));
+        size_t chunk = remaining < pageLeft ? remaining : pageLeft;
+        size_t pos = 0;
+        if ((kva & 7ULL) != 0) {
+            size_t head = (size_t)(8ULL - (kva & 7ULL));
+            if (head > chunk) head = chunk;
+            if (krw_kwritebuf(kva, src, head) != KRWStatusOK) return NO;
+            pos += head;
+        }
+        while (pos + 8 <= chunk) {
+            uint64_t word = 0;
+            memcpy(&word, src + pos, 8);
+            if (krw_kwrite64_exact_noreadback(kva + pos, word) != KRWStatusOK) return NO;
+            pos += 8;
+        }
+        if (pos < chunk) {
+            if (krw_kwritebuf(kva + pos, src + pos, chunk - pos) != KRWStatusOK) return NO;
+        }
+        cursor += chunk;
+        src += chunk;
+        remaining -= chunk;
+    }
+    return YES;
+}
+
 uint64_t FFProcReadU64ForTarget(const FFTargetProcessInfo *target, uint64_t userVA) {
     uint64_t v = 0;
     return FFProcMemReadForTarget(target, userVA, &v, sizeof(v)) ? v : 0;
@@ -734,6 +771,11 @@ BOOL FFProcMemRead(uint64_t userVA, void *output, size_t size) {
 BOOL FFProcMemWrite(uint64_t userVA, const void *input, size_t size) {
     if (!gMem.hasTarget) return NO;
     return FFProcMemWriteForTarget(&gMem.target, userVA, input, size);
+}
+
+BOOL FFProcMemWriteNoReadback(uint64_t userVA, const void *input, size_t size) {
+    if (!gMem.hasTarget) return NO;
+    return FFProcMemWriteNoReadbackForTarget(&gMem.target, userVA, input, size);
 }
 
 uint64_t FFProcReadU64(uint64_t userVA) {
@@ -966,6 +1008,7 @@ static BOOL FFScanPmapForGameModules(const FFTargetProcessInfo *target,
 BOOL FFProcMemLocateGameModules(FFTargetProcessInfo *info, NSString **outError) {
     if (!gMem.hasTarget || !info) return NO;
 
+    FFProcMemFlushTLB();
     uint64_t ufBase = gMem.target.unityFrameworkBase;
     uint64_t ufSize = gMem.target.unityFrameworkSize;
     uint8_t ufUUID[16] = {0};
@@ -1037,6 +1080,17 @@ BOOL FFProcMemLocateGameModules(FFTargetProcessInfo *info, NSString **outError) 
 
     // 2. Fallback / completion via direct hardware pmap walk (works across all XNU vm_map layouts)
     if (!ufBase || !metaAddr) {
+        FFScanPmapForGameModules(&gMem.target, &ufBase, &ufSize, ufUUID, &hasUUID, &metaAddr, &metaSize);
+    }
+
+    // Re-check for overlapping launch mapping after scan (e.g. metadata mapped inside stale ufBase range)
+    if (ufBase && metaAddr && ufSize > 0x1000000ULL &&
+        metaAddr >= ufBase && metaAddr < ufBase + ufSize) {
+        FFProcMemResetModules();
+        ufBase = 0;
+        ufSize = 0;
+        hasUUID = NO;
+        memset(ufUUID, 0, sizeof(ufUUID));
         FFScanPmapForGameModules(&gMem.target, &ufBase, &ufSize, ufUUID, &hasUUID, &metaAddr, &metaSize);
     }
 

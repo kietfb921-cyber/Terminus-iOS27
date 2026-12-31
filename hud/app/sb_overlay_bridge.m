@@ -15,6 +15,7 @@
 #import <UIKit/UIKit.h>
 #import <dlfcn.h>
 #import <math.h>
+#import <pthread.h>
 #import <stdlib.h>
 #import <string.h>
 #import <unistd.h>
@@ -77,7 +78,14 @@ enum {
     kSBCtrlFovCircBadgeCol = 0x460, // UIColor *
     kSBCtrlBoneColBase     = 0x468, // 3 x uint64_t (0x468..0x47F)
     kSBCtrlModeColBase     = 0x480, // 4 x uint64_t (0x480..0x49F)
-    kSBCtrlBumpBase        = 0x4C0, // bump allocations inside SpringBoard
+    kSBCtrlFrameDirtyRect  = 0x4C0, // CGRect (32 bytes: cropped frame rect in portrait pt)
+    kSBCtrlPubSeq          = 0x4E0, // uint64_t (producer-only write sequence)
+    kSBCtrlAckSeq          = 0x4E8, // uint64_t (consumer-only acknowledged sequence)
+    kSBCtrlScratchPubNum   = 0x4F0, // NSNumber * (consumer scratch)
+    kSBCtrlScratchAckNum   = 0x4F8, // NSNumber * (consumer scratch)
+    kSBCtrlIsEqualU64      = 0x500, // uint64_t (consumer 1-byte BOOL zero-extended to 8B)
+    kSBCtrlChosenOps       = 0x508, // NSArray * (consumer scratch)
+    kSBCtrlBumpBase        = 0x580, // bump allocations inside SpringBoard
 };
 
 static struct {
@@ -90,6 +98,7 @@ static struct {
     uint64_t bumpCursor;
     uint64_t frameBytesVA[2];
     int writeSlot;
+    uint64_t pubSeq;
 
     uint64_t overlayWinVA;
     uint64_t overlayIVVA;
@@ -139,6 +148,7 @@ static struct {
     BOOL hasSyncedSettings;
 } gSB;
 
+static pthread_mutex_t gSBPushLock = PTHREAD_MUTEX_INITIALIZER;
 static NSString *gSBLastStatusStr = nil;
 
 #pragma mark - PNG & Local UIKit Context Helpers
@@ -449,6 +459,57 @@ static BOOL SBAppendGetterToSlot(const RCSpringBoardSessionOps *ops,
            ops->sendMsg(ops->ctx, tickOps, "addObject:", 1, invRet, 0, 0, 0, NULL, error);
 }
 
+static BOOL SBAppendDynamicCallRet(const RCSpringBoardSessionOps *ops,
+                                   uint64_t invCls,
+                                   uint64_t opsArr,
+                                   uint64_t keepAlive,
+                                   uint64_t templateTarget,
+                                   uint64_t targetSlotVA,
+                                   const char *selName,
+                                   uint64_t arg0SlotVA,
+                                   uint64_t outSlotVA,
+                                   NSError **error) {
+    uint64_t invCall = SBCreateInv(ops, invCls, templateTarget, selName, keepAlive, error);
+    if (!invCall) return NO;
+    if (targetSlotVA != 0) {
+        if (!SBAppendSlotArgSetter(ops, invCls, opsArr, keepAlive, invCall, "setTarget:", targetSlotVA, 2, error)) {
+            return NO;
+        }
+    }
+    if (arg0SlotVA != 0) {
+        uint64_t invBindArg0 = SBCreateInv(ops, invCls, invCall, "setArgument:atIndex:", keepAlive, error);
+        uint64_t argBoxVA = SBBumpAlloc(8);
+        uint64_t idxBoxVA = SBBumpAlloc(8);
+        if (!invBindArg0 || !argBoxVA || !idxBoxVA) return NO;
+        uint64_t idx2 = 2;
+        if (!FFProcMemWriteForTarget(&gSB.target, argBoxVA, &arg0SlotVA, sizeof(arg0SlotVA)) ||
+            !FFProcMemWriteForTarget(&gSB.target, idxBoxVA, &idx2, sizeof(idx2))) {
+            return NO;
+        }
+        if (!ops->sendMsg(ops->ctx, invBindArg0, "setArgument:atIndex:", 2, argBoxVA, 2, 0, 0, NULL, error) ||
+            !ops->sendMsg(ops->ctx, invBindArg0, "setArgument:atIndex:", 2, idxBoxVA, 3, 0, 0, NULL, error) ||
+            !ops->sendMsg(ops->ctx, opsArr, "addObject:", 1, invBindArg0, 0, 0, 0, NULL, error)) {
+            return NO;
+        }
+    }
+    if (!ops->sendMsg(ops->ctx, opsArr, "addObject:", 1, invCall, 0, 0, 0, NULL, error)) {
+        return NO;
+    }
+    if (outSlotVA != 0) {
+        uint64_t invRet = SBCreateInv(ops, invCls, invCall, "getReturnValue:", keepAlive, error);
+        uint64_t outBoxVA = SBBumpAlloc(8);
+        if (!invRet || !outBoxVA) return NO;
+        if (!FFProcMemWriteForTarget(&gSB.target, outBoxVA, &outSlotVA, sizeof(outSlotVA))) {
+            return NO;
+        }
+        if (!ops->sendMsg(ops->ctx, invRet, "setArgument:atIndex:", 2, outBoxVA, 2, 0, 0, NULL, error) ||
+            !ops->sendMsg(ops->ctx, opsArr, "addObject:", 1, invRet, 0, 0, 0, NULL, error)) {
+            return NO;
+        }
+    }
+    return YES;
+}
+
 static BOOL SBAppendLayerKeyPathUpdater(const RCSpringBoardSessionOps *ops,
                                         uint64_t invCls,
                                         uint64_t tickOps,
@@ -480,75 +541,6 @@ static BOOL SBAppendLayerKeyPathUpdater(const RCSpringBoardSessionOps *ops,
            ops->sendMsg(ops->ctx, tickOps, "addObject:", 1, inv, 0, 0, 0, NULL, error);
 }
 
-static BOOL SBAppendDoubleLayerKeyPathUpdater(const RCSpringBoardSessionOps *ops,
-                                              uint64_t invCls,
-                                              uint64_t numCls,
-                                              uint64_t tickOps,
-                                              uint64_t keepAlive,
-                                              uint64_t targetLayer,
-                                              uint64_t keyPathStr,
-                                              uint64_t doubleSlotVA,
-                                              uint64_t scratchNumSlotVA,
-                                              NSError **error) {
-    uint64_t invNum = SBCreateInv(ops, invCls, numCls, "numberWithDouble:", keepAlive, error);
-    if (!invNum) return NO;
-    uint64_t invBind = SBCreateInv(ops, invCls, invNum, "setArgument:atIndex:", keepAlive, error);
-    uint64_t invRet  = SBCreateInv(ops, invCls, invNum, "getReturnValue:", keepAlive, error);
-    if (!invBind || !invRet) return NO;
-
-    uint64_t dblBoxVA = SBBumpAlloc(8);
-    uint64_t idx2BoxVA = SBBumpAlloc(8);
-    uint64_t scrBoxVA = SBBumpAlloc(8);
-    if (!dblBoxVA || !idx2BoxVA || !scrBoxVA) return NO;
-    uint64_t idx2 = 2;
-    if (!FFProcMemWriteForTarget(&gSB.target, dblBoxVA, &doubleSlotVA, sizeof(doubleSlotVA)) ||
-        !FFProcMemWriteForTarget(&gSB.target, idx2BoxVA, &idx2, sizeof(idx2)) ||
-        !FFProcMemWriteForTarget(&gSB.target, scrBoxVA, &scratchNumSlotVA, sizeof(scratchNumSlotVA))) {
-        return NO;
-    }
-
-    if (!ops->sendMsg(ops->ctx, invBind, "setArgument:atIndex:", 2, dblBoxVA, 2, 0, 0, NULL, error) ||
-        !ops->sendMsg(ops->ctx, invBind, "setArgument:atIndex:", 2, idx2BoxVA, 3, 0, 0, NULL, error) ||
-        !ops->sendMsg(ops->ctx, invRet, "setArgument:atIndex:", 2, scrBoxVA, 2, 0, 0, NULL, error) ||
-        !ops->sendMsg(ops->ctx, tickOps, "addObject:", 1, invBind, 0, 0, 0, NULL, error) ||
-        !ops->sendMsg(ops->ctx, tickOps, "addObject:", 1, invNum, 0, 0, 0, NULL, error) ||
-        !ops->sendMsg(ops->ctx, tickOps, "addObject:", 1, invRet, 0, 0, 0, NULL, error)) {
-        return NO;
-    }
-    return SBAppendLayerKeyPathUpdater(ops, invCls, tickOps, keepAlive, targetLayer, scratchNumSlotVA, keyPathStr, error);
-}
-
-static BOOL SBAppendPanReader(const RCSpringBoardSessionOps *ops,
-                              uint64_t invCls,
-                              uint64_t tickOps,
-                              uint64_t keepAlive,
-                              uint64_t panObj,
-                              uint64_t refView,
-                              uint64_t stateSlotVA,
-                              uint64_t ptSlotVA,
-                              NSError **error) {
-    if (!SBAppendGetterToSlot(ops, invCls, tickOps, keepAlive, panObj, "state", stateSlotVA, error)) {
-        return NO;
-    }
-    uint64_t invLoc = SBCreateInv(ops, invCls, panObj, "locationInView:", keepAlive, error);
-    if (!invLoc) return NO;
-    uint64_t refBoxVA = SBBumpAlloc(8);
-    uint64_t ptBoxVA  = SBBumpAlloc(8);
-    if (!refBoxVA || !ptBoxVA) return NO;
-    if (!FFProcMemWriteForTarget(&gSB.target, refBoxVA, &refView, sizeof(refView)) ||
-        !FFProcMemWriteForTarget(&gSB.target, ptBoxVA, &ptSlotVA, sizeof(ptSlotVA))) {
-        return NO;
-    }
-    if (!ops->sendMsg(ops->ctx, invLoc, "setArgument:atIndex:", 2, refBoxVA, 2, 0, 0, NULL, error)) {
-        return NO;
-    }
-    uint64_t invRet = SBCreateInv(ops, invCls, invLoc, "getReturnValue:", keepAlive, error);
-    if (!invRet) return NO;
-    return ops->sendMsg(ops->ctx, invRet, "setArgument:atIndex:", 2, ptBoxVA, 2, 0, 0, NULL, error) &&
-           ops->sendMsg(ops->ctx, tickOps, "addObject:", 1, invLoc, 0, 0, 0, NULL, error) &&
-           ops->sendMsg(ops->ctx, tickOps, "addObject:", 1, invRet, 0, 0, 0, NULL, error);
-}
-
 #pragma mark - Main Remote Setup Sequence
 
 static BOOL SBRunSetupInSpringBoard(const RCSpringBoardSessionOps *ops,
@@ -571,11 +563,7 @@ static BOOL SBRunSetupInSpringBoard(const RCSpringBoardSessionOps *ops,
     uint64_t cgColorCreateFn       = (uint64_t)(uintptr_t)dlsym(RTLD_DEFAULT, "CGColorCreate");
     uint64_t cgColorReleaseFn      = (uint64_t)(uintptr_t)dlsym(RTLD_DEFAULT, "CGColorRelease");
     uint64_t ctFontCreateFn        = (uint64_t)(uintptr_t)dlsym(RTLD_DEFAULT, "CTFontCreateWithName");
-    uint64_t cfRunLoopGetMainFn    = (uint64_t)(uintptr_t)dlsym(RTLD_DEFAULT, "CFRunLoopGetMain");
-    uint64_t cfRunLoopAddTimerFn   = (uint64_t)(uintptr_t)dlsym(RTLD_DEFAULT, "CFRunLoopAddTimer");
     uint64_t mlockFn               = (uint64_t)(uintptr_t)dlsym(RTLD_DEFAULT, "mlock");
-    void *rlCommonModesSym         = dlsym(RTLD_DEFAULT, "kCFRunLoopCommonModes");
-    uint64_t rlCommonModes         = rlCommonModesSym ? *(uint64_t *)rlCommonModesSym : 0;
 
     uint64_t appCls    = ops->nsClass(ops->ctx, "UIApplication", error);
     uint64_t winCls    = ops->nsClass(ops->ctx, "UIWindow", error);
@@ -596,10 +584,12 @@ static BOOL SBRunSetupInSpringBoard(const RCSpringBoardSessionOps *ops,
     uint64_t tapCls    = ops->nsClass(ops->ctx, "UITapGestureRecognizer", error);
     uint64_t invCls    = ops->nsClass(ops->ctx, "NSInvocation", error);
     uint64_t timerCls  = ops->nsClass(ops->ctx, "NSTimer", error);
+    uint64_t dlCls     = ops->nsClass(ops->ctx, "CADisplayLink", error);
+    uint64_t rlCls     = ops->nsClass(ops->ctx, "NSRunLoop", error);
     SB_CHECK(cfNumberCreateFn && cgColorSpaceCreateFn && cgColorCreateFn &&
              appCls && winCls && viewCls && ivCls && btnCls && lblCls && sliderCls &&
              colorCls && imgCls && dataCls && marrCls && strCls && numCls && panCls &&
-             tapCls && invCls && timerCls);
+             tapCls && invCls && (dlCls || timerCls) && rlCls);
 
     NSMutableDictionary<NSString *, NSNumber *> *numCache = [NSMutableDictionary dictionary];
 
@@ -820,14 +810,38 @@ static BOOL SBRunSetupInSpringBoard(const RCSpringBoardSessionOps *ops,
     uint64_t initBufLen = gSB.blankPngLen;
     gSB.lastAppliedRot = 0.0;
     gSB.lastEffOri = 1;
+    gSB.pubSeq = 1;
+    uint64_t initPubSeq = 1;
+    uint64_t initAckSeq = 0;
+    CGRect initDirtyRect = CGRectMake(0.0, 0.0, portW, portH);
 
     SB_CHECK(FFProcMemWriteForTarget(&gSB.target, gSB.ctrlVA + kSBCtrlActiveBufLen, &initBufLen, 8));
+    SB_CHECK(FFProcMemWriteForTarget(&gSB.target, gSB.ctrlVA + kSBCtrlFrameDirtyRect, &initDirtyRect, sizeof(initDirtyRect)));
+    SB_CHECK(FFProcMemWriteForTarget(&gSB.target, gSB.ctrlVA + kSBCtrlPubSeq, &initPubSeq, 8));
+    SB_CHECK(FFProcMemWriteForTarget(&gSB.target, gSB.ctrlVA + kSBCtrlAckSeq, &initAckSeq, 8));
     SB_CHECK(FFProcMemWriteForTarget(&gSB.target, gSB.ctrlVA + kSBCtrlMenuHidden, &bTrue, 1));
     SB_CHECK(FFProcMemWriteForTarget(&gSB.target, gSB.ctrlVA + kSBCtrlIconHidden, &bTrue, 1));
     SB_CHECK(FFProcMemWriteForTarget(&gSB.target, gSB.ctrlVA + kSBCtrlOverlayHidden, &bFalse, 1));
     SB_CHECK(FFProcMemWriteForTarget(&gSB.target, gSB.ctrlVA + kSBCtrlTestHidden, &bTrue, 1));
 
-    // 6. Ultra-lean 60Hz tickOps array (ONLY PNG frame -> overlayIV + hidden flags + orientation + readback)
+    // 6. Sequence-gated VSync display-link pipeline (`branchTable = @[frameOps, noopOps]`)
+    uint64_t zeroNum = 0, frameOps = 0, noopOps = 0, branchTable = 0;
+    SB_CHECK(ops->sendMsg(ops->ctx, numCls, "numberWithUnsignedLongLong:", 1, 0, 0, 0, 0, &zeroNum, error) && zeroNum);
+    SB_CHECK(SBKeep(ops, keepAlive, zeroNum, error));
+    SB_CHECK(ops->sendMsg(ops->ctx, marrCls, "new", 0, 0, 0, 0, 0, &frameOps, error) && frameOps);
+    SB_CHECK(ops->sendMsg(ops->ctx, marrCls, "new", 0, 0, 0, 0, 0, &noopOps, error) && noopOps);
+    SB_CHECK(ops->sendMsg(ops->ctx, marrCls, "new", 0, 0, 0, 0, 0, &branchTable, error) && branchTable);
+    SB_CHECK(SBKeep(ops, keepAlive, frameOps, error));
+    SB_CHECK(SBKeep(ops, keepAlive, noopOps, error));
+    SB_CHECK(SBKeep(ops, keepAlive, branchTable, error));
+    SB_CHECK(ops->sendMsg(ops->ctx, branchTable, "addObject:", 1, frameOps, 0, 0, 0, NULL, error));
+    SB_CHECK(ops->sendMsg(ops->ctx, branchTable, "addObject:", 1, noopOps, 0, 0, 0, NULL, error));
+
+    // 6a. `frameOps`: runs only when kSBCtrlPubSeq != kSBCtrlAckSeq
+    SB_CHECK(SBAppendDynamicCallRet(ops, invCls, frameOps, keepAlive,
+                                    zeroNum, gSB.ctrlVA + kSBCtrlScratchPubNum,
+                                    "unsignedLongLongValue", 0, gSB.ctrlVA + kSBCtrlAckSeq, error));
+
     uint64_t invData = SBCreateInv(ops, invCls, dataCls, "dataWithBytesNoCopy:length:freeWhenDone:", keepAlive, error);
     SB_CHECK(invData);
     uint64_t bNoBox = SBBumpAlloc(8);
@@ -860,10 +874,10 @@ static BOOL SBRunSetupInSpringBoard(const RCSpringBoardSessionOps *ops,
     SB_CHECK(ops->sendMsg(ops->ctx, invDataBindLen, "setArgument:atIndex:", 2, idx3Box, 3, 0, 0, NULL, error));
     SB_CHECK(ops->sendMsg(ops->ctx, invDataRet, "setArgument:atIndex:", 2, scrDataBox, 2, 0, 0, NULL, error));
 
-    SB_CHECK(ops->sendMsg(ops->ctx, tickOps, "addObject:", 1, invDataBindPtr, 0, 0, 0, NULL, error));
-    SB_CHECK(ops->sendMsg(ops->ctx, tickOps, "addObject:", 1, invDataBindLen, 0, 0, 0, NULL, error));
-    SB_CHECK(ops->sendMsg(ops->ctx, tickOps, "addObject:", 1, invData, 0, 0, 0, NULL, error));
-    SB_CHECK(ops->sendMsg(ops->ctx, tickOps, "addObject:", 1, invDataRet, 0, 0, 0, NULL, error));
+    SB_CHECK(ops->sendMsg(ops->ctx, frameOps, "addObject:", 1, invDataBindPtr, 0, 0, 0, NULL, error));
+    SB_CHECK(ops->sendMsg(ops->ctx, frameOps, "addObject:", 1, invDataBindLen, 0, 0, 0, NULL, error));
+    SB_CHECK(ops->sendMsg(ops->ctx, frameOps, "addObject:", 1, invData, 0, 0, 0, NULL, error));
+    SB_CHECK(ops->sendMsg(ops->ctx, frameOps, "addObject:", 1, invDataRet, 0, 0, 0, NULL, error));
 
     uint64_t invImg = SBCreateInv(ops, invCls, imgCls, "imageWithData:", keepAlive, error);
     uint64_t invImgBind = SBCreateInv(ops, invCls, invImg, "setArgument:atIndex:", keepAlive, error);
@@ -876,21 +890,46 @@ static BOOL SBRunSetupInSpringBoard(const RCSpringBoardSessionOps *ops,
     SB_CHECK(ops->sendMsg(ops->ctx, invImgBind, "setArgument:atIndex:", 2, idx2Box, 3, 0, 0, NULL, error));
     SB_CHECK(ops->sendMsg(ops->ctx, invImgRet, "setArgument:atIndex:", 2, scrImgBox, 2, 0, 0, NULL, error));
 
-    SB_CHECK(ops->sendMsg(ops->ctx, tickOps, "addObject:", 1, invImgBind, 0, 0, 0, NULL, error));
-    SB_CHECK(ops->sendMsg(ops->ctx, tickOps, "addObject:", 1, invImg, 0, 0, 0, NULL, error));
-    SB_CHECK(ops->sendMsg(ops->ctx, tickOps, "addObject:", 1, invImgRet, 0, 0, 0, NULL, error));
-    SB_CHECK(SBAppendSlotArgSetter(ops, invCls, tickOps, keepAlive, overlayIV, "setImage:", gSB.ctrlVA + kSBCtrlScratchImgPtr, 2, error));
+    SB_CHECK(ops->sendMsg(ops->ctx, frameOps, "addObject:", 1, invImgBind, 0, 0, 0, NULL, error));
+    SB_CHECK(ops->sendMsg(ops->ctx, frameOps, "addObject:", 1, invImg, 0, 0, 0, NULL, error));
+    SB_CHECK(ops->sendMsg(ops->ctx, frameOps, "addObject:", 1, invImgRet, 0, 0, 0, NULL, error));
+    SB_CHECK(SBAppendSlotArgSetter(ops, invCls, frameOps, keepAlive, overlayIV, "setFrame:", gSB.ctrlVA + kSBCtrlFrameDirtyRect, 2, error));
+    SB_CHECK(SBAppendSlotArgSetter(ops, invCls, frameOps, keepAlive, overlayIV, "setImage:", gSB.ctrlVA + kSBCtrlScratchImgPtr, 2, error));
+    SB_CHECK(SBAppendSlotArgSetter(ops, invCls, frameOps, keepAlive, overlayWin, "setHidden:", gSB.ctrlVA + kSBCtrlOverlayHidden, 2, error));
+    SB_CHECK(SBAppendSlotArgSetter(ops, invCls, frameOps, keepAlive, testBanner, "setHidden:", gSB.ctrlVA + kSBCtrlTestHidden, 2, error));
 
-    SB_CHECK(SBAppendSlotArgSetter(ops, invCls, tickOps, keepAlive, overlayWin, "setHidden:", gSB.ctrlVA + kSBCtrlOverlayHidden, 2, error));
-    SB_CHECK(SBAppendSlotArgSetter(ops, invCls, tickOps, keepAlive, testBanner, "setHidden:", gSB.ctrlVA + kSBCtrlTestHidden, 2, error));
+    // 6b. `tickOps`: sequence compare (`pubSeq == ackSeq` -> `noopOps` : `frameOps`) + orientation readback
+    SB_CHECK(SBAppendDynamicCallRet(ops, invCls, tickOps, keepAlive,
+                                    numCls, 0,
+                                    "numberWithUnsignedLongLong:",
+                                    gSB.ctrlVA + kSBCtrlPubSeq,
+                                    gSB.ctrlVA + kSBCtrlScratchPubNum, error));
+    SB_CHECK(SBAppendDynamicCallRet(ops, invCls, tickOps, keepAlive,
+                                    numCls, 0,
+                                    "numberWithUnsignedLongLong:",
+                                    gSB.ctrlVA + kSBCtrlAckSeq,
+                                    gSB.ctrlVA + kSBCtrlScratchAckNum, error));
+    SB_CHECK(SBAppendDynamicCallRet(ops, invCls, tickOps, keepAlive,
+                                    zeroNum, gSB.ctrlVA + kSBCtrlScratchPubNum,
+                                    "isEqualToNumber:",
+                                    gSB.ctrlVA + kSBCtrlScratchAckNum,
+                                    gSB.ctrlVA + kSBCtrlIsEqualU64, error));
+    SB_CHECK(SBAppendDynamicCallRet(ops, invCls, tickOps, keepAlive,
+                                    branchTable, 0,
+                                    "objectAtIndex:",
+                                    gSB.ctrlVA + kSBCtrlIsEqualU64,
+                                    gSB.ctrlVA + kSBCtrlChosenOps, error));
 
-    SB_CHECK(SBAppendGetterToSlot(ops, invCls, tickOps, keepAlive, overlayWin, "isHidden", gSB.ctrlVA + kSBCtrlReadOvHidden, error));
-    SB_CHECK(SBAppendGetterToSlot(ops, invCls, tickOps, keepAlive, overlayWin, "windowLevel", gSB.ctrlVA + kSBCtrlReadOvLevel, error));
-    SB_CHECK(SBAppendGetterToSlot(ops, invCls, tickOps, keepAlive, overlayWin, "alpha", gSB.ctrlVA + kSBCtrlReadOvAlpha, error));
-    SB_CHECK(SBAppendGetterToSlot(ops, invCls, tickOps, keepAlive, overlayWin, "frame", gSB.ctrlVA + kSBCtrlReadOvFrame, error));
-    SB_CHECK(SBAppendGetterToSlot(ops, invCls, tickOps, keepAlive, overlayIV, "image", gSB.ctrlVA + kSBCtrlReadOvIVImg, error));
-    SB_CHECK(SBAppendGetterToSlot(ops, invCls, tickOps, keepAlive, overlayIV, "isHidden", gSB.ctrlVA + kSBCtrlReadOvIVHidden, error));
-    SB_CHECK(SBAppendGetterToSlot(ops, invCls, tickOps, keepAlive, overlayIV, "frame", gSB.ctrlVA + kSBCtrlReadOvIVFrame, error));
+    uint64_t tickInvokeSel = ops->sel(ops->ctx, "invoke");
+    uint64_t selBoxVA = SBBumpAlloc(8);
+    SB_CHECK(tickInvokeSel && selBoxVA);
+    SB_CHECK(FFProcMemWriteForTarget(&gSB.target, selBoxVA, &tickInvokeSel, sizeof(tickInvokeSel)));
+
+    uint64_t invRunOps = SBCreateInv(ops, invCls, frameOps, "makeObjectsPerformSelector:", keepAlive, error);
+    SB_CHECK(invRunOps);
+    SB_CHECK(ops->sendMsg(ops->ctx, invRunOps, "setArgument:atIndex:", 2, selBoxVA, 2, 0, 0, NULL, error));
+    SB_CHECK(SBAppendSlotArgSetter(ops, invCls, tickOps, keepAlive, invRunOps, "setTarget:", gSB.ctrlVA + kSBCtrlChosenOps, 2, error));
+    SB_CHECK(ops->sendMsg(ops->ctx, tickOps, "addObject:", 1, invRunOps, 0, 0, 0, NULL, error));
 
     uint64_t actOriSel = ops->sel(ops->ctx, "activeInterfaceOrientation");
     uint64_t canActOri = 0;
@@ -904,39 +943,49 @@ static BOOL SBRunSetupInSpringBoard(const RCSpringBoardSessionOps *ops,
         }
     }
 
-    // 7. Master invocation driving ultra-lean tickOps at 60Hz (16ms)
-    uint64_t tickInvokeSel = ops->sel(ops->ctx, "invoke");
+    // 7. Master invocation driven by CADisplayLink (native VSync) with NSTimer fallback
     uint64_t masterInv = SBCreateInv(ops, invCls, tickOps, "makeObjectsPerformSelector:", keepAlive, error);
-    uint64_t selBoxVA = SBBumpAlloc(8);
-    SB_CHECK(tickInvokeSel && masterInv && selBoxVA);
-    SB_CHECK(FFProcMemWriteForTarget(&gSB.target, selBoxVA, &tickInvokeSel, sizeof(tickInvokeSel)));
+    SB_CHECK(masterInv);
     SB_CHECK(ops->sendMsg(ops->ctx, masterInv, "setArgument:atIndex:", 2, selBoxVA, 2, 0, 0, NULL, error));
 
-    SB_PROG(0.95f, @"Đang chạy kiểm tra an toàn Overlay 60Hz...");
+    SB_PROG(0.95f, @"Đang gắn CADisplayLink VSync trên SpringBoard...");
     SB_CHECK(ops->sendMsg(ops->ctx, masterInv, "invoke", 0, 0, 0, 0, 0, NULL, error));
 
-    SB_CHECK(atofFn != 0);
-    char timerRateBuf[16] = "0.016";
-    SB_CHECK(FFProcMemWriteForTarget(&gSB.target, gSB.ctrlVA + kSBCtrlTempCStr, timerRateBuf, sizeof("0.016")));
-    uint64_t rateArg = gSB.ctrlVA + kSBCtrlTempCStr;
-    SB_CHECK(ops->callFn(ops->ctx, atofFn, 1, &rateArg, NULL, error));
+    uint64_t mainNSRL = 0;
+    SB_CHECK(ops->sendMsg(ops->ctx, rlCls, "mainRunLoop", 0, 0, 0, 0, 0, &mainNSRL, error) && mainNSRL);
+    uint64_t commonModeStr = SBMakeStr(ops, strCls, keepAlive, "kCFRunLoopCommonModes", error);
+    SB_CHECK(commonModeStr);
 
-    uint64_t timerObj = 0;
-    SB_CHECK(ops->sendMsg(ops->ctx, timerCls, "scheduledTimerWithTimeInterval:invocation:repeats:",
-                          2, masterInv, 1, 0, 0, &timerObj, error) && timerObj);
-    SB_CHECK(SBKeep(ops, keepAlive, timerObj, error));
-    if (cfRunLoopGetMainFn && cfRunLoopAddTimerFn && rlCommonModes) {
-        uint64_t mainRL = 0;
-        if (ops->callFn(ops->ctx, cfRunLoopGetMainFn, 0, NULL, &mainRL, error) && mainRL) {
-            uint64_t addArgs[3] = {mainRL, timerObj, rlCommonModes};
-            ops->callFn(ops->ctx, cfRunLoopAddTimerFn, 3, addArgs, NULL, error);
+    uint64_t dlObj = 0;
+    if (dlCls) {
+        ops->sendMsg(ops->ctx, dlCls, "displayLinkWithTarget:selector:", 2, masterInv, tickInvokeSel, 0, 0, &dlObj, error);
+    }
+    if (dlObj) {
+        SB_CHECK(SBKeep(ops, keepAlive, dlObj, error));
+        uint64_t prefFpsSel = ops->sel(ops->ctx, "setPreferredFramesPerSecond:");
+        uint64_t canPrefFps = 0;
+        if (prefFpsSel && ops->sendMsg(ops->ctx, dlObj, "respondsToSelector:", 1, prefFpsSel, 0, 0, 0, &canPrefFps, error) && (canPrefFps & 0xff)) {
+            ops->sendMsg(ops->ctx, dlObj, "setPreferredFramesPerSecond:", 1, 0, 0, 0, 0, NULL, error);
         }
+        SB_CHECK(ops->sendMsg(ops->ctx, dlObj, "addToRunLoop:forMode:", 2, mainNSRL, commonModeStr, 0, 0, NULL, error));
+    } else {
+        SB_CHECK(timerCls && atofFn != 0);
+        char timerRateBuf[16] = "0.016";
+        SB_CHECK(FFProcMemWriteForTarget(&gSB.target, gSB.ctrlVA + kSBCtrlTempCStr, timerRateBuf, sizeof("0.016")));
+        uint64_t rateArg = gSB.ctrlVA + kSBCtrlTempCStr;
+        SB_CHECK(ops->callFn(ops->ctx, atofFn, 1, &rateArg, NULL, error));
+
+        uint64_t timerObj = 0;
+        SB_CHECK(ops->sendMsg(ops->ctx, timerCls, "scheduledTimerWithTimeInterval:invocation:repeats:",
+                              2, masterInv, 1, 0, 0, &timerObj, error) && timerObj);
+        SB_CHECK(SBKeep(ops, keepAlive, timerObj, error));
+        ops->sendMsg(ops->ctx, mainNSRL, "addTimer:forMode:", 2, timerObj, commonModeStr, 0, 0, NULL, error);
     }
 
     SB_CHECK(ops->sendMsg(ops->ctx, overlayWin, "setHidden:", 1, 0, 0, 0, 0, NULL, error));
-    SB_PROG(1.00f, @"Hoàn tất! ESP Overlay 60Hz đã sẵn sàng.");
-    SB_LOG(@"[SB] 3/3 Hoàn tất! Overlay ESP 60Hz đã sẵn sàng (đã bỏ Menu nổi để tối ưu FPS).");
-    (void)initialSettings; (void)symCfgCls; (void)btnCls; (void)sliderCls; (void)numCls; (void)panCls; (void)tapCls;
+    SB_PROG(1.00f, @"Hoàn tất! ESP Overlay VSync đã sẵn sàng.");
+    SB_LOG(@"[SB] 3/3 Hoàn tất! Overlay ESP (CADisplayLink VSync) đã sẵn sàng.");
+    (void)initialSettings; (void)symCfgCls; (void)btnCls; (void)sliderCls; (void)panCls; (void)tapCls;
     (void)eventQueue; (void)whiteCol; (void)cyanCol; (void)cardBg; (void)iconBg; (void)rowBgCol; (void)rowOnBgCol;
     (void)fovCardBg; (void)borderCol; (void)dividerCol; (void)closeBg; (void)closeFg; (void)segTrackBg;
     (void)presetBg; (void)activeBg; (void)closeBorderCGCol; (void)pillBorderCGCol; (void)fontTitle; (void)fontSmall; (void)fontTiny;
@@ -1060,44 +1109,42 @@ BOOL SBOverlayStart(FFHUDSettings *ioSettings,
     return YES;
 }
 
-void SBOverlaySetActive(BOOL active) {
-    if (!gSB.started || !gSB.ctrlVA) return;
-    gSB.active = active;
-    uint8_t iconHide = active ? 0 : 1;
-    uint8_t menuHide = active ? (gSB.menuOpen ? 0 : 1) : 1;
-    uint8_t ovHide = active ? 0 : 1;
-    uint8_t testHide = (active && gSB.testOverlayEnabled) ? 0 : 1;
-    FFProcMemWriteForTarget(&gSB.target, gSB.ctrlVA + kSBCtrlIconHidden, &iconHide, 1);
-    FFProcMemWriteForTarget(&gSB.target, gSB.ctrlVA + kSBCtrlMenuHidden, &menuHide, 1);
-    FFProcMemWriteForTarget(&gSB.target, gSB.ctrlVA + kSBCtrlTestHidden, &testHide, 1);
-    FFProcMemWriteForTarget(&gSB.target, gSB.ctrlVA + kSBCtrlOverlayHidden, &ovHide, 1);
-    if (!active) {
-        SBOverlayPushPNGFrame(nil);
-    }
+static void _SBOverlayPublishSeqLocked(void) {
+    uint64_t nextSeq = ++gSB.pubSeq;
+    if (nextSeq == 0) nextSeq = ++gSB.pubSeq;
+    FFProcMemWriteNoReadbackForTarget(&gSB.target, gSB.ctrlVA + kSBCtrlPubSeq, &nextSeq, sizeof(nextSeq));
 }
 
-void SBOverlayPushPNGFrame(NSData *pngData) {
+static void _SBOverlayPushPNGFrameLocked(NSData *pngData, CGRect dirtyFramePt) {
     if (!gSB.started || !gSB.ctrlVA) return;
+    CGSize bounds = (gSB.portraitBounds.width > 1.0 && gSB.portraitBounds.height > 1.0)
+        ? gSB.portraitBounds : CGSizeMake(390.0, 844.0);
 
     if (!pngData || pngData.length == 0 || pngData.length > kSBFrameCapacity || !gSB.active) {
         int slot = gSB.writeSlot & 1;
         uint64_t dstVA = gSB.frameBytesVA[slot];
         if (gSB.active && dstVA && gSB.blankPngLen > 0 &&
-            FFProcMemWriteForTarget(&gSB.target, dstVA, gSB.blankPngBytes, gSB.blankPngLen)) {
+            FFProcMemWriteNoReadbackForTarget(&gSB.target, dstVA, gSB.blankPngBytes, gSB.blankPngLen)) {
             struct {
                 uint64_t ptr;
                 uint64_t len;
             } bufMeta = {dstVA, (uint64_t)gSB.blankPngLen};
+            CGRect blankRect = CGRectMake(0.0, 0.0, 1.0, 1.0);
             uint8_t ovHide = 0;
-            FFProcMemWriteForTarget(&gSB.target, gSB.ctrlVA + kSBCtrlActiveBufPtr, &bufMeta, sizeof(bufMeta));
-            FFProcMemWriteForTarget(&gSB.target, gSB.ctrlVA + kSBCtrlOverlayHidden, &ovHide, 1);
+            FFProcMemWriteNoReadbackForTarget(&gSB.target, gSB.ctrlVA + kSBCtrlActiveBufPtr, &bufMeta, sizeof(bufMeta));
+            FFProcMemWriteNoReadbackForTarget(&gSB.target, gSB.ctrlVA + kSBCtrlFrameDirtyRect, &blankRect, sizeof(blankRect));
+            FFProcMemWriteNoReadbackForTarget(&gSB.target, gSB.ctrlVA + kSBCtrlOverlayHidden, &ovHide, 1);
+            _SBOverlayPublishSeqLocked();
             gSB.writeSlot = slot ^ 1;
             return;
         }
         uint8_t ovHide = gSB.testOverlayEnabled && gSB.active ? 0 : 1;
         uint64_t zeroLen = 0;
-        FFProcMemWriteForTarget(&gSB.target, gSB.ctrlVA + kSBCtrlOverlayHidden, &ovHide, 1);
-        FFProcMemWriteForTarget(&gSB.target, gSB.ctrlVA + kSBCtrlActiveBufLen, &zeroLen, 8);
+        CGRect fullRect = CGRectMake(0.0, 0.0, bounds.width, bounds.height);
+        FFProcMemWriteNoReadbackForTarget(&gSB.target, gSB.ctrlVA + kSBCtrlOverlayHidden, &ovHide, 1);
+        FFProcMemWriteNoReadbackForTarget(&gSB.target, gSB.ctrlVA + kSBCtrlActiveBufLen, &zeroLen, 8);
+        FFProcMemWriteNoReadbackForTarget(&gSB.target, gSB.ctrlVA + kSBCtrlFrameDirtyRect, &fullRect, sizeof(fullRect));
+        _SBOverlayPublishSeqLocked();
         return;
     }
 
@@ -1105,23 +1152,60 @@ void SBOverlayPushPNGFrame(NSData *pngData) {
     uint64_t dstVA = gSB.frameBytesVA[slot];
     if (!dstVA) return;
 
-    BOOL wrote = FFProcMemWriteForTarget(&gSB.target, dstVA, pngData.bytes, pngData.length);
+    BOOL wrote = FFProcMemWriteNoReadbackForTarget(&gSB.target, dstVA, pngData.bytes, pngData.length);
     if (!wrote) {
         // Retry alternate slot in case one buffer's pages were evicted
         slot ^= 1;
         dstVA = gSB.frameBytesVA[slot];
-        wrote = dstVA && FFProcMemWriteForTarget(&gSB.target, dstVA, pngData.bytes, pngData.length);
+        wrote = dstVA && FFProcMemWriteNoReadbackForTarget(&gSB.target, dstVA, pngData.bytes, pngData.length);
     }
     if (wrote) {
+        CGRect framePt = dirtyFramePt;
+        if (CGRectIsNull(framePt) || CGRectIsEmpty(framePt) ||
+            !isfinite(framePt.origin.x) || !isfinite(framePt.origin.y) ||
+            !isfinite(framePt.size.width) || !isfinite(framePt.size.height)) {
+            framePt = CGRectMake(0.0, 0.0, bounds.width, bounds.height);
+        }
         struct {
             uint64_t ptr;
             uint64_t len;
         } bufMeta = {dstVA, (uint64_t)pngData.length};
         uint8_t ovHide = 0;
-        FFProcMemWriteForTarget(&gSB.target, gSB.ctrlVA + kSBCtrlActiveBufPtr, &bufMeta, sizeof(bufMeta));
-        FFProcMemWriteForTarget(&gSB.target, gSB.ctrlVA + kSBCtrlOverlayHidden, &ovHide, 1);
+        FFProcMemWriteNoReadbackForTarget(&gSB.target, gSB.ctrlVA + kSBCtrlActiveBufPtr, &bufMeta, sizeof(bufMeta));
+        FFProcMemWriteNoReadbackForTarget(&gSB.target, gSB.ctrlVA + kSBCtrlFrameDirtyRect, &framePt, sizeof(framePt));
+        FFProcMemWriteNoReadbackForTarget(&gSB.target, gSB.ctrlVA + kSBCtrlOverlayHidden, &ovHide, 1);
+        _SBOverlayPublishSeqLocked();
         gSB.writeSlot = slot ^ 1;
     }
+}
+
+void SBOverlaySetActive(BOOL active) {
+    pthread_mutex_lock(&gSBPushLock);
+    if (!gSB.started || !gSB.ctrlVA) {
+        pthread_mutex_unlock(&gSBPushLock);
+        return;
+    }
+    gSB.active = active;
+    uint8_t iconHide = active ? 0 : 1;
+    uint8_t menuHide = active ? (gSB.menuOpen ? 0 : 1) : 1;
+    uint8_t ovHide = active ? 0 : 1;
+    uint8_t testHide = (active && gSB.testOverlayEnabled) ? 0 : 1;
+    FFProcMemWriteNoReadbackForTarget(&gSB.target, gSB.ctrlVA + kSBCtrlIconHidden, &iconHide, 1);
+    FFProcMemWriteNoReadbackForTarget(&gSB.target, gSB.ctrlVA + kSBCtrlMenuHidden, &menuHide, 1);
+    FFProcMemWriteNoReadbackForTarget(&gSB.target, gSB.ctrlVA + kSBCtrlTestHidden, &testHide, 1);
+    FFProcMemWriteNoReadbackForTarget(&gSB.target, gSB.ctrlVA + kSBCtrlOverlayHidden, &ovHide, 1);
+    if (!active) {
+        _SBOverlayPushPNGFrameLocked(nil, CGRectZero);
+    } else {
+        _SBOverlayPublishSeqLocked();
+    }
+    pthread_mutex_unlock(&gSBPushLock);
+}
+
+void SBOverlayPushPNGFrame(NSData * _Nullable pngData, CGRect dirtyFramePt) {
+    pthread_mutex_lock(&gSBPushLock);
+    _SBOverlayPushPNGFrameLocked(pngData, dirtyFramePt);
+    pthread_mutex_unlock(&gSBPushLock);
 }
 
 static NSInteger SBResolveEffectiveOrientation(SBOrientationMode mode, int64_t uiOri, BOOL gameAttached) {
@@ -1187,60 +1271,67 @@ void SBOverlayPollAndSync(FFHUDSettings *ioSettings,
 }
 
 void SBOverlaySetTestOverlay(BOOL enabled) {
+    pthread_mutex_lock(&gSBPushLock);
     gSB.testOverlayEnabled = enabled;
-    if (!gSB.started || !gSB.ctrlVA) return;
+    if (!gSB.started || !gSB.ctrlVA) {
+        pthread_mutex_unlock(&gSBPushLock);
+        return;
+    }
     uint8_t testHide = (gSB.active && enabled) ? 0 : 1;
-    FFProcMemWriteForTarget(&gSB.target, gSB.ctrlVA + kSBCtrlTestHidden, &testHide, 1);
+    FFProcMemWriteNoReadbackForTarget(&gSB.target, gSB.ctrlVA + kSBCtrlTestHidden, &testHide, 1);
     if (gSB.active && enabled) {
         uint8_t ovHide = 0;
-        FFProcMemWriteForTarget(&gSB.target, gSB.ctrlVA + kSBCtrlOverlayHidden, &ovHide, 1);
+        FFProcMemWriteNoReadbackForTarget(&gSB.target, gSB.ctrlVA + kSBCtrlOverlayHidden, &ovHide, 1);
     }
+    _SBOverlayPublishSeqLocked();
+    pthread_mutex_unlock(&gSBPushLock);
 }
 
 NSString *SBOverlayReadbackDiagnostics(void) {
     if (!gSB.started || !gSB.ctrlVA) {
         return @"[SB-READBACK] chưa khởi tạo SpringBoard overlay";
     }
-    uint8_t dump[0x1F0] = {0};
+    uint8_t dump[0x520] = {0};
     if (!FFProcMemReadForTarget(&gSB.target, gSB.ctrlVA, dump, sizeof(dump))) {
         return [NSString stringWithFormat:@"[SB-READBACK] đọc ctrlVA=%#llx thất bại", gSB.ctrlVA];
     }
-    uint64_t bufPtr = 0, bufLen = 0, scrData = 0, scrImg = 0, ovIVImg = 0;
-    uint8_t menuHide = 0, iconHide = 0, ovHide = 0, testHide = 0, readOvHide = 0, readIVHide = 0;
-    double ovLevel = 0, ovAlpha = 0, ovFrame[4] = {0}, ivFrame[4] = {0};
-    memcpy(&bufPtr,     dump + kSBCtrlActiveBufPtr,    8);
-    memcpy(&bufLen,     dump + kSBCtrlActiveBufLen,    8);
-    memcpy(&scrData,    dump + kSBCtrlScratchDataPtr,  8);
-    memcpy(&scrImg,     dump + kSBCtrlScratchImgPtr,   8);
-    menuHide   = dump[kSBCtrlMenuHidden];
-    iconHide   = dump[kSBCtrlIconHidden];
-    ovHide     = dump[kSBCtrlOverlayHidden];
-    testHide   = dump[kSBCtrlTestHidden];
-    readOvHide = dump[kSBCtrlReadOvHidden];
-    readIVHide = dump[kSBCtrlReadOvIVHidden];
-    memcpy(&ovLevel,    dump + kSBCtrlReadOvLevel,     8);
-    memcpy(&ovAlpha,    dump + kSBCtrlReadOvAlpha,     8);
-    memcpy(ovFrame,     dump + kSBCtrlReadOvFrame,     32);
-    memcpy(ivFrame,     dump + kSBCtrlReadOvIVFrame,   32);
-    memcpy(&ovIVImg,    dump + kSBCtrlReadOvIVImg,     8);
+    uint64_t bufPtr = 0, bufLen = 0, scrData = 0, scrImg = 0, pubSeq = 0, ackSeq = 0;
+    uint8_t menuHide = 0, iconHide = 0, ovHide = 0, testHide = 0;
+    double dirtyRect[4] = {0};
+    memcpy(&bufPtr,   dump + kSBCtrlActiveBufPtr,   8);
+    memcpy(&bufLen,   dump + kSBCtrlActiveBufLen,   8);
+    memcpy(&scrData,  dump + kSBCtrlScratchDataPtr, 8);
+    memcpy(&scrImg,   dump + kSBCtrlScratchImgPtr,  8);
+    menuHide = dump[kSBCtrlMenuHidden];
+    iconHide = dump[kSBCtrlIconHidden];
+    ovHide   = dump[kSBCtrlOverlayHidden];
+    testHide = dump[kSBCtrlTestHidden];
+    memcpy(dirtyRect, dump + kSBCtrlFrameDirtyRect, 32);
+    memcpy(&pubSeq,   dump + kSBCtrlPubSeq,         8);
+    memcpy(&ackSeq,   dump + kSBCtrlAckSeq,         8);
 
     return [NSString stringWithFormat:
         @"[SB-READBACK] sbPID=%d win=%#llx iv=%#llx testView=%#llx | "
         @"slot(ovHide=%u testHide=%u iconHide=%u menuHide=%u buf=%#llx len=%llu) | "
-        @"tickOps(scrData=%#llx scrImg=%#llx ovIV.img=%#llx) | "
-        @"liveWin(hidden=%u lvl=%.0f alpha=%.2f frame=[%.0f,%.0f,%.0f,%.0f]) | "
-        @"liveIV(hidden=%u frame=[%.0f,%.0f,%.0f,%.0f])",
+        @"sync(pub=%llu ack=%llu dirty=[%.0f,%.0f,%.0f,%.0f] scrData=%#llx scrImg=%#llx)",
         (int)gSB.target.pid, gSB.overlayWinVA, gSB.overlayIVVA, gSB.testBannerVA,
         ovHide, testHide, iconHide, menuHide, bufPtr, bufLen,
-        scrData, scrImg, ovIVImg,
-        readOvHide, ovLevel, ovAlpha, ovFrame[0], ovFrame[1], ovFrame[2], ovFrame[3],
-        readIVHide, ivFrame[0], ivFrame[1], ivFrame[2], ivFrame[3]];
+        pubSeq, ackSeq, dirtyRect[0], dirtyRect[1], dirtyRect[2], dirtyRect[3],
+        scrData, scrImg];
 }
 
 void SBOverlayResetState(void) {
+    pthread_mutex_lock(&gSBPushLock);
     if (gSB.started && gSB.ctrlVA) {
-        SBOverlaySetActive(NO);
+        gSB.active = NO;
+        uint8_t iconHide = 1, menuHide = 1, ovHide = 1, testHide = 1;
+        FFProcMemWriteNoReadbackForTarget(&gSB.target, gSB.ctrlVA + kSBCtrlIconHidden, &iconHide, 1);
+        FFProcMemWriteNoReadbackForTarget(&gSB.target, gSB.ctrlVA + kSBCtrlMenuHidden, &menuHide, 1);
+        FFProcMemWriteNoReadbackForTarget(&gSB.target, gSB.ctrlVA + kSBCtrlTestHidden, &testHide, 1);
+        FFProcMemWriteNoReadbackForTarget(&gSB.target, gSB.ctrlVA + kSBCtrlOverlayHidden, &ovHide, 1);
+        _SBOverlayPushPNGFrameLocked(nil, CGRectZero);
     }
     memset(&gSB, 0, sizeof(gSB));
     gSBLastStatusStr = nil;
+    pthread_mutex_unlock(&gSBPushLock);
 }

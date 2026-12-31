@@ -78,6 +78,9 @@ BOOL FFSceneReadFrame(const FFTargetProcessInfo *procInfo,
                       CGSize screenPointsSize,
                       FFSceneSnapshot *outScene);
 
+/// Resets cross-match cached FOV/aim target/type caches when stopping or detaching.
+void FFSceneResetState(void);
+
 /// Dumps live Free Fire classes (CurrentGame, CurrentMatchGame, m_Match, nativeCam)
 /// and counts/first elements of all collections on m_Match + m_ReplicationEntitis to log.
 void FFSceneDumpRAM(const FFTargetProcessInfo *procInfo,

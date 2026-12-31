@@ -60,7 +60,10 @@ typedef struct {
     uint32_t matchGameCamControllerOffset;      // +0xe0
     uint32_t matchGameReplicationEntitiesOffset;// +0xc8
     uint32_t camControllerGameCameraOffset;     // +0x20
+    uint32_t camControllerListOffset;           // +0x40 (CameraControllerBase[])
+    uint32_t camControllerTypeIndexOffset;      // +0x48 (int32 active index)
     uint32_t camControllerFollowCamOffset;      // +0x58
+    uint32_t camControllerCachedTransformOffset;// +0x40 (CameraControllerBase.CachedCameraTransfrom)
     uint32_t followCamBackOffset;               // +0x80
     uint32_t followCamFOVOffset;                // +0x84
     uint32_t followCamNeedUpdateOffset;         // +0xb1
@@ -88,20 +91,51 @@ typedef struct {
     uint32_t playerIsReallyDeadOffset;          // +0xb04
     uint32_t playerNickNameOffset;              // +0x508
     uint32_t playerTeamIndexOffset;             // +0x4a8
+    uint32_t playerUserIDOffset;                // +0x470 (uint64)
+    uint32_t playerTeamByteOffset;              // +0x488 (uint8)
+    uint32_t playerIsClientBotOffset;           // +0x518 (bool)
+    uint32_t playerIsSamoAIOffset;              // +0x519 (bool)
+    uint32_t playerIsHangUpBotOffset;           // +0xb9a (bool)
+    uint32_t playerFrozenKnockDownOffset;       // +0xe8  (bool)
+    uint32_t playerKnockDownBleedGSOffset;      // +0x13c9 (bool)
+    uint32_t playerPhsxDataOffset;              // +0x2178 (motion state object)
+    uint32_t playerHeadTFOffset;                // +0x720 (GetHeadTF node)
+    uint32_t playerEnableUserControlOffset;     // +0x102d (bool)
+    uint32_t playerIsAuxAimingOffset;           // +0x6d0 (bool)
     uint32_t playerIsVisibleFlagOffset;         // +0xb78
     uint32_t playerIsLocalFlagOffset;           // decoded from IsLocalPlayer()
     uint32_t playerFollowCamOffset;             // +0x710
     uint32_t playerMainCamTransformOffset;      // +0x460 (MainCameraTransform)
-    uint32_t playerAimRotationOffset;           // +0x68c (Quaternion aim rotation, shadow-checked!)
-    uint32_t playerAuxAimRotOffset;             // +0x6a8 (<OKOONBOMFOO> AuxAimRotation)
-    uint32_t playerPrevAimRotOffset;            // +0x1c84 (CNPEIKPCKFO)
-    uint32_t playerCurrentAimRotOffset;         // +0x1c94 (Quaternion m_CurrentAimRotation)
-    uint32_t playerTargetAimRotOffset;          // +0x1ca4 (AMEGBCAGNAJ)
-    uint32_t playerAimLerpTimestampOffset;      // +0x1d00 (BIOKCGLKKMK)
-    uint32_t playerAimLerpFlagOffset;           // +0x1d0d (OBAEKFJCADP)
-    uint32_t playerIsFiringOffset;              // +0x5ec (bool firing state)
+    uint32_t playerAimRotationOffset;           // +0x68c (Quaternion orientation)
+    uint32_t playerAuxAimRotOffset;             // +0x6a8 (Quaternion secondary orientation)
+    uint32_t playerPrevAimRotOffset;            // +0x1c84
+    uint32_t playerCurrentAimRotOffset;         // +0x1c94
+    uint32_t playerTargetAimRotOffset;          // +0x1ca4
+    uint32_t playerAimLerpTimestampOffset;      // +0x1d00
+    uint32_t playerAimLerpFlagOffset;           // +0x1d0d
+    uint32_t playerSightCameraRotOffset;        // +0x6f0 (camera focus controller)
+    uint32_t gblbSightFlagOffset;               // +0x10
+    uint32_t gblbHipFlagOffset;                 // +0x11
+    uint32_t gblbTargetPosOffset;               // +0x14 (Vector3 focus target)
+    uint32_t gblbDurationOffset;                // +0x30 (float duration)
+    uint32_t gblbElapsedOffset;                 // +0x34 (float elapsed)
+    uint32_t playerUserControlHandlerOffset;    // +0x548 (UserControlHandler)
+    uint32_t playerActiveUISightingWeaponOffset;// +0x678 (ActiveUISightingWeapon)
+    uint32_t playerItemMgrOffset;               // +0x7c0 (item container)
+    uint32_t uchRawDataCacheOffset;             // +0x28 (float[] m_RawDataCache)
+    uint32_t uchCachedButtonsOffset;            // +0xd0 (VirtualButton[] m_CachedButtons)
+    uint32_t vbLastPressedFrameOffset;          // +0x1c (int32 m_LastPressedFrame)
+    uint32_t vbReleasedFrameOffset;             // +0x20 (int32 m_ReleasedFrame)
+    uint32_t vbPressedOffset;                   // +0x24 (bool m_Pressed)
+    uint32_t itemMgrMainItemOffset;             // +0xa0 (active item)
+    uint32_t itemMgrAltItemOffset;              // +0xa8 (secondary item)
+    uint32_t itemMgrUseAltFlagOffset;           // +0x160 (bool selector)
+    uint32_t weaponStateMgrOffset;              // +0x90 (action state machine)
+    uint32_t weaponStateCurFiringOffset;        // +0x20 (bool active action state)
+    uint32_t weaponIsSightingOffset;            // +0x748 (bool scope state)
+    uint32_t playerIsFiringOffset;              // deprecated legacy slot
     uint32_t playerLastFireTimeOffset;          // +0x19ec (float LastFireBtnDownTime)
-    uint32_t playerAvatarManagerOffset;         // +0x7c0 (OBLDMCJDNGE)
+    uint32_t playerAvatarManagerOffset;         // +0x7f0 (AvatarManager)
     uint32_t avatarMgrRendererDictOffset;       // +0x120 (Dictionary<K, Slot> -> Slot+0x10 Renderer)
     uint32_t avatarMgrVisibleOffset;            // +0x239 (bool visible state)
     uint32_t rendererVisibleByteOffset;         // +0x129 (native Unity::Renderer flag)
