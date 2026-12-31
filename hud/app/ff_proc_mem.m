@@ -802,38 +802,49 @@ BOOL FFProcMemWriteNoReadbackForTarget(const FFTargetProcessInfo *target, uint64
         size_t pos = 0;
         uint64_t userPage = cursor & ~kFFPageMask;
         uint32_t slotIdx = (uint32_t)(((userPage >> 14) ^ (uint64_t)target->pid) & (FF_TLB_SIZE - 1));
-        if ((kva & 7ULL) != 0) {
-            size_t head = (size_t)(8ULL - (kva & 7ULL));
-            if (head > chunk) head = chunk;
-            if (krw_kwritebuf(kva, src, head) != KRWStatusOK) {
-                pthread_mutex_lock(&gFFMemLock);
-                if (gMem.tlb[slotIdx].pid == target->pid && gMem.tlb[slotIdx].userPage == userPage) gMem.tlb[slotIdx].gen = 0;
-                pthread_mutex_unlock(&gFFMemLock);
-                return NO;
-            }
-            pos += head;
-        }
-        while (pos + 8 <= chunk) {
-            uint64_t word = 0;
-            memcpy(&word, src + pos, 8);
-            if (krw_kwrite64_exact_noreadback(kva + pos, word) != KRWStatusOK) {
-                if (krw_kwritebuf(kva + pos, src + pos, chunk - pos) != KRWStatusOK) {
+        while (pos < chunk) {
+            uint64_t addr = kva + pos;
+            size_t rem = chunk - pos;
+            if ((addr & 7ULL) == 0 && rem >= 8) {
+                uint64_t word = 0;
+                memcpy(&word, src + pos, 8);
+                if (krw_kwrite64_exact_noreadback(addr, word) != KRWStatusOK) {
                     pthread_mutex_lock(&gFFMemLock);
                     if (gMem.tlb[slotIdx].pid == target->pid && gMem.tlb[slotIdx].userPage == userPage) gMem.tlb[slotIdx].gen = 0;
                     pthread_mutex_unlock(&gFFMemLock);
                     return NO;
                 }
-                pos = chunk;
-                break;
-            }
-            pos += 8;
-        }
-        if (pos < chunk) {
-            if (krw_kwritebuf(kva + pos, src + pos, chunk - pos) != KRWStatusOK) {
-                pthread_mutex_lock(&gFFMemLock);
-                if (gMem.tlb[slotIdx].pid == target->pid && gMem.tlb[slotIdx].userPage == userPage) gMem.tlb[slotIdx].gen = 0;
-                pthread_mutex_unlock(&gFFMemLock);
-                return NO;
+                pos += 8;
+            } else if ((addr & 3ULL) == 0 && rem >= 4) {
+                uint32_t word32 = 0;
+                memcpy(&word32, src + pos, 4);
+                if (krw_kwrite32_noreadback(addr, word32) != KRWStatusOK) {
+                    pthread_mutex_lock(&gFFMemLock);
+                    if (gMem.tlb[slotIdx].pid == target->pid && gMem.tlb[slotIdx].userPage == userPage) gMem.tlb[slotIdx].gen = 0;
+                    pthread_mutex_unlock(&gFFMemLock);
+                    return NO;
+                }
+                pos += 4;
+            } else {
+                uint64_t off = addr & 7ULL;
+                size_t n = (size_t)(8ULL - off);
+                if (n > rem) n = rem;
+                uint64_t aligned = addr & ~7ULL;
+                uint64_t word = 0;
+                if (!FFKRead64(aligned, &word)) {
+                    pthread_mutex_lock(&gFFMemLock);
+                    if (gMem.tlb[slotIdx].pid == target->pid && gMem.tlb[slotIdx].userPage == userPage) gMem.tlb[slotIdx].gen = 0;
+                    pthread_mutex_unlock(&gFFMemLock);
+                    return NO;
+                }
+                memcpy(((uint8_t *)&word) + off, src + pos, n);
+                if (krw_kwrite64_exact_noreadback(aligned, word) != KRWStatusOK) {
+                    pthread_mutex_lock(&gFFMemLock);
+                    if (gMem.tlb[slotIdx].pid == target->pid && gMem.tlb[slotIdx].userPage == userPage) gMem.tlb[slotIdx].gen = 0;
+                    pthread_mutex_unlock(&gFFMemLock);
+                    return NO;
+                }
+                pos += n;
             }
         }
         cursor += chunk;

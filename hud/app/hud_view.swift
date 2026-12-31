@@ -30,6 +30,7 @@ struct AstraSettingsSignature: Equatable {
     var aimFovRadius: Double
     var aimBone: Int32
     var aimTrigger: Int32
+    var randomBoneEnabled: Bool
     var orientationMode: Int
 }
 
@@ -71,6 +72,7 @@ final class AstraHUDModel: ObservableObject {
     @Published var aimFovRadius: Double = 110.0
     @Published var aimBone: Int32 = 0
     @Published var aimTrigger: Int32 = 3
+    @Published var randomBoneEnabled: Bool = false
     @Published var orientationMode: Int = 0
 
     private var isRestoringSettings: Bool = false
@@ -98,6 +100,7 @@ final class AstraHUDModel: ObservableObject {
         static let aimFovRadius    = "AstraHUD.aimFovRadius"
         static let aimBone         = "AstraHUD.aimBone"
         static let aimTrigger      = "AstraHUD.aimTrigger"
+        static let randomBoneEnabled = "AstraHUD.randomBoneEnabled"
         static let orientationMode = "AstraHUD.orientationMode"
     }
 
@@ -140,6 +143,9 @@ final class AstraHUDModel: ObservableObject {
         wideCamFOV      = Self.loadDouble(DefaultsKey.wideCamFOV, defaultVal: 60.0, minVal: 50.0, maxVal: 115.0)
         aimEnabled       = Self.loadBool(DefaultsKey.aimEnabled, defaultVal: false)
         silentAimEnabled = Self.loadBool(DefaultsKey.silentAimEnabled, defaultVal: false)
+        if aimEnabled && silentAimEnabled {
+            silentAimEnabled = false
+        }
         speedFireEnabled = Self.loadBool(DefaultsKey.speedFireEnabled, defaultVal: false)
         noRecoilEnabled  = Self.loadBool(DefaultsKey.noRecoilEnabled, defaultVal: false)
         noSpreadEnabled  = Self.loadBool(DefaultsKey.noSpreadEnabled, defaultVal: false)
@@ -149,6 +155,7 @@ final class AstraHUDModel: ObservableObject {
         aimFovRadius    = Self.loadDouble(DefaultsKey.aimFovRadius, defaultVal: 110.0, minVal: 40.0, maxVal: 260.0)
         aimBone         = Int32(Self.loadInt(DefaultsKey.aimBone, defaultVal: 0, minVal: 0, maxVal: 2))
         aimTrigger      = Int32(Self.loadInt(DefaultsKey.aimTrigger, defaultVal: 3, minVal: 0, maxVal: 3))
+        randomBoneEnabled = Self.loadBool(DefaultsKey.randomBoneEnabled, defaultVal: false)
         orientationMode = Self.loadInt(DefaultsKey.orientationMode, defaultVal: 0, minVal: 0, maxVal: 3)
     }
 
@@ -176,6 +183,7 @@ final class AstraHUDModel: ObservableObject {
         ud.set(aimFovRadius, forKey: DefaultsKey.aimFovRadius)
         ud.set(Int(aimBone), forKey: DefaultsKey.aimBone)
         ud.set(Int(aimTrigger), forKey: DefaultsKey.aimTrigger)
+        ud.set(randomBoneEnabled, forKey: DefaultsKey.randomBoneEnabled)
         ud.set(orientationMode, forKey: DefaultsKey.orientationMode)
     }
 
@@ -193,7 +201,7 @@ final class AstraHUDModel: ObservableObject {
             wideCamEnabled: wideCamEnabled,
             wideCamFOV: wideCamFOV,
             aimEnabled: aimEnabled,
-            silentAimEnabled: silentAimEnabled,
+            silentAimEnabled: silentAimEnabled && !aimEnabled,
             speedFireEnabled: speedFireEnabled,
             noRecoilEnabled: noRecoilEnabled,
             noSpreadEnabled: noSpreadEnabled,
@@ -203,8 +211,23 @@ final class AstraHUDModel: ObservableObject {
             aimFovRadius: aimFovRadius,
             aimBone: aimBone,
             aimTrigger: aimTrigger,
+            randomBoneEnabled: randomBoneEnabled,
             orientationMode: orientationMode
         )
+    }
+
+    func setAimEnabled(_ enabled: Bool) {
+        aimEnabled = enabled
+        if enabled && silentAimEnabled {
+            silentAimEnabled = false
+        }
+    }
+
+    func setSilentAimEnabled(_ enabled: Bool) {
+        silentAimEnabled = enabled
+        if enabled && aimEnabled {
+            aimEnabled = false
+        }
     }
 
     func pushConfigLive() {
@@ -228,7 +251,7 @@ final class AstraHUDModel: ObservableObject {
             wideCamEnabled: wideCamEnabled,
             wideCamFOV: Float(wideCamFOV),
             aimEnabled: aimEnabled,
-            silentAimEnabled: silentAimEnabled,
+            silentAimEnabled: silentAimEnabled && !aimEnabled,
             speedFireEnabled: speedFireEnabled,
             noRecoilEnabled: noRecoilEnabled,
             noSpreadEnabled: noSpreadEnabled,
@@ -237,7 +260,8 @@ final class AstraHUDModel: ObservableObject {
             aimIgnoreBots: aimIgnoreBots,
             aimFovRadius: Float(aimFovRadius),
             aimBone: aimBone,
-            aimTrigger: aimTrigger
+            aimTrigger: aimTrigger,
+            randomBoneEnabled: randomBoneEnabled
         )
     }
 
@@ -275,7 +299,7 @@ final class AstraHUDModel: ObservableObject {
                 self.wideCamEnabled = updated.wideCamEnabled
                 self.wideCamFOV = Double(updated.wideCamFOV)
                 self.aimEnabled = updated.aimEnabled
-                self.silentAimEnabled = updated.silentAimEnabled
+                self.silentAimEnabled = updated.silentAimEnabled && !updated.aimEnabled
                 self.speedFireEnabled = updated.speedFireEnabled
                 self.noRecoilEnabled = updated.noRecoilEnabled
                 self.noSpreadEnabled = updated.noSpreadEnabled
@@ -285,6 +309,7 @@ final class AstraHUDModel: ObservableObject {
                 self.aimFovRadius = Double(updated.aimFovRadius)
                 self.aimBone = updated.aimBone
                 self.aimTrigger = updated.aimTrigger
+                self.randomBoneEnabled = updated.randomBoneEnabled
                 self.isRestoringSettings = false
                 self.saveConfig()
             },
@@ -835,16 +860,31 @@ struct AstraSettingsSheet: View {
         .background(cardBg)
     }
 
+    private var aimEnabledBinding: Binding<Bool> {
+        Binding(
+            get: { model.aimEnabled },
+            set: { model.setAimEnabled($0) }
+        )
+    }
+
+    private var silentAimEnabledBinding: Binding<Bool> {
+        Binding(
+            get: { model.silentAimEnabled },
+            set: { model.setSilentAimEnabled($0) }
+        )
+    }
+
     private var aimbotSection: some View {
         VStack(alignment: .leading, spacing: 12) {
             sectionTitle("AIMBOT & VŨ KHÍ (RAM AN TOÀN)", icon: "scope", color: Color(red: 1.0, green: 0.35, blue: 0.42))
-            toggleRow("Bật Aimbot", isOn: $model.aimEnabled)
-            toggleRow("Bật Silent Aim (Đạn Đuổi)", isOn: $model.silentAimEnabled)
+            toggleRow("Bật Aimbot", isOn: aimEnabledBinding)
+            toggleRow("Bật Silent Aim (Đạn Đuổi)", isOn: silentAimEnabledBinding)
             toggleRow("Tốc Độ Bắn (Speed Fire X2)", isOn: $model.speedFireEnabled)
             toggleRow("Không Giật (No Recoil)", isOn: $model.noRecoilEnabled)
             toggleRow("Đạn Thẳng (No Spread)", isOn: $model.noSpreadEnabled)
             toggleRow("Hiện Vòng FOV", isOn: $model.showAimFov)
             toggleRow("Bỏ Qua Bot", isOn: $model.aimIgnoreBots)
+            toggleRow("Ngẫu Nhiên Xương (Random Bone)", isOn: $model.randomBoneEnabled)
 
             VStack(alignment: .leading, spacing: 6) {
                 HStack {
@@ -870,6 +910,8 @@ struct AstraSettingsSheet: View {
                     Text("Bụng").tag(Int32(2))
                 }
                 .pickerStyle(.segmented)
+                .disabled(model.randomBoneEnabled)
+                .opacity(model.randomBoneEnabled ? 0.45 : 1.0)
             }
 
             VStack(alignment: .leading, spacing: 6) {

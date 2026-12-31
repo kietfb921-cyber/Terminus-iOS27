@@ -27,6 +27,7 @@ typedef struct {
     float aimFovRadius;
     int32_t aimBone;
     int32_t aimTrigger;
+    bool randomBoneEnabled;
 } AstraHUDConfig;
 
 typedef NS_ENUM(NSInteger, AstraPhase) {

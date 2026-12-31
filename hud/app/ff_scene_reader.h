@@ -28,6 +28,7 @@ typedef struct {
     float aimFovRadius;   // screen points radius: 40.0 .. 260.0 (default 110.0)
     int32_t aimBone;      // 0 = Head, 1 = Neck, 2 = Belly/Spine
     int32_t aimTrigger;   // 0 = Always, 1 = Fire, 2 = Scope, 3 = Fire+Scope (default 3)
+    BOOL randomBoneEnabled; // randomize head/neck/chest bursts with head priority (default NO)
 } FFHUDSettings;
 
 typedef struct {

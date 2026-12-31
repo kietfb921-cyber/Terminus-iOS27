@@ -29,11 +29,19 @@ typedef enum : NSUInteger {
 
 #define FF_MAX_MATCH_PLAYER_DICTS 8
 #define FF_MAX_MATCH_PLAYER_LISTS 4
+#define FF_MAX_TUNING_OFFSETS 32
 
 typedef struct {
     BOOL valid;
     BOOL fromDynamicResolver;
     BOOL completeDynamic;
+    BOOL hasCoreTypeDefs;
+    BOOL hasMatchCollections;
+    BOOL hasVerifiedTypeInfos;
+    BOOL hasGunFeelTunings;
+    uint32_t resolvedAttrTid;
+    uint32_t resolvedWeaponTid;
+    uint32_t resolvedGunFeelTid;
     NSString * __unsafe_unretained _Nullable resolvedSourceSummary; // internal use only
 
     // Unity C++ Engine internals
@@ -167,9 +175,12 @@ typedef struct {
     uint32_t boneResolverDictOffset;            // +0x10
 
     // Live PhysX crosshair raycast results & Silent Aim targets on Player
+    uint32_t playerLastUpdateAimingTimeOffset;  // +0xf14 (float DIAAHLHEFCM)
     uint32_t playerLastAimInfoOffset;           // +0xf18 (COW.GamePlay.JNHPMNJDKEN*)
     uint32_t playerAuxAimInfoOffset;            // +0xf20 (COW.GamePlay.JNHPMNJDKEN* BDIDJEBPDHD)
     uint32_t playerLastAimAdjustedOffset;       // +0xf28 (bool LastAimingInfoFromWeaponAdjusted)
+    uint32_t playerAimAdjustWaitFlagOffset;     // +0xf29 (bool GJBBOBBABLN)
+    uint32_t playerForceUpdateAimingFlagOffset; // +0xf2a (bool OMCJJKEFDPC)
     uint32_t playerLastAimTargetOffset;         // +0xf30 (FDAJGPHKDCE* Attackable target or 0 if obstacle)
     uint32_t playerEAimAssistOffset;            // +0x6e0 (COW.EAimAssist AEMKEONCNGA)
     uint32_t playerHeadColliderOffset;          // +0x7b8 (UnityEngine.Collider HeadCollider)
@@ -190,7 +201,13 @@ typedef struct {
     uint32_t weaponMmekOffset;                  // +0x80 (HFCAFDGAPDF / MMEKAHLMNPB*)
     uint32_t weaponStateObjOffset;              // +0x90 (BOCJHNFAEKF / OFEEECJACGL*)
     uint32_t weaponStateIsFiringOffset;         // +0x20 (bool live IsFiring inside OFEEECJACGL)
-    uint32_t weaponSubStatOffset;               // +0x848 (HLNFKKHFNOK on JKCDOBEMEAN / CBEPKAHGBFJ)
+    uint32_t weaponSubStatOffset;               // +0x848 (HLNFKKHFNOK on BMPIOKOEOKK / APJFAEELCKH / JKCDOBEMEAN / CBEPKAHGBFJ)
+    uint32_t weaponHitInfoOffset;               // +0x878 (NFBCILJMOGB on BMPIOKOEOKK)
+    uint32_t bmpiUseLastAimOffset;              // +0x880 (APBAFOILCHB on BMPIOKOEOKK)
+    uint32_t weaponTssFireIntervalOffset;       // +0x330 (BCOBEBDNODK on LLKBKJNHFAO)
+    uint32_t weaponTssScatterOffset;            // +0x4c8 (PBJLBAFKIND on LLKBKJNHFAO)
+    uint32_t weaponSubStatFloatOffsets[FF_MAX_TUNING_OFFSETS];
+    uint32_t weaponSubStatFloatCount;
     uint32_t mmekAimInfoOffset;                 // +0x28 (JNHPMNJDKEN* IEFKFCPGDGH)
     uint32_t mmekOriginOffset;                  // +0x40 (Vector3 EDFNKLJIIHN)
     uint32_t weaponGunFeelOffset;               // +0x328 (COW.WeaponGunFeelProfileData*)
@@ -206,6 +223,13 @@ typedef struct {
     uint64_t fnWpnFireInterval2;                // LLKBKJNHFAO::GMPHCAKHNFK
     uint64_t fnWpnScatter;                      // LLKBKJNHFAO::KGLCPMPEILO
     uint64_t fnWpnGunFeelGetter;                // LLKBKJNHFAO::LCIEDDAOEIC
+    uint64_t fnBmpiFireInterval1;               // BMPIOKOEOKK::LFPFBFJBDIP
+    uint64_t fnBmpiFireInterval2;               // BMPIOKOEOKK::GMPHCAKHNFK
+    uint64_t fnBmpiScatter;                     // BMPIOKOEOKK::KGLCPMPEILO
+    uint64_t fnJkcdFireInterval1;               // JKCDOBEMEAN::LFPFBFJBDIP
+    uint64_t fnJkcdFireInterval2;               // JKCDOBEMEAN::GMPHCAKHNFK
+    uint64_t fnJkcdScatter;                     // JKCDOBEMEAN::KGLCPMPEILO
+    uint64_t fnCbepFireInterval1;               // CBEPKAHGBFJ::LFPFBFJBDIP
     BOOL hasFullCombatTunings;                  // YES once attr/weapon speed+scatter+recoil resolved in-match
 
     uint32_t springPosMagOffset;                // +0x1c (NNBIBGIFEJP float)
@@ -219,7 +243,6 @@ typedef struct {
     uint32_t shakeCtrlCurOffset;                // +0x30 (OJONAJONOAI float3)
 
     // Verified raw IL2CPP_TYPE_R4 (0x0c) tuning field offsets
-#define FF_MAX_TUNING_OFFSETS 12
     uint32_t attrFireIntervalOffsets[FF_MAX_TUNING_OFFSETS];
     uint32_t attrFireIntervalCount;
     uint32_t attrScatterOffsets[FF_MAX_TUNING_OFFSETS];
