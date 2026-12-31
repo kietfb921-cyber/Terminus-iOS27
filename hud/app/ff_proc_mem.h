@@ -34,6 +34,9 @@ BOOL FFProcMemInit(NSString * _Nullable * _Nullable outError);
 /// Resets cached target process and page-table translations.
 void FFProcMemInvalidateTarget(void);
 
+/// Returns the PID currently attached in the memory reader (or 0 if invalidated/unattached).
+pid_t FFProcMemCurrentPID(void);
+
 /// Resets only cached game module addresses (UnityFramework & global-metadata) while keeping PID/pmap attached.
 void FFProcMemResetModules(void);
 

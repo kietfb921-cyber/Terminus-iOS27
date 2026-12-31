@@ -21,6 +21,7 @@ typedef struct {
     bool speedFireEnabled;
     bool noRecoilEnabled;
     bool noSpreadEnabled;
+    bool noReloadEnabled;
     bool hideFromCapture;
     bool showAimFov;
     bool aimIgnoreBots;

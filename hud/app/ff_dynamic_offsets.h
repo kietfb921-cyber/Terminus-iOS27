@@ -269,6 +269,26 @@ typedef struct {
     uint32_t gunFeelScatterOffsets[FF_MAX_TUNING_OFFSETS];
     uint32_t gunFeelScatterCount;
 
+    // No Reload / Infinite Ammo offsets & getters/setters
+    uint32_t attrIsAmmoFreeOffset;              // +0x194 (<DPDNPMIPJGI>k__BackingField on PlayerAttributes)
+    uint32_t attrReloadNoConsumeOffset;         // +0x110 (ReloadNoConsumeAmmoclip on PlayerAttributes)
+    uint32_t attrShootNoReloadOffset;           // +0x111 (ShootNoReload on PlayerAttributes)
+    uint32_t weaponCurAmmoOffset;               // +0x4a8 (PNPIKLCJFHC int32 on LLKBKJNHFAO)
+    uint64_t fnAttrGetIsAmmoFree;
+    uint64_t fnAttrSetIsAmmoFree;
+    uint64_t fnWpnGetCurAmmo;
+    uint64_t fnWpnSetCurAmmo;
+
+    // Camera-decoupled Bullet-Bending Silent Aim (LLKBKJNHFAO vtable AMLKJPOJPCL + signed __TEXT getter gadget)
+    uint32_t weaponAimVtableOffset;             // +0xd88 (slot 197 = 0x138 + slot*16 on LLKBKJNHFAO)
+    uint64_t weaponOrigAimFn;                   // LLKBKJNHFAO::AMLKJPOJPCL VA
+    uint64_t weaponLgbkFn;                      // LLKBKJNHFAO::LGBKKKEAOEF VA
+    uint64_t silentGadgetFn;                    // signed __TEXT 4-float HFA getter returning s0..s3
+    uint8_t  silentGadgetMode;                  // 0=none, 1=weapon+vecOff, 2=weapon+ptrOff->+vecOff, 3=staticTI+vecOff
+    uint32_t silentGadgetPtrOff;
+    uint32_t silentGadgetVecOff;
+    uint64_t silentGadgetStaticTiRVA;
+
     // IceWall (Gloo Wall) offsets
     uint32_t iceWallLevelIceWallOffset;         // +0x90
     uint32_t levelIceWallPosOffset;             // +0x1ec

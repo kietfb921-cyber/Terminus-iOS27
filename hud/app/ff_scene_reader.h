@@ -18,10 +18,11 @@ typedef struct {
     BOOL wideCamEnabled;
     float wideCamFOV;     // 50.0 .. 115.0 (default 60.0)
     BOOL aimEnabled;      // aimbot: camera harness focus via GBLBPEIBBFE (Player+0x6f0)
-    BOOL silentAimEnabled;// silent aim: bullet steering via m_CurrentAimRotation (Player+0x1c94/+0x1ca4), camera untouched
+    BOOL silentAimEnabled;// silent aim: camera-decoupled bullet bend via weapon AMLKJPOJPCL vtable gadget
     BOOL speedFireEnabled;// weapon fire rate / interval scale
     BOOL noRecoilEnabled; // camera spring recoil suppression
     BOOL noSpreadEnabled; // no spread / straight bullets
+    BOOL noReloadEnabled; // unlimited mag / bypass clip decrement via PlayerAttributes
     BOOL hideFromCapture; // hide ESP & FOV from screenshot, screen recording & screen share (default YES)
     BOOL showAimFov;      // draw centered FOV circle
     BOOL aimIgnoreBots;   // skip bot targets in aimbot (default NO)

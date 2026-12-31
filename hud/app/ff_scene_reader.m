@@ -77,6 +77,65 @@ static inline FFVec3 FFRotateByQuat(FFVec4 q, FFVec3 v) {
 
 typedef FFVec4 FFQuat;
 
+static inline FFVec3 FFCross(FFVec3 a, FFVec3 b) {
+    return (FFVec3){
+        a.y * b.z - a.z * b.y,
+        a.z * b.x - a.x * b.z,
+        a.x * b.y - a.y * b.x,
+    };
+}
+
+static inline FFQuat FFLookRotationQuat(FFVec3 forward) {
+    float flen = FFV3Len(forward);
+    if (!isfinite(flen) || flen < 1e-6f) return (FFQuat){0.0f, 0.0f, 0.0f, 1.0f};
+    FFVec3 f = {forward.x / flen, forward.y / flen, forward.z / flen};
+    FFVec3 up = (fabsf(f.x) < 1e-4f && fabsf(f.z) < 1e-4f)
+        ? (FFVec3){1.0f, 0.0f, 0.0f} : (FFVec3){0.0f, 1.0f, 0.0f};
+    FFVec3 r = FFCross(up, f);
+    float rlen = FFV3Len(r);
+    if (!isfinite(rlen) || rlen < 1e-6f) return (FFQuat){0.0f, 0.0f, 0.0f, 1.0f};
+    r.x /= rlen; r.y /= rlen; r.z /= rlen;
+    FFVec3 u = FFCross(f, r);
+
+    float m00 = r.x, m01 = u.x, m02 = f.x;
+    float m10 = r.y, m11 = u.y, m12 = f.y;
+    float m20 = r.z, m21 = u.z, m22 = f.z;
+    float trace = m00 + m11 + m22;
+    FFQuat q = {0.0f, 0.0f, 0.0f, 1.0f};
+    if (trace > 0.0f) {
+        float s = sqrtf(trace + 1.0f) * 2.0f;
+        q.w = 0.25f * s;
+        q.x = (m21 - m12) / s;
+        q.y = (m02 - m20) / s;
+        q.z = (m10 - m01) / s;
+    } else if (m00 > m11 && m00 > m22) {
+        float s = sqrtf(1.0f + m00 - m11 - m22) * 2.0f;
+        q.w = (m21 - m12) / s;
+        q.x = 0.25f * s;
+        q.y = (m01 + m10) / s;
+        q.z = (m02 + m20) / s;
+    } else if (m11 > m22) {
+        float s = sqrtf(1.0f + m11 - m00 - m22) * 2.0f;
+        q.w = (m02 - m20) / s;
+        q.x = (m01 + m10) / s;
+        q.y = 0.25f * s;
+        q.z = (m12 + m21) / s;
+    } else {
+        float s = sqrtf(1.0f + m22 - m00 - m11) * 2.0f;
+        q.w = (m10 - m01) / s;
+        q.x = (m02 + m20) / s;
+        q.y = (m12 + m21) / s;
+        q.z = 0.25f * s;
+    }
+    float qlen = sqrtf(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w);
+    if (isfinite(qlen) && qlen > 1e-6f) {
+        q.x /= qlen; q.y /= qlen; q.z /= qlen; q.w /= qlen;
+    } else {
+        q = (FFQuat){0.0f, 0.0f, 0.0f, 1.0f};
+    }
+    return q;
+}
+
 static inline FFVec3 FFRotateByQuatConj(FFVec4 q, FFVec3 v) {
     FFVec4 qc = {-q.x, -q.y, -q.z, q.w};
     return FFRotateByQuat(qc, v);
@@ -766,11 +825,14 @@ static void FFCollectPlayersFromHashSet(uint64_t setObj,
 
 #pragma mark - Camera Resolution & FOV Control
 
+static void FFClearSilentAimTarget(pid_t pid, uint64_t localPlayer, uint64_t followCam, const FFGameOffsets *off);
+
 void FFSceneResetState(void) {
     gFOVModified = NO;
     gOriginalFOV = 60.0f;
     gSceneResetGen++;
     gAimTargetActive = NO;
+    FFClearSilentAimTarget(0, 0, 0, NULL);
 }
 
 /// Drives FOV purely through FollowCamera (`FOVOffset` + `INFAMJJMHMD` lerp) so
@@ -1531,13 +1593,70 @@ static FFTuningBackupEntry gTuningBackups[FF_MAX_TUNING_BACKUPS];
 static int gTuningBackupCount = 0;
 static int gTuningBackupCursor = 0;
 
+#define FF_MAX_U8_BACKUPS 32
+typedef struct {
+    uint64_t objPtr;
+    uint32_t fieldOff;
+    uint8_t origVal;
+    uint8_t lastApplied;
+} FFU8BackupEntry;
+
+static FFU8BackupEntry gU8Backups[FF_MAX_U8_BACKUPS];
+static int gU8BackupCount = 0;
+static int gU8BackupCursor = 0;
+
 static void FFResetTuningBackupsIfNeeded(pid_t pid) {
     if (gTuningPID != pid || gTuningResetGen != gSceneResetGen) {
         gTuningPID = pid;
         gTuningResetGen = gSceneResetGen;
         memset(gTuningBackups, 0, sizeof(gTuningBackups));
         gTuningBackupCount = 0;
+        memset(gU8Backups, 0, sizeof(gU8Backups));
+        gU8BackupCount = 0;
     }
+}
+
+static BOOL FFTuningWriteOrRestoreU8(uint64_t objPtr,
+                                     uint32_t off,
+                                     BOOL enable,
+                                     uint8_t targetVal) {
+    if (!FFIsUserPtr(objPtr) || off < 0x10) return NO;
+    uint8_t cur = 0;
+    if (!FFProcMemRead(objPtr + off, &cur, sizeof(cur))) return NO;
+
+    FFU8BackupEntry *slot = NULL;
+    for (int i = 0; i < gU8BackupCount; ++i) {
+        if (gU8Backups[i].objPtr == objPtr && gU8Backups[i].fieldOff == off) {
+            slot = &gU8Backups[i];
+            break;
+        }
+    }
+    if (!slot) {
+        if (!enable) return NO;
+        if (cur != 0 && cur != 1) return NO;
+        if (gU8BackupCount < FF_MAX_U8_BACKUPS) {
+            slot = &gU8Backups[gU8BackupCount++];
+        } else {
+            slot = &gU8Backups[(gU8BackupCursor++) % FF_MAX_U8_BACKUPS];
+        }
+        slot->objPtr = objPtr;
+        slot->fieldOff = off;
+        slot->origVal = cur;
+        slot->lastApplied = cur;
+    }
+
+    if (enable) {
+        if (cur != targetVal) {
+            FFProcMemWriteNoReadback(objPtr + off, &targetVal, sizeof(targetVal));
+            slot->lastApplied = targetVal;
+        }
+        return YES;
+    } else if (cur != slot->origVal) {
+        uint8_t orig = slot->origVal;
+        FFProcMemWriteNoReadback(objPtr + off, &orig, sizeof(orig));
+        slot->lastApplied = orig;
+    }
+    return NO;
 }
 
 static BOOL FFTuningWriteOrRestoreFloat(uint64_t objPtr,
@@ -1670,6 +1789,7 @@ static void FFApplyWeaponTunings(pid_t pid,
     BOOL sfOn = settings && settings->speedFireEnabled;
     BOOL nrOn = settings && settings->noRecoilEnabled;
     BOOL nsOn = settings && settings->noSpreadEnabled;
+    BOOL nrlOn = settings && settings->noReloadEnabled;
 
     uint64_t attrs = 0;
     if (off->playerAttributesOffset && FFReadValidObjectKlass(localPlayer)) {
@@ -1692,6 +1812,7 @@ static void FFApplyWeaponTunings(pid_t pid,
     int sfAttrHits = 0, sfWpnHits = 0;
     int nrSpringHits = 0, nrShakeHits = 0, nrGfHits = 0, nrAttrHits = 0, nrWpnHits = 0;
     int nsAttrHits = 0, nsWpnHits = 0, nsGfHits = 0;
+    int nrlAttrHits = 0, nrlWpnHits = 0;
 
     // 1. Speed Fire X2 (halve fire intervals -> 2x fire rate without touching TssSdtSmallFloat)
     if (attrs) {
@@ -1835,12 +1956,63 @@ static void FFApplyWeaponTunings(pid_t pid,
         }
     }
 
+    // 4. No Reload / Infinite Ammo (un-shadowed PlayerAttributes flags + empty-clip recovery on PNPIKLCJFHC)
+    if (attrs) {
+        if (off->attrIsAmmoFreeOffset &&
+            FFTuningWriteOrRestoreU8(attrs, off->attrIsAmmoFreeOffset, nrlOn, 1)) {
+            nrlAttrHits++;
+        }
+        if (off->attrReloadNoConsumeOffset &&
+            FFTuningWriteOrRestoreU8(attrs, off->attrReloadNoConsumeOffset, nrlOn, 1)) {
+            nrlAttrHits++;
+        }
+        if (off->attrShootNoReloadOffset &&
+            FFTuningWriteOrRestoreU8(attrs, off->attrShootNoReloadOffset, nrlOn, 1)) {
+            nrlAttrHits++;
+        }
+    }
+    if (nrlOn && wpn && off->weaponCurAmmoOffset) {
+        static pid_t sAmmoPID = -1;
+        static uint32_t sAmmoResetGen = 0;
+        static struct { uint64_t wpn; int32_t clipCap; } sClipCaps[8];
+        static int sClipCount = 0;
+        static int sClipCursor = 0;
+        if (sAmmoPID != pid || sAmmoResetGen != gSceneResetGen) {
+            sAmmoPID = pid;
+            sAmmoResetGen = gSceneResetGen;
+            memset(sClipCaps, 0, sizeof(sClipCaps));
+            sClipCount = 0;
+        }
+        int32_t curAmmo = 0;
+        if (FFProcMemRead(wpn + off->weaponCurAmmoOffset, &curAmmo, sizeof(curAmmo)) &&
+            curAmmo >= 0 && curAmmo <= 500) {
+            int idx = -1;
+            for (int i = 0; i < sClipCount; ++i) {
+                if (sClipCaps[i].wpn == wpn) { idx = i; break; }
+            }
+            if (idx < 0) {
+                idx = (sClipCount < 8) ? (sClipCount++) : ((sClipCursor++) & 7);
+                sClipCaps[idx].wpn = wpn;
+                sClipCaps[idx].clipCap = (curAmmo >= 2 && curAmmo <= 300) ? curAmmo : 30;
+            } else if (curAmmo > sClipCaps[idx].clipCap && curAmmo <= 300) {
+                sClipCaps[idx].clipCap = curAmmo;
+            }
+            if (curAmmo <= 1) {
+                int32_t restoreCap = (sClipCaps[idx].clipCap >= 2) ? sClipCaps[idx].clipCap : 30;
+                if (FFProcMemWriteNoReadback(wpn + off->weaponCurAmmoOffset, &restoreCap, sizeof(restoreCap))) {
+                    nrlWpnHits++;
+                }
+            }
+        }
+    }
+
     if (outLog && outLogSize > 0) {
         snprintf(outLog, outLogSize,
-                 "SF(%d/%d) NR(sp=%d,sh=%d,gf=%d,a=%d,w=%d) NS(a=%d,w=%d,gf=%d) w=%d/%d/%d",
+                 "SF(%d/%d) NR(sp=%d,sh=%d,gf=%d,a=%d,w=%d) NS(a=%d,w=%d,gf=%d) NRL(a=%d,w=%d) w=%d/%d/%d",
                  sfAttrHits, sfWpnHits,
                  nrSpringHits, nrShakeHits, nrGfHits, nrAttrHits, nrWpnHits,
                  nsAttrHits, nsWpnHits, nsGfHits,
+                 nrlAttrHits, nrlWpnHits,
                  wpn ? 1 : 0, subStat ? 1 : 0, gunFeel ? 1 : 0);
     }
 }
@@ -1955,46 +2127,195 @@ static BOOL FFWriteAimFocusTarget(uint64_t localPlayer,
 }
 
 static BOOL gSilentTargetActive = NO;
+static double gSilentHoldUntilSec = 0.0;
+static struct {
+    BOOL active;
+    pid_t activePID;
+    uint32_t resetGen;
+    uint64_t patchedKlass;
+    uint32_t patchedVoff;
+    uint64_t origVtableFn;
+    uint64_t silentGadgetFn;
+    uint64_t storageAddr;
+    uint8_t origStorage[16];
+    BOOL hasSavedStorage;
+} gSilentPatch;
 
 static void FFClearSilentAimTarget(pid_t pid, uint64_t localPlayer, uint64_t followCam, const FFGameOffsets *off) {
-    (void)pid;
+    (void)localPlayer;
     (void)followCam;
-    if (gSilentTargetActive) {
-        FFClearAimFocusTarget(localPlayer, off);
-        gSilentTargetActive = NO;
+    (void)off;
+    if (gSilentPatch.active) {
+        pid_t attachedPID = FFProcMemCurrentPID();
+        pid_t cmpPID = (pid > 1) ? pid : gSilentPatch.activePID;
+        BOOL canWrite = (gSilentPatch.activePID > 1 && cmpPID == gSilentPatch.activePID && attachedPID == gSilentPatch.activePID);
+        if (canWrite) {
+            if (FFIsUserPtr(gSilentPatch.patchedKlass) && gSilentPatch.patchedVoff >= 0x138U && gSilentPatch.origVtableFn) {
+                uint64_t curFn = 0;
+                if (FFProcReadU64Resilient(gSilentPatch.patchedKlass + gSilentPatch.patchedVoff, &curFn) &&
+                    curFn == gSilentPatch.silentGadgetFn) {
+                    FFProcMemWriteNoReadback(gSilentPatch.patchedKlass + gSilentPatch.patchedVoff,
+                                             &gSilentPatch.origVtableFn, sizeof(gSilentPatch.origVtableFn));
+                }
+            }
+            if (gSilentPatch.hasSavedStorage && FFIsUserPtr(gSilentPatch.storageAddr)) {
+                FFProcMemWriteNoReadback(gSilentPatch.storageAddr, gSilentPatch.origStorage, sizeof(gSilentPatch.origStorage));
+            }
+        }
+        memset(&gSilentPatch, 0, sizeof(gSilentPatch));
     }
+    gSilentHoldUntilSec = 0.0;
+    gSilentTargetActive = NO;
 }
 
-/// Safe On-Fire Assist ("đạn đuổi" safe mode): uses ONLY the un-shadowed `Player + 0x6f0` (`GBLBPEIBBFE`)
-/// focus controller during active firing (`isFiring && localWeapon`) with smooth duration (0.08s),
-/// so Unity's own `SetAimRotation` -> `FLPPMHHLIAE` updates Slot 1 shadow, `+0x890`, and `FollowCamera`
-/// natively without tripping `ffantihack.DAPAGLLINEL` (`BMEKAKMFKGK`) or spinning the camera.
+/// True Camera-Decoupled Bullet-Bending Silent Aim:
+/// Redirects `LLKBKJNHFAO::AMLKJPOJPCL` (`weaponKlass + weaponAimVtableOffset`) to a dynamically
+/// verified signed `__TEXT` 4-float HFA getter gadget returning our steered ray `Quaternion`
+/// (`rayOrigin` -> `targetWorld`) via weapon/subobj/static 16-byte backing storage.
+/// Never touches `Player + 0x68c/+0x6a0/+0xf18` Shadow Slots, `UCH`, `GBLBPEIBBFE`, or `FollowCamera`.
 static BOOL FFWriteSilentAimTarget(pid_t pid,
+                                    uint64_t ufBase,
                                     uint64_t localPlayer,
                                     uint64_t localWeapon,
                                     uint64_t followCam,
                                     uint64_t targetPlayer,
                                     FFVec3 rayOrigin,
                                     FFVec3 targetWorld,
-                                    int32_t aimBoneMode,
+                                    int32_t aimTrigger,
                                     BOOL isFiring,
                                     BOOL isSighting,
-                                    BOOL allowAimRotWrite,
                                     const FFGameOffsets *off) {
-    (void)pid;
-    (void)followCam;
-    (void)rayOrigin;
-    (void)aimBoneMode;
-    (void)isSighting;
-    (void)allowAimRotWrite;
-    if (!FFIsUserPtr(localPlayer) || !FFIsUserPtr(targetPlayer) || !off) return NO;
-    if (!isFiring || !FFIsUserPtr(localWeapon)) {
+    if (gSilentPatch.active && (gSilentPatch.activePID != pid || gSilentPatch.resetGen != gSceneResetGen)) {
+        FFClearSilentAimTarget(pid, localPlayer, followCam, off);
+    }
+    if (!FFIsUserPtr(localPlayer) || !FFIsUserPtr(targetPlayer) || !FFIsUserPtr(localWeapon) || !off ||
+        !off->silentGadgetFn || !off->silentGadgetMode || !off->weaponAimVtableOffset) {
         FFClearSilentAimTarget(pid, localPlayer, followCam, off);
         return NO;
     }
-    BOOL ok = FFWriteAimFocusTarget(localPlayer, off, targetWorld, 0.08f);
-    if (ok) gSilentTargetActive = YES;
-    return ok;
+
+    double nowSec = FFNowSeconds();
+    BOOL triggerActive = NO;
+    switch (aimTrigger) {
+        case 0: triggerActive = YES; break;
+        case 1: triggerActive = isFiring; break;
+        case 2: triggerActive = isSighting; break;
+        default: triggerActive = (isFiring || isSighting); break;
+    }
+    if ((aimTrigger == 1 || aimTrigger >= 3) && isFiring) {
+        gSilentHoldUntilSec = nowSec + 0.14;
+    } else if ((aimTrigger == 1 || aimTrigger >= 3) && !triggerActive && nowSec < gSilentHoldUntilSec &&
+               gSilentPatch.active && gSilentPatch.activePID == pid) {
+        triggerActive = YES;
+    }
+    if (!triggerActive) {
+        FFClearSilentAimTarget(pid, localPlayer, followCam, off);
+        return NO;
+    }
+
+    FFVec3 delta = FFV3Sub(targetWorld, rayOrigin);
+    float dlen = FFV3Len(delta);
+    if (!isfinite(dlen) || dlen < 0.05f) {
+        FFClearSilentAimTarget(pid, localPlayer, followCam, off);
+        return NO;
+    }
+    FFQuat targetQ = FFLookRotationQuat(delta);
+    if (!isfinite(targetQ.x) || !isfinite(targetQ.y) || !isfinite(targetQ.z) || !isfinite(targetQ.w)) {
+        FFClearSilentAimTarget(pid, localPlayer, followCam, off);
+        return NO;
+    }
+
+    uint64_t storageAddr = 0;
+    if (off->silentGadgetMode == 1) {
+        if (off->silentGadgetVecOff >= 0x10U) {
+            storageAddr = localWeapon + off->silentGadgetVecOff;
+        }
+    } else if (off->silentGadgetMode == 2) {
+        if (off->silentGadgetPtrOff >= 0x10U && off->silentGadgetVecOff >= 0x10U) {
+            uint64_t subObj = 0;
+            if (FFProcReadU64Resilient(localWeapon + off->silentGadgetPtrOff, &subObj) &&
+                FFReadValidObjectKlass(subObj)) {
+                storageAddr = subObj + off->silentGadgetVecOff;
+            }
+        }
+    } else if (off->silentGadgetMode == 3) {
+        if (ufBase && off->silentGadgetStaticTiRVA && off->silentGadgetVecOff >= 0x10U) {
+            uint64_t clsPtr = 0;
+            if (FFProcReadU64Resilient(ufBase + off->silentGadgetStaticTiRVA, &clsPtr) && FFIsUserPtr(clsPtr)) {
+                uint32_t cctor = FFProcReadU32(clsPtr + 0xe0U);
+                uint64_t sf = 0;
+                if (cctor != 0 && FFProcReadU64Resilient(clsPtr + 0xb8U, &sf) && FFIsUserPtr(sf)) {
+                    storageAddr = sf + off->silentGadgetVecOff;
+                }
+            }
+        }
+    }
+    uint64_t weaponKlass = FFReadValidObjectKlass(localWeapon);
+    if (!weaponKlass || !FFIsUserPtr(storageAddr)) {
+        FFClearSilentAimTarget(pid, localPlayer, followCam, off);
+        return NO;
+    }
+
+    if (gSilentPatch.active && (gSilentPatch.patchedKlass != weaponKlass || gSilentPatch.storageAddr != storageAddr)) {
+        FFClearSilentAimTarget(pid, localPlayer, followCam, off);
+    }
+
+    uint64_t slotPair[2] = {0, 0};
+    if (!FFProcMemRead(weaponKlass + off->weaponAimVtableOffset, slotPair, sizeof(slotPair))) {
+        FFClearSilentAimTarget(pid, localPlayer, followCam, off);
+        return NO;
+    }
+    uint64_t curSlotFn = slotPair[0];
+    uint64_t curMethodInfo = slotPair[1];
+    BOOL slotValid = NO;
+    if (off->weaponOrigAimFn != 0 && curSlotFn == off->weaponOrigAimFn) {
+        slotValid = YES;
+    } else if (curSlotFn == off->silentGadgetFn && gSilentPatch.active &&
+               gSilentPatch.patchedKlass == weaponKlass && gSilentPatch.origVtableFn != 0) {
+        slotValid = YES;
+    } else if (curSlotFn != off->silentGadgetFn && ufBase != 0 &&
+               curSlotFn >= ufBase && curSlotFn < ufBase + 0x20000000ULL &&
+               FFIsUserPtr(curMethodInfo) && FFProcReadU64(curMethodInfo) == curSlotFn) {
+        slotValid = YES;
+    }
+    if (!slotValid) {
+        FFClearSilentAimTarget(pid, localPlayer, followCam, off);
+        return NO;
+    }
+
+    if (!gSilentPatch.active) {
+        uint64_t curWords[2] = {0, 0};
+        if (!FFProcMemRead(storageAddr, curWords, sizeof(curWords))) {
+            return NO;
+        }
+        if (FFReadValidObjectKlass(curWords[0]) != 0 || FFReadValidObjectKlass(curWords[1]) != 0) {
+            return NO;
+        }
+        gSilentPatch.active = YES;
+        gSilentPatch.activePID = pid;
+        gSilentPatch.resetGen = gSceneResetGen;
+        gSilentPatch.patchedKlass = weaponKlass;
+        gSilentPatch.patchedVoff = off->weaponAimVtableOffset;
+        gSilentPatch.origVtableFn = (curSlotFn != off->silentGadgetFn) ? curSlotFn : off->weaponOrigAimFn;
+        gSilentPatch.silentGadgetFn = off->silentGadgetFn;
+        gSilentPatch.storageAddr = storageAddr;
+        memcpy(gSilentPatch.origStorage, curWords, sizeof(gSilentPatch.origStorage));
+        gSilentPatch.hasSavedStorage = YES;
+    }
+
+    if (!FFProcMemWriteNoReadback(gSilentPatch.storageAddr, &targetQ, sizeof(targetQ))) {
+        FFClearSilentAimTarget(pid, localPlayer, followCam, off);
+        return NO;
+    }
+    if (curSlotFn != off->silentGadgetFn) {
+        uint64_t gadgetFn = off->silentGadgetFn;
+        if (!FFProcMemWriteNoReadback(weaponKlass + off->weaponAimVtableOffset, &gadgetFn, sizeof(gadgetFn))) {
+            FFClearSilentAimTarget(pid, localPlayer, followCam, off);
+            return NO;
+        }
+    }
+    gSilentTargetActive = YES;
+    return YES;
 }
 
 void FFSilentAimPostRenderPulse(const FFGameOffsets *off, BOOL silentEnabled, BOOL aimEnabled) {
@@ -3525,7 +3846,7 @@ BOOL FFSceneReadFrame(const FFTargetProcessInfo *procInfo,
             sRbNextSwitchSec = 0.0;
         }
         BOOL rbEngaging = hasAimCandidate &&
-            (isFiring || (useAimbot && (settings->aimTrigger == 0 || (isSighting && settings->aimTrigger >= 2))));
+            (isFiring || ((useAimbot || useSilent) && (settings->aimTrigger == 0 || (isSighting && settings->aimTrigger >= 2))));
         if (!rbEngaging) {
             sRbBone = 0;
             sRbHeadStreak = 0;
@@ -3556,6 +3877,9 @@ BOOL FFSceneReadFrame(const FFTargetProcessInfo *procInfo,
 
     // 7. Distinct Mutually-Exclusive Aimbot & Safe On-Fire Assist (via un-shadowed GBLBPEIBBFE Player+0x6f0)
     if (useAimbot && hasAimCandidate && FFIsUserPtr(localPlayer)) {
+        if (gSilentPatch.active) {
+            FFClearSilentAimTarget(procInfo->pid, localPlayer, followCam, off);
+        }
         BOOL shouldAim = NO;
         if (settings->aimTrigger == 0 || FFIsUserPtr(localWeapon)) {
             switch (settings->aimTrigger) {
@@ -3571,10 +3895,10 @@ BOOL FFSceneReadFrame(const FFTargetProcessInfo *procInfo,
             FFClearAimFocusTarget(localPlayer, off);
         }
     } else if (useSilent && hasAimCandidate && FFIsUserPtr(localPlayer)) {
-        BOOL allowAimRotWrite = YES;
-        outScene->silentAimLocked = FFWriteSilentAimTarget(procInfo->pid, localPlayer, localWeapon,
-                                                           followCam, bestAimPlayer, rayOrigin, bestAimWorld,
-                                                           effectiveBoneMode, isFiring, isSighting, allowAimRotWrite, off);
+        outScene->silentAimLocked = FFWriteSilentAimTarget(procInfo->pid, procInfo->unityFrameworkBase,
+                                                           localPlayer, localWeapon, followCam, bestAimPlayer,
+                                                           rayOrigin, bestAimWorld, settings->aimTrigger,
+                                                           isFiring, isSighting, off);
     } else {
         FFClearAimFocusTarget(localPlayer, off);
         FFClearSilentAimTarget(procInfo->pid, localPlayer, followCam, off);

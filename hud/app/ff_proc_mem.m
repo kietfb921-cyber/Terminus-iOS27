@@ -1267,3 +1267,7 @@ BOOL FFProcMemLocateGameModules(FFTargetProcessInfo *info, NSString **outError) 
     *info = gMem.target;
     return YES;
 }
+
+pid_t FFProcMemCurrentPID(void) {
+    return gMem.target.pid;
+}

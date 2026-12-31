@@ -337,6 +337,13 @@ static BOOL AstraMergeResolvedOffsets(FFGameOffsets *dst, const FFGameOffsets *s
     ASTRA_MERGE_U32(weaponGunFeelOffset);
     ASTRA_MERGE_U32(playerRecoilTimer1Offset);
     ASTRA_MERGE_U32(playerRecoilTimer2Offset);
+    ASTRA_MERGE_U32(attrIsAmmoFreeOffset);
+    ASTRA_MERGE_U32(attrReloadNoConsumeOffset);
+    ASTRA_MERGE_U32(attrShootNoReloadOffset);
+    ASTRA_MERGE_U32(weaponCurAmmoOffset);
+    ASTRA_MERGE_U32(weaponAimVtableOffset);
+    ASTRA_MERGE_U32(silentGadgetPtrOff);
+    ASTRA_MERGE_U32(silentGadgetVecOff);
 
     ASTRA_MERGE_U32(springPosMagOffset);
     ASTRA_MERGE_U32(springPosActiveOffset);
@@ -393,7 +400,21 @@ static BOOL AstraMergeResolvedOffsets(FFGameOffsets *dst, const FFGameOffsets *s
     ASTRA_MERGE_FN(fnJkcdFireInterval2);
     ASTRA_MERGE_FN(fnJkcdScatter);
     ASTRA_MERGE_FN(fnCbepFireInterval1);
+    ASTRA_MERGE_FN(fnAttrGetIsAmmoFree);
+    ASTRA_MERGE_FN(fnAttrSetIsAmmoFree);
+    ASTRA_MERGE_FN(fnWpnGetCurAmmo);
+    ASTRA_MERGE_FN(fnWpnSetCurAmmo);
+    ASTRA_MERGE_FN(weaponOrigAimFn);
+    ASTRA_MERGE_FN(weaponLgbkFn);
+    ASTRA_MERGE_FN(silentGadgetFn);
 #undef ASTRA_MERGE_FN
+
+    if (ufBaseChanged || src->silentGadgetFn != 0) {
+        m.silentGadgetMode = src->silentGadgetMode;
+        m.silentGadgetPtrOff = src->silentGadgetPtrOff;
+        m.silentGadgetVecOff = src->silentGadgetVecOff;
+        m.silentGadgetStaticTiRVA = src->silentGadgetStaticTiRVA;
+    }
 
     AstraMergeTuningArray(m.attrFireIntervalOffsets, &m.attrFireIntervalCount,
                           src->attrFireIntervalOffsets, src->attrFireIntervalCount);
@@ -462,6 +483,10 @@ static BOOL AstraMergeResolvedOffsets(FFGameOffsets *dst, const FFGameOffsets *s
         (m.gunFeelScatterCount > before.gunFeelScatterCount) ||
         (m.weaponTypeInfoRVA != 0 && before.weaponTypeInfoRVA == 0) ||
         (m.odcgFloatOffset != 0 && before.odcgFloatOffset == 0) ||
+        (m.attrIsAmmoFreeOffset != 0 && before.attrIsAmmoFreeOffset == 0) ||
+        (m.weaponCurAmmoOffset != 0 && before.weaponCurAmmoOffset == 0) ||
+        (m.weaponOrigAimFn != 0 && before.weaponOrigAimFn == 0) ||
+        (m.silentGadgetFn != 0 && before.silentGadgetFn == 0) ||
         (m.baseGameTypeInfoRVA != before.baseGameTypeInfoRVA) ||
         (m.playerTypeInfoRVA != before.playerTypeInfoRVA) ||
         (m.matchGameTypeInfoRVA != before.matchGameTypeInfoRVA);
@@ -490,6 +515,7 @@ static FFHUDSettings AstraToFFSettings(AstraHUDConfig c) {
         .speedFireEnabled = (BOOL)c.speedFireEnabled,
         .noRecoilEnabled = (BOOL)c.noRecoilEnabled,
         .noSpreadEnabled = (BOOL)c.noSpreadEnabled,
+        .noReloadEnabled = (BOOL)c.noReloadEnabled,
         .hideFromCapture = (BOOL)c.hideFromCapture,
         .showAimFov = (BOOL)c.showAimFov,
         .aimIgnoreBots = (BOOL)c.aimIgnoreBots,
@@ -521,6 +547,7 @@ static AstraHUDConfig AstraFromFFSettings(FFHUDSettings s) {
         .speedFireEnabled = s.speedFireEnabled != NO,
         .noRecoilEnabled = s.noRecoilEnabled != NO,
         .noSpreadEnabled = s.noSpreadEnabled != NO,
+        .noReloadEnabled = s.noReloadEnabled != NO,
         .hideFromCapture = s.hideFromCapture != NO,
         .showAimFov = s.showAimFov != NO,
         .aimIgnoreBots = s.aimIgnoreBots != NO,
@@ -891,12 +918,19 @@ static void AstraRunGameTickAsync(void) {
 
     // 2. Read scene & update overlay if attached and modules resolved
     static uint64_t sMatchEnterMs = 0;
+    static BOOL sHadFrameWork = NO;
     BOOL didDraw = NO;
     BOOL wantFrameWork = (settingsSnap.espEnabled || settingsSnap.wideCamEnabled ||
                           settingsSnap.aimEnabled || settingsSnap.silentAimEnabled ||
                           settingsSnap.speedFireEnabled || settingsSnap.noRecoilEnabled ||
-                          settingsSnap.noSpreadEnabled);
+                          settingsSnap.noSpreadEnabled || settingsSnap.noReloadEnabled);
+    if (!wantFrameWork && sHadFrameWork && gGameProc.pid > 1 && atomic_load(&gHasValidOffsets)) {
+        FFSceneSnapshot cleanupScene = {0};
+        FFSceneReadFrame(&gGameProc, &gGameOffsets, &settingsSnap, logicalSz, &cleanupScene);
+        sHadFrameWork = NO;
+    }
     if (gGameProc.pid > 1 && atomic_load(&gHasValidOffsets) && wantFrameWork) {
+        sHadFrameWork = YES;
         FFSceneSnapshot scene = {0};
         if (FFSceneReadFrame(&gGameProc, &gGameOffsets, &settingsSnap, logicalSz, &scene) && scene.inMatch) {
             gFacadeZeroCount = 0;
@@ -950,13 +984,22 @@ static void AstraRunGameTickAsync(void) {
             static pid_t sLastCombatPID = 0;
             static uint64_t sLastCombatProbeMs = 0;
             static int sCombatProbeAttempts = 0;
+            static BOOL sPrevProbeInMatch = NO;
             if (sLastCombatPID != gGameProc.pid) {
                 sLastCombatPID = gGameProc.pid;
                 sLastCombatProbeMs = 0;
                 sCombatProbeAttempts = 0;
+                sPrevProbeInMatch = NO;
             }
-            if ((!gGameOffsets.hasFullCombatTunings || gGameOffsets.gunFeelRecoilCount == 0) &&
+            if (!sPrevProbeInMatch && scene.inMatch) {
+                sCombatProbeAttempts = 0;
+            }
+            sPrevProbeInMatch = scene.inMatch;
+            if ((!gGameOffsets.hasFullCombatTunings || gGameOffsets.gunFeelRecoilCount == 0 ||
+                 gGameOffsets.silentGadgetFn == 0 || gGameOffsets.weaponOrigAimFn == 0 ||
+                 gGameOffsets.attrIsAmmoFreeOffset == 0 || gGameOffsets.weaponCurAmmoOffset == 0) &&
                 scene.inMatch &&
+                sCombatProbeAttempts < 10 &&
                 (nowMs - sLastCombatProbeMs >= 2500)) {
                 ++sCombatProbeAttempts;
                 FFProbeResidentCombatMethods(&gGameProc, &gGameOffsets, ^(NSString *line) {
@@ -965,7 +1008,6 @@ static void AstraRunGameTickAsync(void) {
                 if (gGameOffsets.completeDynamic) {
                     gHasCompleteDynamicOffsets = YES;
                 }
-                (void)sCombatProbeAttempts;
                 sLastCombatProbeMs = (uint64_t)([[NSDate date] timeIntervalSince1970] * 1000.0);
             }
             if ((sMatchEnterMs > 0 && (nowMs - sMatchEnterMs) >= 3500) ||
@@ -1024,12 +1066,13 @@ static void AstraRunGameTickAsync(void) {
                 static BOOL sLoggedSilentLock = NO;
                 if (!sLoggedSilentLock) {
                     sLoggedSilentLock = YES;
-                    AstraEmitLog([NSString stringWithFormat:@"[Silent] Hỗ trợ đạn đuổi an toàn trên bắn (bone=%d)",
-                                  (int)settingsSnap.aimBone]);
+                    AstraEmitLog([NSString stringWithFormat:@"[Silent] Bẻ đạn không rung tâm đã kích hoạt (bone=%d, mode=%d)",
+                                  (int)settingsSnap.aimBone, (int)gGameOffsets.silentGadgetMode]);
                 }
             }
             if (scene.featureLog[0] &&
-                (settingsSnap.speedFireEnabled || settingsSnap.noRecoilEnabled || settingsSnap.noSpreadEnabled)) {
+                (settingsSnap.speedFireEnabled || settingsSnap.noRecoilEnabled ||
+                 settingsSnap.noSpreadEnabled || settingsSnap.noReloadEnabled)) {
                 static char sLastFeatLog[192] = {0};
                 if (strcmp(sLastFeatLog, scene.featureLog) != 0) {
                     strlcpy(sLastFeatLog, scene.featureLog, sizeof(sLastFeatLog));
