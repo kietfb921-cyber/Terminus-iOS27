@@ -344,6 +344,7 @@ static BOOL AstraMergeResolvedOffsets(FFGameOffsets *dst, const FFGameOffsets *s
     ASTRA_MERGE_U32(weaponAimVtableOffset);
     ASTRA_MERGE_U32(silentGadgetPtrOff);
     ASTRA_MERGE_U32(silentGadgetVecOff);
+    ASTRA_MERGE_U32(attrReloadScaleOffset);
 
     ASTRA_MERGE_U32(springPosMagOffset);
     ASTRA_MERGE_U32(springPosActiveOffset);
@@ -407,6 +408,8 @@ static BOOL AstraMergeResolvedOffsets(FFGameOffsets *dst, const FFGameOffsets *s
     ASTRA_MERGE_FN(weaponOrigAimFn);
     ASTRA_MERGE_FN(weaponLgbkFn);
     ASTRA_MERGE_FN(silentGadgetFn);
+    ASTRA_MERGE_FN(fnAttrGetReloadScale);
+    ASTRA_MERGE_FN(fnPlayerReloadWeapon);
 #undef ASTRA_MERGE_FN
 
     if (ufBaseChanged || src->silentGadgetFn != 0) {
@@ -414,6 +417,16 @@ static BOOL AstraMergeResolvedOffsets(FFGameOffsets *dst, const FFGameOffsets *s
         m.silentGadgetPtrOff = src->silentGadgetPtrOff;
         m.silentGadgetVecOff = src->silentGadgetVecOff;
         m.silentGadgetStaticTiRVA = src->silentGadgetStaticTiRVA;
+    }
+    if (src->reloadScaleIsFdiv != 0 && (takeCore || m.reloadScaleIsFdiv == 0)) {
+        m.reloadScaleIsFdiv = src->reloadScaleIsFdiv;
+    }
+    if (src->gameVarDefTiRVA != 0 && (ufBaseChanged || m.gameVarDefTiRVA == 0)) {
+        m.gameVarDefTiRVA = src->gameVarDefTiRVA;
+    }
+    if (src->gameVarFireIntervalLowerBound >= 0.30f && src->gameVarFireIntervalLowerBound <= 0.98f &&
+        (src->gameVarDefTiRVA != 0 || m.gameVarFireIntervalLowerBound <= 0.0f)) {
+        m.gameVarFireIntervalLowerBound = src->gameVarFireIntervalLowerBound;
     }
 
     AstraMergeTuningArray(m.attrFireIntervalOffsets, &m.attrFireIntervalCount,
@@ -485,6 +498,9 @@ static BOOL AstraMergeResolvedOffsets(FFGameOffsets *dst, const FFGameOffsets *s
         (m.odcgFloatOffset != 0 && before.odcgFloatOffset == 0) ||
         (m.attrIsAmmoFreeOffset != 0 && before.attrIsAmmoFreeOffset == 0) ||
         (m.weaponCurAmmoOffset != 0 && before.weaponCurAmmoOffset == 0) ||
+        (m.attrReloadScaleOffset != 0 && before.attrReloadScaleOffset == 0) ||
+        (m.reloadScaleIsFdiv != 0 && before.reloadScaleIsFdiv == 0) ||
+        (m.gameVarDefTiRVA != 0 && before.gameVarDefTiRVA == 0) ||
         (m.weaponOrigAimFn != 0 && before.weaponOrigAimFn == 0) ||
         (m.silentGadgetFn != 0 && before.silentGadgetFn == 0) ||
         (m.baseGameTypeInfoRVA != before.baseGameTypeInfoRVA) ||
@@ -996,8 +1012,11 @@ static void AstraRunGameTickAsync(void) {
             }
             sPrevProbeInMatch = scene.inMatch;
             if ((!gGameOffsets.hasFullCombatTunings || gGameOffsets.gunFeelRecoilCount == 0 ||
+                 gGameOffsets.odcgFloatOffset == 0 || gGameOffsets.weaponScatterCount == 0 ||
                  gGameOffsets.silentGadgetFn == 0 || gGameOffsets.weaponOrigAimFn == 0 ||
-                 gGameOffsets.attrIsAmmoFreeOffset == 0 || gGameOffsets.weaponCurAmmoOffset == 0) &&
+                 gGameOffsets.attrIsAmmoFreeOffset == 0 || gGameOffsets.weaponCurAmmoOffset == 0 ||
+                 gGameOffsets.attrReloadScaleOffset == 0 || gGameOffsets.reloadScaleIsFdiv == 0 ||
+                 gGameOffsets.gameVarDefTiRVA == 0) &&
                 scene.inMatch &&
                 sCombatProbeAttempts < 10 &&
                 (nowMs - sLastCombatProbeMs >= 2500)) {

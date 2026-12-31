@@ -1221,14 +1221,9 @@ static uint64_t FFGetActiveWeaponPtr(const FFTargetProcessInfo *procInfo, uint64
         }
     }
 
-    uint64_t cands[5] = {0};
+    typedef struct { uint64_t ptr; int baseWeight; } FFWpnCand;
+    FFWpnCand cands[5] = {{0}};
     int nCand = 0;
-    if (off->playerActiveUISightingWeaponOffset) {
-        uint64_t w0 = 0;
-        if (FFProcReadU64Resilient(playerPtr + off->playerActiveUISightingWeaponOffset, &w0) && FFIsUserPtr(w0)) {
-            cands[nCand++] = w0;
-        }
-    }
     if (off->playerItemMgrOffset) {
         uint64_t itemMgr = 0;
         if (FFProcReadU64Resilient(playerPtr + off->playerItemMgrOffset, &itemMgr) && FFIsUserPtr(itemMgr)) {
@@ -1236,30 +1231,59 @@ static uint64_t FFGetActiveWeaponPtr(const FFTargetProcessInfo *procInfo, uint64
             uint32_t priOff = useAlt ? (off->itemMgrAltItemOffset ?: 0xa8) : (off->itemMgrMainItemOffset ?: 0xa0);
             uint32_t secOff = useAlt ? (off->itemMgrMainItemOffset ?: 0xa0) : (off->itemMgrAltItemOffset ?: 0xa8);
             uint64_t w1 = 0, w2 = 0, w3 = 0;
-            if (FFProcReadU64Resilient(itemMgr + priOff, &w1) && FFIsUserPtr(w1)) cands[nCand++] = w1;
-            if (secOff != priOff && FFProcReadU64Resilient(itemMgr + secOff, &w2) && FFIsUserPtr(w2)) cands[nCand++] = w2;
-            if (FFProcReadU64Resilient(itemMgr + 0x130, &w3) && FFIsUserPtr(w3)) cands[nCand++] = w3;
+            if (FFProcReadU64Resilient(itemMgr + priOff, &w1) && FFIsUserPtr(w1)) {
+                cands[nCand++] = (FFWpnCand){w1, 10};
+            }
+            if (secOff != priOff && FFProcReadU64Resilient(itemMgr + secOff, &w2) && FFIsUserPtr(w2)) {
+                cands[nCand++] = (FFWpnCand){w2, 4};
+            }
+            if (FFProcReadU64Resilient(itemMgr + 0x130, &w3) && FFIsUserPtr(w3)) {
+                cands[nCand++] = (FFWpnCand){w3, 3};
+            }
+        }
+    }
+    if (off->playerActiveUISightingWeaponOffset) {
+        uint64_t w0 = 0;
+        if (FFProcReadU64Resilient(playerPtr + off->playerActiveUISightingWeaponOffset, &w0) && FFIsUserPtr(w0)) {
+            cands[nCand++] = (FFWpnCand){w0, 8};
         }
     }
 
+    uint64_t bestWpn = 0;
+    int bestScore = -1;
     for (int i = 0; i < nCand; ++i) {
-        uint64_t c = cands[i];
+        uint64_t c = cands[i].ptr;
+        BOOL dup = NO;
+        for (int j = 0; j < i; ++j) {
+            if (cands[j].ptr == c) { dup = YES; break; }
+        }
+        if (dup) continue;
         uint64_t klass = FFReadValidObjectKlass(c);
         if (!klass) continue;
+        uint64_t gf = 0, sub = 0;
+        if (off->weaponGunFeelOffset) FFProcReadU64Resilient(c + off->weaponGunFeelOffset, &gf);
+        if (off->weaponSubStatOffset) FFProcReadU64Resilient(c + off->weaponSubStatOffset, &sub);
+        BOOL hasGf = FFIsUserPtr(gf) && FFReadValidObjectKlass(gf) != 0;
+        BOOL hasSub = FFIsUserPtr(sub) && FFReadValidObjectKlass(sub) != 0;
+        BOOL hasMmek = (off->weaponMmekOffset != 0) && FFReadValidObjectKlass(FFProcReadU64(c + off->weaponMmekOffset)) != 0;
         if (FFIsUserPtr(wpnRootCls)) {
             int subState = FFIsKlassSubclassOfState(klass, wpnRootCls);
-            if (subState == 1) return c;
             if (subState == 0) continue;
+            if (subState != 1 && !hasGf && !hasMmek) continue;
+        } else if (!hasGf && !hasMmek) {
+            continue;
         }
-        // Fallback if weaponTypeInfoRVA hasn't faulted in yet: verify weapon-specific fields are valid managed pointers
-        if (off->weaponGunFeelOffset && FFIsUserPtr(FFProcReadU64(c + off->weaponGunFeelOffset))) {
-            return c;
-        }
-        if (off->weaponMmekOffset && FFReadValidObjectKlass(FFProcReadU64(c + off->weaponMmekOffset))) {
-            return c;
+        int32_t curAmmo = off->weaponCurAmmoOffset ? FFProcReadS32(c + off->weaponCurAmmoOffset) : 0;
+        int score = cands[i].baseWeight;
+        if (hasGf) score += 100;
+        if (hasSub) score += 50;
+        if (curAmmo > 0 && curAmmo <= 500) score += 20;
+        if (score > bestScore) {
+            bestScore = score;
+            bestWpn = c;
         }
     }
-    return 0;
+    return bestWpn;
 }
 
 static BOOL FFReadVirtualButtonState(const uint64_t *btnPtrs,
@@ -1814,29 +1838,33 @@ static void FFApplyWeaponTunings(pid_t pid,
     int nsAttrHits = 0, nsWpnHits = 0, nsGfHits = 0;
     int nrlAttrHits = 0, nrlWpnHits = 0;
 
-    // 1. Speed Fire X2 (halve fire intervals -> 2x fire rate without touching TssSdtSmallFloat)
+    // 1. Speed Fire (server-safe lower bound from GameVarDef without stacking attr + wpn multipliers)
+    float fiLB = (off->gameVarFireIntervalLowerBound >= 0.30f && off->gameVarFireIntervalLowerBound <= 0.98f)
+        ? off->gameVarFireIntervalLowerBound : 0.65f;
+    float sfFactor = fminf(fmaxf(fiLB + 0.02f, 0.56f), 0.85f);
     if (attrs) {
         BOOL fi1Seen = NO, fi2Seen = NO;
         for (uint32_t i = 0; i < off->attrFireIntervalCount && i < FF_MAX_TUNING_OFFSETS; ++i) {
             uint32_t aOff = off->attrFireIntervalOffsets[i];
             if (aOff == off->attrFireIntervalScaleOffset) fi1Seen = YES;
             if (aOff == off->attrFireIntervalScaleTwoOffset) fi2Seen = YES;
-            if (FFTuningWriteOrRestoreFloat(attrs, aOff, sfOn, 0.50f, 0.08f, 5.0f)) {
+            if (FFTuningWriteOrRestoreFloat(attrs, aOff, sfOn, sfFactor, 0.08f, 5.0f)) {
                 sfAttrHits++;
             }
         }
         if (!fi1Seen && off->attrFireIntervalScaleOffset &&
-            FFTuningWriteOrRestoreFloat(attrs, off->attrFireIntervalScaleOffset, sfOn, 0.50f, 0.08f, 5.0f)) {
+            FFTuningWriteOrRestoreFloat(attrs, off->attrFireIntervalScaleOffset, sfOn, sfFactor, 0.08f, 5.0f)) {
             sfAttrHits++;
         }
         if (!fi2Seen && off->attrFireIntervalScaleTwoOffset &&
-            FFTuningWriteOrRestoreFloat(attrs, off->attrFireIntervalScaleTwoOffset, sfOn, 0.50f, 0.08f, 5.0f)) {
+            FFTuningWriteOrRestoreFloat(attrs, off->attrFireIntervalScaleTwoOffset, sfOn, sfFactor, 0.08f, 5.0f)) {
             sfAttrHits++;
         }
     }
+    BOOL wpnSfEnable = sfOn && (sfAttrHits == 0);
     if (wpn) {
         for (uint32_t i = 0; i < off->weaponFireIntervalCount && i < FF_MAX_TUNING_OFFSETS; ++i) {
-            if (FFTuningWriteOrRestoreFloat(wpn, off->weaponFireIntervalOffsets[i], sfOn, 0.50f, 0.01f, 5.0f)) {
+            if (FFTuningWriteOrRestoreFloat(wpn, off->weaponFireIntervalOffsets[i], wpnSfEnable, sfFactor, 0.01f, 5.0f)) {
                 sfWpnHits++;
             }
         }
@@ -1844,13 +1872,12 @@ static void FFApplyWeaponTunings(pid_t pid,
     if (subStat) {
         if (off->weaponSubStatFloatCount > 0) {
             for (uint32_t i = 0; i < off->weaponSubStatFloatCount && i < FF_MAX_TUNING_OFFSETS; ++i) {
-                if (FFTuningWriteOrRestoreFloat(subStat, off->weaponSubStatFloatOffsets[i], sfOn, 0.50f, 0.01f, 5.0f)) {
+                if (FFTuningWriteOrRestoreFloat(subStat, off->weaponSubStatFloatOffsets[i], wpnSfEnable, sfFactor, 0.01f, 5.0f)) {
                     sfWpnHits++;
                 }
             }
         } else {
-            // Verified CBEPKAHGBFJ.LFPFBFJBDIP (+0x848 -> +0x34) fire interval float fallback
-            if (FFTuningWriteOrRestoreFloat(subStat, 0x34, sfOn, 0.50f, 0.03f, 2.0f)) {
+            if (FFTuningWriteOrRestoreFloat(subStat, 0x34, wpnSfEnable, sfFactor, 0.03f, 2.0f)) {
                 sfWpnHits++;
             }
         }
@@ -1914,12 +1941,12 @@ static void FFApplyWeaponTunings(pid_t pid,
         for (uint32_t i = 0; i < off->attrScatterCount && i < FF_MAX_TUNING_OFFSETS; ++i) {
             uint32_t aOff = off->attrScatterOffsets[i];
             if (aOff == off->attrScatterRateOffset) scSeen = YES;
-            if (FFTuningWriteOrRestoreFloat(attrs, aOff, nsOn, 0.0f, 0.0f, 20.0f)) {
+            if (FFTuningWriteOrRestoreFloat(attrs, aOff, nsOn, 0.0f, -5.0f, 250.0f)) {
                 nsAttrHits++;
             }
         }
         if (!scSeen && off->attrScatterRateOffset &&
-            FFTuningWriteOrRestoreFloat(attrs, off->attrScatterRateOffset, nsOn, 0.0f, 0.0f, 20.0f)) {
+            FFTuningWriteOrRestoreFloat(attrs, off->attrScatterRateOffset, nsOn, 0.0f, -5.0f, 250.0f)) {
             nsAttrHits++;
         }
         if (off->odcgFloatOffset >= 0x10) {
@@ -1927,7 +1954,7 @@ static void FFApplyWeaponTunings(pid_t pid,
                 uint64_t odcgObj = 0;
                 if (FFProcReadU64Resilient(attrs + off->attrScatterObjOffsets[i], &odcgObj) &&
                     FFReadValidObjectKlass(odcgObj)) {
-                    if (FFTuningWriteOrRestoreFloat(odcgObj, off->odcgFloatOffset, nsOn, 0.0f, 0.0f, 50.0f)) {
+                    if (FFTuningWriteOrRestoreFloat(odcgObj, off->odcgFloatOffset, nsOn, 0.0f, 0.0f, 250.0f)) {
                         nsAttrHits++;
                     }
                 }
@@ -1936,72 +1963,36 @@ static void FFApplyWeaponTunings(pid_t pid,
     }
     if (wpn) {
         for (uint32_t i = 0; i < off->weaponScatterCount && i < FF_MAX_TUNING_OFFSETS; ++i) {
-            if (FFTuningWriteOrRestoreFloat(wpn, off->weaponScatterOffsets[i], nsOn, 0.0f, 0.0f, 50.0f)) {
+            if (FFTuningWriteOrRestoreFloat(wpn, off->weaponScatterOffsets[i], nsOn, 0.0f, 0.0f, 250.0f)) {
                 nsWpnHits++;
             }
         }
     }
     if (subStat) {
         for (uint32_t i = 0; i < off->weaponSubStatScatterCount && i < FF_MAX_TUNING_OFFSETS; ++i) {
-            if (FFTuningWriteOrRestoreFloat(subStat, off->weaponSubStatScatterOffsets[i], nsOn, 0.0f, 0.0f, 50.0f)) {
+            if (FFTuningWriteOrRestoreFloat(subStat, off->weaponSubStatScatterOffsets[i], nsOn, 0.0f, 0.0f, 250.0f)) {
                 nsWpnHits++;
             }
         }
     }
     if (gunFeel) {
         for (uint32_t i = 0; i < off->gunFeelScatterCount && i < FF_MAX_TUNING_OFFSETS; ++i) {
-            if (FFTuningWriteOrRestoreFloat(gunFeel, off->gunFeelScatterOffsets[i], nsOn, 0.0f, 0.0f, 50.0f)) {
+            if (FFTuningWriteOrRestoreFloat(gunFeel, off->gunFeelScatterOffsets[i], nsOn, 0.0f, 0.0f, 250.0f)) {
                 nsGfHits++;
             }
         }
     }
 
-    // 4. No Reload / Infinite Ammo (un-shadowed PlayerAttributes flags + empty-clip recovery on PNPIKLCJFHC)
+    // 4. Server-Synced Fast Reload (never set IsAmmoFree/ShootNoReload/CurAmmo which desync server mag -> fake damage)
     if (attrs) {
-        if (off->attrIsAmmoFreeOffset &&
-            FFTuningWriteOrRestoreU8(attrs, off->attrIsAmmoFreeOffset, nrlOn, 1)) {
-            nrlAttrHits++;
-        }
-        if (off->attrReloadNoConsumeOffset &&
-            FFTuningWriteOrRestoreU8(attrs, off->attrReloadNoConsumeOffset, nrlOn, 1)) {
-            nrlAttrHits++;
-        }
-        if (off->attrShootNoReloadOffset &&
-            FFTuningWriteOrRestoreU8(attrs, off->attrShootNoReloadOffset, nrlOn, 1)) {
-            nrlAttrHits++;
-        }
-    }
-    if (nrlOn && wpn && off->weaponCurAmmoOffset) {
-        static pid_t sAmmoPID = -1;
-        static uint32_t sAmmoResetGen = 0;
-        static struct { uint64_t wpn; int32_t clipCap; } sClipCaps[8];
-        static int sClipCount = 0;
-        static int sClipCursor = 0;
-        if (sAmmoPID != pid || sAmmoResetGen != gSceneResetGen) {
-            sAmmoPID = pid;
-            sAmmoResetGen = gSceneResetGen;
-            memset(sClipCaps, 0, sizeof(sClipCaps));
-            sClipCount = 0;
-        }
-        int32_t curAmmo = 0;
-        if (FFProcMemRead(wpn + off->weaponCurAmmoOffset, &curAmmo, sizeof(curAmmo)) &&
-            curAmmo >= 0 && curAmmo <= 500) {
-            int idx = -1;
-            for (int i = 0; i < sClipCount; ++i) {
-                if (sClipCaps[i].wpn == wpn) { idx = i; break; }
-            }
-            if (idx < 0) {
-                idx = (sClipCount < 8) ? (sClipCount++) : ((sClipCursor++) & 7);
-                sClipCaps[idx].wpn = wpn;
-                sClipCaps[idx].clipCap = (curAmmo >= 2 && curAmmo <= 300) ? curAmmo : 30;
-            } else if (curAmmo > sClipCaps[idx].clipCap && curAmmo <= 300) {
-                sClipCaps[idx].clipCap = curAmmo;
-            }
-            if (curAmmo <= 1) {
-                int32_t restoreCap = (sClipCaps[idx].clipCap >= 2) ? sClipCaps[idx].clipCap : 30;
-                if (FFProcMemWriteNoReadback(wpn + off->weaponCurAmmoOffset, &restoreCap, sizeof(restoreCap))) {
-                    nrlWpnHits++;
-                }
+        // Restore legacy desync flags if previously written
+        if (off->attrIsAmmoFreeOffset)      FFTuningWriteOrRestoreU8(attrs, off->attrIsAmmoFreeOffset, NO, 1);
+        if (off->attrReloadNoConsumeOffset) FFTuningWriteOrRestoreU8(attrs, off->attrReloadNoConsumeOffset, NO, 1);
+        if (off->attrShootNoReloadOffset)   FFTuningWriteOrRestoreU8(attrs, off->attrShootNoReloadOffset, NO, 1);
+        if (off->attrReloadScaleOffset && (off->reloadScaleIsFdiv == 1 || off->reloadScaleIsFdiv == 2)) {
+            float relFactor = (off->reloadScaleIsFdiv == 1) ? 4.0f : 0.25f;
+            if (FFTuningWriteOrRestoreFloat(attrs, off->attrReloadScaleOffset, nrlOn, relFactor, 0.10f, 10.0f)) {
+                nrlAttrHits++;
             }
         }
     }
@@ -2239,7 +2230,7 @@ static BOOL FFWriteSilentAimTarget(pid_t pid,
             }
         }
     } else if (off->silentGadgetMode == 3) {
-        if (ufBase && off->silentGadgetStaticTiRVA && off->silentGadgetVecOff >= 0x10U) {
+        if (ufBase && off->silentGadgetStaticTiRVA && off->silentGadgetVecOff <= 0x2000U) {
             uint64_t clsPtr = 0;
             if (FFProcReadU64Resilient(ufBase + off->silentGadgetStaticTiRVA, &clsPtr) && FFIsUserPtr(clsPtr)) {
                 uint32_t cctor = FFProcReadU32(clsPtr + 0xe0U);
@@ -2275,8 +2266,11 @@ static BOOL FFWriteSilentAimTarget(pid_t pid,
         slotValid = YES;
     } else if (curSlotFn != off->silentGadgetFn && ufBase != 0 &&
                curSlotFn >= ufBase && curSlotFn < ufBase + 0x20000000ULL &&
-               FFIsUserPtr(curMethodInfo) && FFProcReadU64(curMethodInfo) == curSlotFn) {
-        slotValid = YES;
+               FFIsUserPtr(curMethodInfo)) {
+        uint64_t miFn = 0;
+        if (FFProcReadU64Resilient(curMethodInfo, &miFn) && miFn == curSlotFn) {
+            slotValid = YES;
+        }
     }
     if (!slotValid) {
         FFClearSilentAimTarget(pid, localPlayer, followCam, off);
@@ -4284,7 +4278,19 @@ void FFSceneDumpRAM(const FFTargetProcessInfo *procInfo,
             }
         }
 
-        // 2. Active Weapon (LLKBKJNHFAO + WeaponGunFeelProfileData)
+        // 2. Active Weapon (ItemMgr slots + LLKBKJNHFAO + WeaponGunFeelProfileData)
+        uint64_t itemMgr = off->playerItemMgrOffset ? FFProcReadU64(localP + off->playerItemMgrOffset) : 0;
+        if (FFIsUserPtr(itemMgr)) {
+            uint8_t useAlt = off->itemMgrUseAltFlagOffset ? FFProcReadU8(itemMgr + off->itemMgrUseAltFlagOffset) : 0;
+            uint64_t mPtr = FFProcReadU64(itemMgr + (off->itemMgrMainItemOffset ?: 0xa0));
+            uint64_t aPtr = FFProcReadU64(itemMgr + (off->itemMgrAltItemOffset ?: 0xa8));
+            uint64_t s130 = FFProcReadU64(itemMgr + 0x130);
+            uint64_t uiS = off->playerActiveUISightingWeaponOffset ? FFProcReadU64(localP + off->playerActiveUISightingWeaponOffset) : 0;
+            emit([NSString stringWithFormat:@"[RAM-DUMP] ItemMgr=%#llx useAlt=%u(off=%#x) main(%#x)=%#llx(%@) alt(%#x)=%#llx(%@) s130=%#llx uiSight=%#llx",
+                  itemMgr, (unsigned)useAlt, off->itemMgrUseAltFlagOffset,
+                  off->itemMgrMainItemOffset ?: 0xa0, mPtr, FFReadObjClassName(mPtr, off),
+                  off->itemMgrAltItemOffset ?: 0xa8, aPtr, FFReadObjClassName(aPtr, off), s130, uiS]);
+        }
         uint64_t wpn = FFGetActiveWeaponPtr(procInfo, localP, off);
         if (FFIsUserPtr(wpn)) {
             emit([NSString stringWithFormat:

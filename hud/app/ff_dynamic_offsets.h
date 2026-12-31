@@ -289,6 +289,14 @@ typedef struct {
     uint32_t silentGadgetVecOff;
     uint64_t silentGadgetStaticTiRVA;
 
+    // Reload speed & Server-safe SpeedFire lower bound
+    uint64_t fnAttrGetReloadScale;              // PlayerAttributes::GetReloadScale / get_BuffWeaponReloadScale
+    uint64_t fnPlayerReloadWeapon;              // Player::ReloadWeapon / OnWeaponReloadStarted
+    uint32_t attrReloadScaleOffset;             // +0x17c float BuffWeaponReloadScale (default 1.0)
+    uint8_t  reloadScaleIsFdiv;                 // 1=duration/scale (set >1), 2=duration*scale (set <1), 0=unknown
+    float    gameVarFireIntervalLowerBound;     // GameVarDef::FireIntervalScaleBuffECA_AccumulateLowerBound
+    uint64_t gameVarDefTiRVA;
+
     // IceWall (Gloo Wall) offsets
     uint32_t iceWallLevelIceWallOffset;         // +0x90
     uint32_t levelIceWallPosOffset;             // +0x1ec
