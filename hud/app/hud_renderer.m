@@ -485,7 +485,7 @@ void HUDRendererRenderScene(HUDRenderTargetBuffer *buf,
                     const FFBonePoint *curPt = &p->bones[chain->slots[k]];
                     if (!curPt->valid || !HUDIsPointPlausible(curPt->screenPos)) continue;
                     if (prevPt) {
-                        BOOL segOccluded = (prevPt->occluded || curPt->occluded);
+                        BOOL segOccluded = (prevPt->occluded && curPt->occluded);
                         CGMutablePathRef targetPath = segOccluded ? skelRedPath : skelWhitePath;
                         CGPathMoveToPoint(skelShadowPath, NULL, prevPt->screenPos.x, prevPt->screenPos.y);
                         CGPathAddLineToPoint(skelShadowPath, NULL, curPt->screenPos.x, curPt->screenPos.y);

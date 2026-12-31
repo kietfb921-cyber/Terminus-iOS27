@@ -36,7 +36,7 @@ struct AstraSettingsSignature: Equatable {
 final class AstraHUDModel: ObservableObject {
     @Published var phase: AstraPhase = .idle
     @Published var progress: Float = 0.0
-    @Published var statusText: String = "Sẵn sàng • Nhấn Khởi Chạy Menu Nổi để bắt đầu"
+    @Published var statusText: String = "Sẵn sàng • Nhấn Khởi Chạy ESP Overlay để bắt đầu"
     @Published var deviceLabel: String = "Chờ khởi tạo KRW"
     @Published var offsetSource: String = "Động (Metadata Live)"
     @Published var inMatch: Bool = false
@@ -44,7 +44,7 @@ final class AstraHUDModel: ObservableObject {
     @Published var liveFOV: Float = 60.0
     @Published var floatingVisible: Bool = false
     @Published var logs: [AstraLogEntry] = [
-        AstraLogEntry(id: 0, text: "[AstraHUD] Sẵn sàng. Nhấn \"Khởi Chạy Menu Nổi\" khi bạn muốn bật.")
+        AstraLogEntry(id: 0, text: "[AstraHUD] Sẵn sàng. Nhấn \"Khởi Chạy ESP Overlay\" khi bạn muốn bật.")
     ]
     @Published var logSerial: Int = 1
 
@@ -245,7 +245,7 @@ final class AstraHUDModel: ObservableObject {
         guard phase != .initializing && phase != .preparingSB else { return }
         floatingVisible = true
         progress = 0.04
-        appendLog("[UI] Bắt đầu khởi chạy Icon Nổi & Menu...")
+        appendLog("[UI] Bắt đầu khởi chạy ESP Overlay...")
         AstraHUDLaunch(
             makeConfig(),
             { [weak self] phase, progress, status, inMatch, enemies, liveFOV, offSrc in
@@ -298,7 +298,7 @@ final class AstraHUDModel: ObservableObject {
     func toggleFloatingVisibility() {
         floatingVisible.toggle()
         AstraHUDSetFloatingVisible(floatingVisible)
-        appendLog(floatingVisible ? "[UI] Đã bật lại Icon Nổi" : "[UI] Đã tạm ẩn Icon Nổi")
+        appendLog(floatingVisible ? "[UI] Đã bật lại ESP Overlay" : "[UI] Đã tạm ẩn ESP Overlay")
     }
 
     func shutdownSafely() {
@@ -307,7 +307,7 @@ final class AstraHUDModel: ObservableObject {
         progress = 0.0
         floatingVisible = false
         statusText = "Đã tắt sạch • Sẵn sàng khởi chạy lại"
-        appendLog("[UI] Đã tắt menu nổi và giải phóng KRW an toàn")
+        appendLog("[UI] Đã tắt ESP Overlay và giải phóng KRW an toàn")
     }
 
     func respring() {
@@ -839,8 +839,8 @@ struct AstraSettingsSheet: View {
         VStack(alignment: .leading, spacing: 12) {
             sectionTitle("AIMBOT & VŨ KHÍ (RAM AN TOÀN)", icon: "scope", color: Color(red: 1.0, green: 0.35, blue: 0.42))
             toggleRow("Bật Aimbot", isOn: $model.aimEnabled)
-            toggleRow("Bật Silent Aim (Khóa Khi Bắn)", isOn: $model.silentAimEnabled)
-            toggleRow("Tốc Độ Bắn (Speed Fire)", isOn: $model.speedFireEnabled)
+            toggleRow("Bật Silent Aim (Đạn Đuổi)", isOn: $model.silentAimEnabled)
+            toggleRow("Tốc Độ Bắn (Speed Fire X2)", isOn: $model.speedFireEnabled)
             toggleRow("Không Giật (No Recoil)", isOn: $model.noRecoilEnabled)
             toggleRow("Đạn Thẳng (No Spread)", isOn: $model.noSpreadEnabled)
             toggleRow("Hiện Vòng FOV", isOn: $model.showAimFov)
@@ -892,10 +892,7 @@ struct AstraSettingsSheet: View {
     private var captureSection: some View {
         VStack(alignment: .leading, spacing: 10) {
             sectionTitle("BẢO MẬT QUAY & CHỤP", icon: "eye.slash.fill", color: .purple)
-            toggleRow("Ẩn ESP & Vòng FOV khi quay/chụp/chia sẻ", isOn: $model.hideFromCapture)
-            Text("Dùng lớp bảo mật gốc iOS: vẫn hiển thị trên màn hình thật nhưng tự động ẩn trong ảnh chụp, quay video và chia sẻ màn hình.")
-                .font(.system(size: 11))
-                .foregroundColor(.white.opacity(0.55))
+            toggleRow("Ẩn Quay Màn Hình/Ảnh/Stream", isOn: $model.hideFromCapture)
         }
         .padding(14)
         .background(cardBg)

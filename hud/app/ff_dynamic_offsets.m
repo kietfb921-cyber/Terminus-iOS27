@@ -171,11 +171,34 @@ void FFPopulateBaselineOffsets(FFGameOffsets *o) {
     o->boneResolverDictOffset = 0x10;
 
     o->playerLastAimInfoOffset = 0xf18;
+    o->playerAuxAimInfoOffset = 0xf20;
+    o->playerLastAimAdjustedOffset = 0xf28;
     o->playerLastAimTargetOffset = 0xf30;
+    o->playerEAimAssistOffset = 0x6e0;
+    o->playerHeadColliderOffset = 0x7b8;
+    o->aimAssistHeuristicOffset = 0x18;
+    o->heuristicTargetEntityOffset = 0x18;
     o->aimInfoGameObjOffset = 0x18;
     o->aimInfoColliderOffset = 0x20;
     o->aimInfoPointOffset = 0x28;
     o->aimInfoNormalOffset = 0x34;
+    o->aimInfoStartPosOffset = 0x40;
+    o->aimInfoTraceVecOffset = 0x4c;
+    o->aimInfoHitPartOffset = 0x58;
+    o->aimInfoDistanceOffset = 0x5c;
+    o->weaponMmekOffset = 0x80;
+    o->mmekAimInfoOffset = 0x28;
+    o->mmekOriginOffset = 0x40;
+    o->weaponGunFeelOffset = 0x328;
+    o->springPosMagOffset = 0x1c;
+    o->springPosActiveOffset = 0x28;
+    o->springOscActiveOffset = 0x30;
+    o->springOscVecOffset = 0x3c;
+    o->springRotActiveOffset = 0x55;
+    o->springRotAngleOffset = 0x58;
+    o->springRotVelOffset = 0x60;
+    o->shakeCtrlActiveOffset = 0x3c;
+    o->shakeCtrlCurOffset = 0x30;
 
     o->iceWallLevelIceWallOffset = 0x90;
     o->levelIceWallPosOffset = 0x1ec;
@@ -377,41 +400,124 @@ static BOOL FFDecodeBL(uint64_t pc, uint32_t insn, uint64_t *outTarget) {
     return YES;
 }
 
+static void FFAddUniqueU32Local(uint32_t *arr, int *ioCnt, int maxCnt, uint32_t val) {
+    if (val < 0x10 || val >= 0x4000 || *ioCnt >= maxCnt) return;
+    for (int i = 0; i < *ioCnt; ++i) {
+        if (arr[i] == val) return;
+    }
+    arr[(*ioCnt)++] = val;
+}
+
+static int FFExtractMethodFloatOffsets(uint64_t fnAddr, uint32_t *outOffs, int maxOut) {
+    if (!fnAddr || !outOffs || maxOut <= 0) return 0;
+    uint32_t insns[240] = {0};
+    BOOL ok = FFProcMemRead(fnAddr, insns, 80 * sizeof(uint32_t));
+    if (!ok) return 0;
+    (void)FFProcMemRead(fnAddr + 80 * sizeof(uint32_t), insns + 80, 80 * sizeof(uint32_t));
+    (void)FFProcMemRead(fnAddr + 160 * sizeof(uint32_t), insns + 160, 80 * sizeof(uint32_t));
+
+    int count = 0;
+    uint32_t thisMask = (1U << 0); // x0 = this
+    uint32_t regBaseOff[32] = {0};
+    for (int i = 0; i < 240 && count < maxOut; ++i) {
+        uint32_t ins = insns[i];
+        if (ins == 0 || ins == 0xd65f03c0U) {
+            if (i < 6 && count > 0) break;
+            continue;
+        }
+        // mov xD, xM (ORR xD, xzr, xM => 0xaa0003e0)
+        if ((ins & 0xffe0ffe0U) == 0xaa0003e0U) {
+            uint32_t rd = ins & 0x1fU;
+            uint32_t rm = (ins >> 16) & 0x1fU;
+            if (rd < 31) {
+                if (rm < 31 && (thisMask & (1U << rm))) {
+                    thisMask |= (1U << rd);
+                    regBaseOff[rd] = regBaseOff[rm];
+                } else if (rd != 0) {
+                    thisMask &= ~(1U << rd);
+                    regBaseOff[rd] = 0;
+                }
+            }
+            continue;
+        }
+        // add xD, xN, #imm12 (, lsl #12)
+        if ((ins & 0xff000000U) == 0x91000000U) {
+            uint32_t rd = ins & 0x1fU;
+            uint32_t rn = (ins >> 5) & 0x1fU;
+            uint32_t sh = (ins >> 22) & 0x3U;
+            uint32_t imm12 = (ins >> 10) & 0xfffU;
+            if (rd < 31) {
+                if (rn < 31 && (thisMask & (1U << rn)) && sh <= 1U) {
+                    thisMask |= (1U << rd);
+                    regBaseOff[rd] = regBaseOff[rn] + (imm12 << (sh ? 12U : 0U));
+                } else {
+                    thisMask &= ~(1U << rd);
+                    regBaseOff[rd] = 0;
+                }
+            }
+            continue;
+        }
+        // bl clears caller-saved x0..x18
+        if ((ins & 0xfc000000U) == 0x94000000U) {
+            thisMask &= ~0x0007ffffU;
+            for (int r = 0; r <= 18; ++r) regBaseOff[r] = 0;
+            continue;
+        }
+        // ldr/str sN, [xBase, #imm12*4]
+        if ((ins & 0xffc00000U) == 0xbd400000U || (ins & 0xffc00000U) == 0xbd000000U) {
+            uint32_t rn = (ins >> 5) & 0x1fU;
+            if (rn < 31 && ((thisMask & (1U << rn)) || rn == 19 || (i < 6 && rn == 0))) {
+                uint32_t off = regBaseOff[rn] + ((ins >> 10) & 0xfffU) * 4U;
+                FFAddUniqueU32Local(outOffs, &count, maxOut, off);
+            }
+            continue;
+        }
+        // ldp/stp sA, sB, [xBase, #simm7*4] (opc=00, V=1)
+        if ((ins & 0xfe400000U) == 0x2d400000U || (ins & 0xfe400000U) == 0x2d000000U) {
+            uint32_t rn = (ins >> 5) & 0x1fU;
+            if (rn < 31 && ((thisMask & (1U << rn)) || rn == 19)) {
+                int32_t imm7 = (int32_t)((ins >> 15) & 0x7fU);
+                if (imm7 & 0x40) imm7 -= 0x80;
+                if (imm7 >= 0) {
+                    uint32_t off = regBaseOff[rn] + (uint32_t)imm7 * 4U;
+                    FFAddUniqueU32Local(outOffs, &count, maxOut, off);
+                    FFAddUniqueU32Local(outOffs, &count, maxOut, off + 4U);
+                }
+            }
+            continue;
+        }
+        // ldur/stur sN, [xBase, #simm9]
+        if ((ins & 0xffe00c00U) == 0xbc400000U || (ins & 0xffe00c00U) == 0xbc000000U) {
+            uint32_t rn = (ins >> 5) & 0x1fU;
+            if (rn < 31 && ((thisMask & (1U << rn)) || rn == 19)) {
+                int32_t simm9 = (int32_t)((ins >> 12) & 0x1ffU);
+                if (simm9 & 0x100) simm9 -= 0x200;
+                int64_t totalOff = (int64_t)regBaseOff[rn] + (int64_t)simm9;
+                if (totalOff >= 0x10 && totalOff < 0x4000) {
+                    FFAddUniqueU32Local(outOffs, &count, maxOut, (uint32_t)totalOff);
+                }
+            }
+            continue;
+        }
+    }
+    return count;
+}
+
 static uint32_t FFExtractFloatGetterFieldOffset(uint64_t fnAddr) {
-    if (!fnAddr) return 0;
-    uint32_t insns[128] = {0};
-    if (!FFProcMemRead(fnAddr, insns, sizeof(insns))) {
-        if (!FFProcMemRead(fnAddr, insns, 64 * sizeof(uint32_t))) return 0;
-    }
-    for (int i = 0; i < 6; ++i) {
-        uint32_t ins = insns[i];
-        // ldr s0, [x0, #imm]
-        if ((ins & 0xffc00000U) == 0xbd400000U && ((ins >> 5) & 0x1f) == 0 && (ins & 0x1f) == 0) {
-            uint32_t off = ((ins >> 10) & 0xfffU) * 4U;
-            if (off >= 0x10 && off < 0x4000) return off;
-        }
-    }
-    for (int i = 14; i < 128; ++i) {
-        uint32_t ins = insns[i];
-        // ldr sN, [x19, #imm]
-        if ((ins & 0xffc00000U) == 0xbd400000U && ((ins >> 5) & 0x1f) == 19) {
-            uint32_t off = ((ins >> 10) & 0xfffU) * 4U;
-            if (off >= 0x10 && off < 0x4000) return off;
-        }
-    }
+    uint32_t offs[4] = {0};
+    if (FFExtractMethodFloatOffsets(fnAddr, offs, 4) > 0) return offs[0];
     return 0;
 }
 
-/// Scans a Getter RVA for `ldr xN, [x19/x0, #imm]` or `ldrb wN, [x19/x0, #imm]` after any IFix prologue.
+/// Scans a Getter RVA for `ldr xN, [xThis, #imm]` or `ldrb wN, [xThis, #imm]` after any IFix prologue.
 static uint32_t FFExtractGetterFieldOffset(uint64_t fnAddr, BOOL isByte, BOOL expectPointer) {
     if (!fnAddr) return 0;
-    uint32_t insns[128] = {0};
-    if (!FFProcMemRead(fnAddr, insns, sizeof(insns))) {
-        if (!FFProcMemRead(fnAddr, insns, 64 * sizeof(uint32_t))) return 0;
-    }
+    uint32_t insns[160] = {0};
+    if (!FFProcMemRead(fnAddr, insns, 80 * sizeof(uint32_t))) return 0;
+    (void)FFProcMemRead(fnAddr + 80 * sizeof(uint32_t), insns + 80, 80 * sizeof(uint32_t));
+
     for (int i = 0; i < 6; ++i) {
         uint32_t ins = insns[i];
-        // Simple leaf getter without IFix: ldr/ldrb x0/w0, [x0, #imm]; ret
         if (isByte && (ins & 0xffc00000U) == 0x39400000U && ((ins >> 5) & 0x1f) == 0 && (ins & 0x1f) == 0) {
             uint32_t off = (ins >> 10) & 0xfffU;
             if (off >= 0x10 && off < 0x4000) return off;
@@ -425,21 +531,37 @@ static uint32_t FFExtractGetterFieldOffset(uint64_t fnAddr, BOOL isByte, BOOL ex
             if (off >= 0x10 && off < 0x4000) return off;
         }
     }
-    // Look after IFix guard (skip prologue insns 0..14) for [x19, #imm]
-    for (int i = 14; i < 128; ++i) {
+    uint32_t thisMask = (1U << 0);
+    for (int i = 0; i < 160; ++i) {
         uint32_t ins = insns[i];
+        if ((ins & 0xffe0ffe0U) == 0xaa0003e0U) {
+            uint32_t rd = ins & 0x1fU;
+            uint32_t rm = (ins >> 16) & 0x1fU;
+            if (rd < 31) {
+                if (rm < 31 && (thisMask & (1U << rm))) thisMask |= (1U << rd);
+                else if (rd != 0) thisMask &= ~(1U << rd);
+            }
+            continue;
+        }
+        if ((ins & 0xfc000000U) == 0x94000000U) {
+            thisMask &= ~0x0007ffffU;
+            continue;
+        }
+        if (i < 12) continue;
+        uint32_t rn = (ins >> 5) & 0x1fU;
+        if (rn >= 31 || (!(thisMask & (1U << rn)) && rn != 19)) continue;
         if (isByte) {
-            if ((ins & 0xffc00000U) == 0x39400000U && ((ins >> 5) & 0x1f) == 19) {
+            if ((ins & 0xffc00000U) == 0x39400000U) {
                 uint32_t off = (ins >> 10) & 0xfffU;
                 if (off >= 0x10 && off < 0x4000) return off;
             }
         } else if (expectPointer) {
-            if ((ins & 0xffc00000U) == 0xf9400000U && ((ins >> 5) & 0x1f) == 19) {
+            if ((ins & 0xffc00000U) == 0xf9400000U) {
                 uint32_t off = ((ins >> 10) & 0xfffU) * 8U;
                 if (off >= 0x10 && off < 0x4000) return off;
             }
         } else {
-            if ((ins & 0xffc00000U) == 0xb9400000U && ((ins >> 5) & 0x1f) == 19) {
+            if ((ins & 0xffc00000U) == 0xb9400000U) {
                 uint32_t off = ((ins >> 10) & 0xfffU) * 4U;
                 if (off >= 0x10 && off < 0x4000) return off;
             }
@@ -770,6 +892,156 @@ static uint32_t FFResolveTypeDefIndexFromIl2CppType(const FFIL2CPPContext *ctx, 
     return tid;
 }
 
+static void FFAddUniqueTuningOff(uint32_t *arr, uint32_t *ioCnt, uint32_t val) {
+    if (val < 0x10 || val >= 0x4000 || !ioCnt || *ioCnt >= FF_MAX_TUNING_OFFSETS) return;
+    for (uint32_t i = 0; i < *ioCnt; ++i) {
+        if (arr[i] == val) return;
+    }
+    arr[(*ioCnt)++] = val;
+}
+
+static uint32_t FFFindFieldOffsetByType(const FFIL2CPPContext *ctx,
+                                        uint32_t tid,
+                                        uint32_t targetTid,
+                                        uint32_t minOff,
+                                        uint32_t maxOff,
+                                        int occurrence) {
+    if (!ctx || tid >= ctx->tdCount || targetTid == UINT32_MAX) return UINT32_MAX;
+    int seen = 0;
+    uint32_t curTid = tid;
+    for (int hop = 0; hop < 4 && curTid < ctx->tdCount; ++hop) {
+        uint32_t u[24] = {0};
+        if (!FFProcMemRead(ctx->metaBase + ctx->tdOff + (uint64_t)curTid * ctx->tdStride, u, ctx->tdStride)) break;
+        uint32_t fStart = u[8];
+        uint32_t fCnt = u[17] & 0xffffU;
+        uint64_t foArr = FFProcReadU64(ctx->fieldOffsetsTable + (uint64_t)curTid * 8ULL);
+        if (foArr && fStart != 0xffffffffU) {
+            for (uint32_t k = 0; k < fCnt; ++k) {
+                uint32_t f[3] = {0};
+                if (!FFProcMemRead(ctx->metaBase + ctx->fOff + (uint64_t)(fStart + k) * 12ULL, f, 12)) break;
+                uint32_t foff = FFProcReadU32(foArr + (uint64_t)k * 4ULL);
+                if (foff < minOff || foff > maxOff) continue;
+                uint32_t tt = 0, subTid = UINT32_MAX;
+                if (FFReadIl2CppTypeInfo(ctx, f[1], &tt, &subTid) && subTid == targetTid) {
+                    if (seen == occurrence) return foff;
+                    seen++;
+                }
+            }
+        }
+        uint32_t parentTypeIdx = u[4];
+        if (parentTypeIdx == 0xffffffffU) break;
+        curTid = FFResolveTypeDefIndexFromIl2CppType(ctx, parentTypeIdx);
+    }
+    return UINT32_MAX;
+}
+
+static BOOL FFIsTypeFieldWithTType(const FFIL2CPPContext *ctx,
+                                   uint32_t tid,
+                                   uint32_t targetOff,
+                                   uint32_t wantTType) {
+    if (!ctx || targetOff < 0x10) return NO;
+    uint32_t curTid = tid;
+    for (int hop = 0; hop < 3 && curTid < ctx->tdCount; ++hop) {
+        uint32_t u[24] = {0};
+        if (!FFProcMemRead(ctx->metaBase + ctx->tdOff + (uint64_t)curTid * ctx->tdStride, u, ctx->tdStride)) break;
+        uint32_t fStart = u[8];
+        uint32_t fCnt = u[17] & 0xffffU;
+        uint64_t foArr = FFProcReadU64(ctx->fieldOffsetsTable + (uint64_t)curTid * 8ULL);
+        if (foArr && fStart != 0xffffffffU) {
+            for (uint32_t k = 0; k < fCnt; ++k) {
+                uint32_t f[3] = {0};
+                if (!FFProcMemRead(ctx->metaBase + ctx->fOff + (uint64_t)(fStart + k) * 12ULL, f, 12)) break;
+                uint32_t foff = FFProcReadU32(foArr + (uint64_t)k * 4ULL);
+                if (foff == targetOff) {
+                    uint32_t tt = 0;
+                    if (FFReadIl2CppTypeInfo(ctx, f[1], &tt, NULL) && tt == wantTType) return YES;
+                }
+            }
+        }
+        uint32_t parentTypeIdx = u[4];
+        if (parentTypeIdx == 0xffffffffU) break;
+        curTid = FFResolveTypeDefIndexFromIl2CppType(ctx, parentTypeIdx);
+    }
+    return NO;
+}
+
+static void FFScanMatchingR4MethodsAndFields(const FFIL2CPPContext *ctx,
+                                             uint64_t ufBase,
+                                             uint32_t tid,
+                                             const char *const *needles,
+                                             int needleCount,
+                                             const char *const *excludeNeedles,
+                                             int excludeCount,
+                                             uint32_t *outOffs,
+                                             uint32_t *ioCnt) {
+    if (!ctx || tid >= ctx->tdCount || !outOffs || !ioCnt) return;
+    uint32_t curTid = tid;
+    for (int hop = 0; hop < 3 && curTid < ctx->tdCount; ++hop) {
+        uint32_t u[24] = {0};
+        if (!FFProcMemRead(ctx->metaBase + ctx->tdOff + (uint64_t)curTid * ctx->tdStride, u, ctx->tdStride)) break;
+        uint32_t fStart = u[8], fCnt = u[17] & 0xffffU;
+        uint64_t foArr = FFProcReadU64(ctx->fieldOffsetsTable + (uint64_t)curTid * 8ULL);
+        if (foArr && fStart != 0xffffffffU) {
+            for (uint32_t k = 0; k < fCnt; ++k) {
+                uint32_t f[3] = {0};
+                if (!FFProcMemRead(ctx->metaBase + ctx->fOff + (uint64_t)(fStart + k) * 12ULL, f, 12)) break;
+                uint32_t foff = FFProcReadU32(foArr + (uint64_t)k * 4ULL);
+                if (foff < 0x10 || foff >= 0x4000) continue;
+                uint32_t tt = 0;
+                if (!FFReadIl2CppTypeInfo(ctx, f[1], &tt, NULL) || tt != 0x0cU) continue; // IL2CPP_TYPE_R4 only!
+                NSString *fname = FFMetaStr(ctx, f[0]);
+                NSString *low = fname.lowercaseString ?: @"";
+                BOOL hit = NO;
+                for (int n = 0; n < needleCount; ++n) {
+                    if ([low containsString:[NSString stringWithUTF8String:needles[n]]]) { hit = YES; break; }
+                }
+                if (!hit) continue;
+                BOOL ex = NO;
+                for (int e = 0; e < excludeCount; ++e) {
+                    if ([low containsString:[NSString stringWithUTF8String:excludeNeedles[e]]]) { ex = YES; break; }
+                }
+                if (!ex) FFAddUniqueTuningOff(outOffs, ioCnt, foff);
+            }
+        }
+        uint32_t mStart = u[9], mCnt = u[16] & 0xffffU;
+        if (ctx->assemblyCSharpMethodPtrs && mStart != 0xffffffffU) {
+            for (uint32_t k = 0; k < mCnt; ++k) {
+                uint32_t m[10] = {0};
+                if (!FFProcMemRead(ctx->metaBase + ctx->mOff + (uint64_t)(mStart + k) * ctx->mStride, m, ctx->mStride)) break;
+                NSString *mname = FFMetaStr(ctx, m[0]);
+                NSString *low = mname.lowercaseString ?: @"";
+                BOOL hit = NO;
+                for (int n = 0; n < needleCount; ++n) {
+                    if ([low containsString:[NSString stringWithUTF8String:needles[n]]]) { hit = YES; break; }
+                }
+                if (!hit) continue;
+                BOOL ex = NO;
+                for (int e = 0; e < excludeCount; ++e) {
+                    if ([low containsString:[NSString stringWithUTF8String:excludeNeedles[e]]]) { ex = YES; break; }
+                }
+                if (ex) continue;
+                uint32_t rid = m[7] & 0xffffffU;
+                if (rid >= 1 && rid <= ctx->assemblyCSharpMethodCount) {
+                    uint64_t ptr = FFProcReadU64(ctx->assemblyCSharpMethodPtrs + (uint64_t)(rid - 1) * 8ULL);
+                    if (ptr > 0 && ptr < 0x10000000ULL) ptr += ufBase;
+                    if (ptr >= ufBase) {
+                        uint32_t cands[8] = {0};
+                        int nc = FFExtractMethodFloatOffsets(ptr, cands, 8);
+                        for (int c = 0; c < nc; ++c) {
+                            if (FFIsTypeFieldWithTType(ctx, tid, cands[c], 0x0cU)) {
+                                FFAddUniqueTuningOff(outOffs, ioCnt, cands[c]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        uint32_t parentTypeIdx = u[4];
+        if (parentTypeIdx == 0xffffffffU) break;
+        curTid = FFResolveTypeDefIndexFromIl2CppType(ctx, parentTypeIdx);
+    }
+}
+
 /// Scans Match class for fields of type Player, List<Player>, or Dictionary<*, Player>
 static void FFDiscoverMatchPlayerCollections(const FFIL2CPPContext *ctx,
                                              uint32_t matchTid,
@@ -866,7 +1138,7 @@ static NSString *FFCachePathForUUID(const uint8_t uuid[16]) {
     NSMutableString *hex = [NSMutableString stringWithCapacity:32];
     for (int i = 0; i < 16; ++i) [hex appendFormat:@"%02x", uuid[i]];
     NSString *docs = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents"];
-    return [docs stringByAppendingPathComponent:[NSString stringWithFormat:@"ff_offsets_v13_%@.plist", hex]];
+    return [docs stringByAppendingPathComponent:[NSString stringWithFormat:@"ff_offsets_v14_%@.plist", hex]];
 }
 
 static BOOL FFLoadCachedOffsets(const uint8_t uuid[16], FFGameOffsets *outOffsets) {
@@ -882,8 +1154,11 @@ static BOOL FFLoadCachedOffsets(const uint8_t uuid[16], FFGameOffsets *outOffset
         !tmp.playerTeamByteOffset || !tmp.gblbSightFlagOffset || !tmp.weaponStateMgrOffset ||
         !tmp.playerBoneResolverOffset || !tmp.boneResolverDictOffset ||
         !tmp.entityCachedTransformDictOffset ||
-        !tmp.playerLastAimInfoOffset || !tmp.playerLastAimTargetOffset ||
-        !tmp.aimInfoColliderOffset || !tmp.aimInfoPointOffset) return NO;
+        !tmp.playerLastAimInfoOffset || !tmp.playerAuxAimInfoOffset ||
+        !tmp.playerLastAimTargetOffset || !tmp.playerEAimAssistOffset ||
+        !tmp.aimInfoColliderOffset || !tmp.aimInfoPointOffset ||
+        !tmp.aimInfoStartPosOffset || !tmp.aimInfoTraceVecOffset ||
+        !tmp.springRotActiveOffset || !tmp.shakeCtrlActiveOffset) return NO;
     tmp.resolvedSourceSummary = @"Động (Cache)";
     *outOffsets = tmp;
     return YES;
@@ -1729,6 +2004,10 @@ BOOL FFResolveDynamicOffsets(const FFTargetProcessInfo *procInfo,
 
             uint64_t fcamFn = FFFindACMethodAddr(&ctx, mr.ufBase, playerTid, "get_MyFollowCamera", 0);
             uint32_t fcamOff = FFExtractGetterFieldOffset(fcamFn, NO, YES);
+            if (!fcamOff && followCamTid != UINT32_MAX) {
+                uint32_t fcByType = FFFindFieldOffsetByType(&ctx, playerTid, followCamTid, 0x100, 0x3800, 0);
+                if (fcByType != UINT32_MAX) fcamOff = fcByType;
+            }
             if (fcamOff) outOffsets->playerFollowCamOffset = fcamOff;
 
             uint64_t attrFn = FFFindACMethodAddr(&ctx, mr.ufBase, playerTid, "get_Attributes", 0);
@@ -1739,21 +2018,151 @@ BOOL FFResolveDynamicOffsets(const FFTargetProcessInfo *procInfo,
             if (fAimAssist != UINT32_MAX && fAimAssist >= 0x100 && fAimAssist < 0x3800) {
                 outOffsets->playerAimAssistOffset = fAimAssist;
             }
+            uint32_t eAimTid = FFFindTypeDef(&ctx, "COW", "EAimAssist");
+            if (eAimTid != UINT32_MAX) {
+                uint32_t fEAim = FFFindFieldOffsetByType(&ctx, playerTid, eAimTid, 0x100, 0x3800, 0);
+                if (fEAim != UINT32_MAX) outOffsets->playerEAimAssistOffset = fEAim;
+            }
+            uint32_t gblbTid = FFFindTypeDef(&ctx, "COW.GamePlay", "GBLBPEIBBFE");
+            if (gblbTid != UINT32_MAX) {
+                uint32_t fGblb = FFFindFieldOffsetByType(&ctx, playerTid, gblbTid, 0x100, 0x3800, 0);
+                if (fGblb != UINT32_MAX) outOffsets->playerSightCameraRotOffset = fGblb;
+            }
+            uint64_t headColFn = FFFindACMethodAddr(&ctx, mr.ufBase, playerTid, "get_HeadCollider", 0);
+            uint32_t headColOff = FFExtractGetterFieldOffset(headColFn, NO, YES);
+            if (headColOff >= 0x100 && headColOff < 0x3800) outOffsets->playerHeadColliderOffset = headColOff;
 
             uint32_t attrTid = FFFindTypeDef(&ctx, "COW.GamePlay", "PlayerAttributes");
             if (attrTid != UINT32_MAX) {
-                uint64_t fi1Fn = FFFindACMethodAddr(&ctx, mr.ufBase, attrTid, "get_FireIntervalScale", 0);
-                uint32_t fi1Off = FFExtractFloatGetterFieldOffset(fi1Fn);
-                if (fi1Off) outOffsets->attrFireIntervalScaleOffset = fi1Off;
-
-                uint64_t fi2Fn = FFFindACMethodAddr(&ctx, mr.ufBase, attrTid, "get_FireIntervalScaleTwo", 0);
-                uint32_t fi2Off = FFExtractFloatGetterFieldOffset(fi2Fn);
-                if (fi2Off) outOffsets->attrFireIntervalScaleTwoOffset = fi2Off;
-
-                uint64_t scFn = FFFindACMethodAddr(&ctx, mr.ufBase, attrTid, "GetScatterRate", 0);
-                uint32_t scOff = FFExtractFloatGetterFieldOffset(scFn);
-                if (scOff) outOffsets->attrScatterRateOffset = scOff;
+                uint32_t tmp[8] = {0};
+                int nFi1 = FFExtractMethodFloatOffsets(FFFindACMethodAddr(&ctx, mr.ufBase, attrTid, "get_FireIntervalScale", 0), tmp, 8);
+                for (int i = 0; i < nFi1; ++i) {
+                    if (FFIsTypeFieldWithTType(&ctx, attrTid, tmp[i], 0x0cU)) {
+                        if (!outOffsets->attrFireIntervalScaleOffset) outOffsets->attrFireIntervalScaleOffset = tmp[i];
+                        FFAddUniqueTuningOff(outOffsets->attrFireIntervalOffsets, &outOffsets->attrFireIntervalCount, tmp[i]);
+                    }
+                }
+                int nFi1s = FFExtractMethodFloatOffsets(FFFindACMethodAddr(&ctx, mr.ufBase, attrTid, "set_FireIntervalScale", 1), tmp, 8);
+                for (int i = 0; i < nFi1s; ++i) {
+                    if (FFIsTypeFieldWithTType(&ctx, attrTid, tmp[i], 0x0cU)) {
+                        if (!outOffsets->attrFireIntervalScaleOffset) outOffsets->attrFireIntervalScaleOffset = tmp[i];
+                        FFAddUniqueTuningOff(outOffsets->attrFireIntervalOffsets, &outOffsets->attrFireIntervalCount, tmp[i]);
+                    }
+                }
+                int nFi2 = FFExtractMethodFloatOffsets(FFFindACMethodAddr(&ctx, mr.ufBase, attrTid, "get_FireIntervalScaleTwo", 0), tmp, 8);
+                for (int i = 0; i < nFi2; ++i) {
+                    if (FFIsTypeFieldWithTType(&ctx, attrTid, tmp[i], 0x0cU)) {
+                        if (!outOffsets->attrFireIntervalScaleTwoOffset) outOffsets->attrFireIntervalScaleTwoOffset = tmp[i];
+                        FFAddUniqueTuningOff(outOffsets->attrFireIntervalOffsets, &outOffsets->attrFireIntervalCount, tmp[i]);
+                    }
+                }
+                int nSc = FFExtractMethodFloatOffsets(FFFindACMethodAddr(&ctx, mr.ufBase, attrTid, "GetScatterRate", 0), tmp, 8);
+                for (int i = 0; i < nSc; ++i) {
+                    if (FFIsTypeFieldWithTType(&ctx, attrTid, tmp[i], 0x0cU)) {
+                        if (!outOffsets->attrScatterRateOffset) outOffsets->attrScatterRateOffset = tmp[i];
+                        FFAddUniqueTuningOff(outOffsets->attrScatterOffsets, &outOffsets->attrScatterCount, tmp[i]);
+                    }
+                }
+                static const char *const kFiNeedles[] = {"fireinterval", "firerate", "shootspeed"};
+                static const char *const kScNeedles[] = {"scatter", "spread", "accuracy"};
+                static const char *const kRcNeedles[] = {"recoil"};
+                static const char *const kExNeedles[] = {"recover", "reset", "threshold", "lowerbound", "upperbound", "maxscale"};
+                FFScanMatchingR4MethodsAndFields(&ctx, mr.ufBase, attrTid, kFiNeedles, 3, kExNeedles, 6,
+                                                 outOffsets->attrFireIntervalOffsets, &outOffsets->attrFireIntervalCount);
+                FFScanMatchingR4MethodsAndFields(&ctx, mr.ufBase, attrTid, kScNeedles, 3, kExNeedles, 6,
+                                                 outOffsets->attrScatterOffsets, &outOffsets->attrScatterCount);
+                FFScanMatchingR4MethodsAndFields(&ctx, mr.ufBase, attrTid, kRcNeedles, 1, kExNeedles, 6,
+                                                 outOffsets->attrRecoilOffsets, &outOffsets->attrRecoilCount);
+                if (!outOffsets->attrFireIntervalScaleOffset && outOffsets->attrFireIntervalCount > 0) {
+                    outOffsets->attrFireIntervalScaleOffset = outOffsets->attrFireIntervalOffsets[0];
+                }
+                if (!outOffsets->attrFireIntervalScaleTwoOffset && outOffsets->attrFireIntervalCount > 1) {
+                    outOffsets->attrFireIntervalScaleTwoOffset = outOffsets->attrFireIntervalOffsets[1];
+                }
+                if (!outOffsets->attrScatterRateOffset && outOffsets->attrScatterCount > 0) {
+                    outOffsets->attrScatterRateOffset = outOffsets->attrScatterOffsets[0];
+                }
             }
+
+            uint32_t camCtrlBaseTid = FFFindTypeDef(&ctx, "COW.GamePlay", "CameraControllerBase");
+            uint32_t springTid = FFFindTypeDef(&ctx, "COW.GamePlay", "NNBIBGIFEJP");
+            uint32_t shakeTid = FFFindTypeDef(&ctx, "COW.GamePlay", "OJONAJONOAI");
+            if (camCtrlBaseTid != UINT32_MAX) {
+                uint32_t fSp = (springTid != UINT32_MAX) ? FFFindFieldOffsetByType(&ctx, camCtrlBaseTid, springTid, 0x10, 0x120, 0) : UINT32_MAX;
+                if (fSp != UINT32_MAX) outOffsets->camBaseSpringRecoilOffset = fSp;
+                uint32_t fSh = (shakeTid != UINT32_MAX) ? FFFindFieldOffsetByType(&ctx, camCtrlBaseTid, shakeTid, 0x10, 0x120, 0) : UINT32_MAX;
+                if (fSh != UINT32_MAX) outOffsets->camBaseShakeCtrlOffset = fSh;
+            }
+
+            uint32_t assistTid = FFFindTypeDef(&ctx, "COW.GamePlay", "OJEPLDGCFEF");
+            uint32_t oohTid = FFFindTypeDef(&ctx, "COW.GamePlay", "OOHBDOBKPCP");
+            if (assistTid != UINT32_MAX && oohTid != UINT32_MAX) {
+                uint32_t fHeur = FFFindFieldOffsetByType(&ctx, assistTid, oohTid, 0x10, 0x40, 1);
+                if (fHeur == UINT32_MAX) fHeur = FFFindFieldOffsetByType(&ctx, assistTid, oohTid, 0x10, 0x40, 0);
+                if (fHeur != UINT32_MAX) outOffsets->aimAssistHeuristicOffset = fHeur;
+            }
+            uint32_t fdajTid = FFFindTypeDef(&ctx, "COW.GamePlay", "FDAJGPHKDCE");
+            if (oohTid != UINT32_MAX && fdajTid != UINT32_MAX) {
+                uint32_t fEnt = FFFindFieldOffsetByType(&ctx, oohTid, fdajTid, 0x10, 0x40, 0);
+                if (fEnt != UINT32_MAX) outOffsets->heuristicTargetEntityOffset = fEnt;
+            }
+
+            uint32_t weaponTid = FFFindTypeDef(&ctx, "COW.GamePlay", "LLKBKJNHFAO");
+            uint32_t gunFeelTid = FFFindTypeDef(&ctx, "COW", "WeaponGunFeelProfileData");
+            uint32_t hfcaTid = FFFindTypeDef(&ctx, "COW.GamePlay", "HFCAFDGAPDF");
+            uint32_t mmekTid = FFFindTypeDef(&ctx, "COW.GamePlay", "MMEKAHLMNPB");
+            if (weaponTid != UINT32_MAX) {
+                if (gunFeelTid != UINT32_MAX) {
+                    uint32_t fGf = FFFindFieldOffsetByType(&ctx, weaponTid, gunFeelTid, 0x100, 0x800, 0);
+                    if (fGf != UINT32_MAX) outOffsets->weaponGunFeelOffset = fGf;
+                }
+                if (hfcaTid != UINT32_MAX) {
+                    uint32_t fMk = FFFindFieldOffsetByType(&ctx, weaponTid, hfcaTid, 0x40, 0x200, 0);
+                    if (fMk != UINT32_MAX) outOffsets->weaponMmekOffset = fMk;
+                } else if (mmekTid != UINT32_MAX) {
+                    uint32_t fMk = FFFindFieldOffsetByType(&ctx, weaponTid, mmekTid, 0x40, 0x200, 0);
+                    if (fMk != UINT32_MAX) outOffsets->weaponMmekOffset = fMk;
+                }
+                static const char *const kWpnFiNeedles[] = {"fireinterval", "firerate", "shootinterval", "shootspeed"};
+                static const char *const kWpnScNeedles[] = {"scatter", "spread", "accuracy", "bloom"};
+                static const char *const kWpnRcNeedles[] = {"recoil", "kick", "cam"};
+                static const char *const kWpnExNeedles[] = {"recover", "reset", "threshold", "cool", "time", "duration"};
+                FFScanMatchingR4MethodsAndFields(&ctx, mr.ufBase, weaponTid, kWpnFiNeedles, 4, kWpnExNeedles, 6,
+                                                 outOffsets->weaponFireIntervalOffsets, &outOffsets->weaponFireIntervalCount);
+                FFScanMatchingR4MethodsAndFields(&ctx, mr.ufBase, weaponTid, kWpnScNeedles, 4, kWpnExNeedles, 6,
+                                                 outOffsets->weaponScatterOffsets, &outOffsets->weaponScatterCount);
+                FFScanMatchingR4MethodsAndFields(&ctx, mr.ufBase, weaponTid, kWpnRcNeedles, 3, kWpnExNeedles, 6,
+                                                 outOffsets->weaponRecoilOffsets, &outOffsets->weaponRecoilCount);
+            }
+            if (gunFeelTid != UINT32_MAX) {
+                static const char *const kGfRcNeedles[] = {"recoil", "kick", "shake", "climb", "pitch", "yaw"};
+                static const char *const kGfScNeedles[] = {"scatter", "spread", "accuracy", "bloom"};
+                static const char *const kGfExNeedles[] = {"recover", "reset", "speed", "time", "duration", "damp", "cool"};
+                FFScanMatchingR4MethodsAndFields(&ctx, mr.ufBase, gunFeelTid, kGfRcNeedles, 6, kGfExNeedles, 7,
+                                                 outOffsets->gunFeelRecoilOffsets, &outOffsets->gunFeelRecoilCount);
+                FFScanMatchingR4MethodsAndFields(&ctx, mr.ufBase, gunFeelTid, kGfScNeedles, 4, kGfExNeedles, 7,
+                                                 outOffsets->gunFeelScatterOffsets, &outOffsets->gunFeelScatterCount);
+            }
+            if (mmekTid != UINT32_MAX) {
+                uint32_t jnhTid = FFFindTypeDef(&ctx, "COW.GamePlay", "JNHPMNJDKEN");
+                uint32_t vecTid = FFFindTypeDef(&ctx, "UnityEngine", "Vector3");
+                if (jnhTid != UINT32_MAX) {
+                    uint32_t fJnh = FFFindFieldOffsetByType(&ctx, mmekTid, jnhTid, 0x10, 0x60, 0);
+                    if (fJnh != UINT32_MAX) outOffsets->mmekAimInfoOffset = fJnh;
+                }
+                if (vecTid != UINT32_MAX) {
+                    uint32_t fOrg = FFFindFieldOffsetByType(&ctx, mmekTid, vecTid, 0x20, 0x80, 0);
+                    if (fOrg != UINT32_MAX) outOffsets->mmekOriginOffset = fOrg;
+                }
+            }
+            FFLog(logger, @"Dynamic Tunings: fi1=%#x fi2=%#x sc=%#x attr(%u/%u/%u) wpn(%u/%u/%u) gf(%u/%u) eAim=%#x",
+                  outOffsets->attrFireIntervalScaleOffset,
+                  outOffsets->attrFireIntervalScaleTwoOffset,
+                  outOffsets->attrScatterRateOffset,
+                  outOffsets->attrFireIntervalCount, outOffsets->attrScatterCount, outOffsets->attrRecoilCount,
+                  outOffsets->weaponFireIntervalCount, outOffsets->weaponScatterCount, outOffsets->weaponRecoilCount,
+                  outOffsets->gunFeelRecoilCount, outOffsets->gunFeelScatterCount,
+                  outOffsets->playerEAimAssistOffset);
 
             struct { FFBoneSlot slot; const char *getter; } boneMap[] = {
                 {FFBoneHead, "get_HeadBoneTransform"},
@@ -1795,6 +2204,9 @@ BOOL FFResolveDynamicOffsets(const FFTargetProcessInfo *procInfo,
                     outOffsets->playerLastAimInfoOffset = aimInfoOff;
                 }
                 uint32_t fAdj = FFFindFieldOffsetInType(&ctx, playerTid, "LastAimingInfoFromWeaponAdjusted", NULL);
+                if (fAdj != UINT32_MAX && fAdj >= 0x400 && fAdj < 0x3800) {
+                    outOffsets->playerLastAimAdjustedOffset = fAdj;
+                }
                 uint32_t aimInfoTypeIdx = UINT32_MAX;
                 uint32_t pu[24] = {0};
                 if (FFProcMemRead(ctx.metaBase + ctx.tdOff + (uint64_t)playerTid * ctx.tdStride, pu, ctx.tdStride)) {
@@ -1809,6 +2221,13 @@ BOOL FFResolveDynamicOffsets(const FFTargetProcessInfo *procInfo,
                             uint32_t foff = FFProcReadU32(pfoArr + (uint64_t)k * 4ULL);
                             if (foff == outOffsets->playerLastAimInfoOffset) {
                                 aimInfoTypeIdx = f[1];
+                            } else if (outOffsets->playerLastAimInfoOffset &&
+                                       foff > outOffsets->playerLastAimInfoOffset &&
+                                       foff <= outOffsets->playerLastAimInfoOffset + 0x10U) {
+                                uint32_t tt = 0, subTid = UINT32_MAX;
+                                if (FFReadIl2CppTypeInfo(&ctx, f[1], &tt, &subTid) && tt == 18 && subTid != UINT32_MAX) {
+                                    outOffsets->playerAuxAimInfoOffset = foff;
+                                }
                             }
                             if (fAdj != UINT32_MAX && foff > fAdj && foff <= fAdj + 0x18U) {
                                 uint32_t tt = 0, subTid = UINT32_MAX;
@@ -1830,13 +2249,25 @@ BOOL FFResolveDynamicOffsets(const FFTargetProcessInfo *procInfo,
                             uint32_t hfStart = hu[8], hfCnt = hu[17] & 0xffffU;
                             uint64_t hfoArr = FFProcReadU64(ctx.fieldOffsetsTable + (uint64_t)hitInfoTid * 8ULL);
                             uint32_t vecCount = 0;
+                            BOOL gotHitPart = NO, gotDist = NO;
                             if (hfoArr && hfStart != 0xffffffffU) {
                                 for (uint32_t k = 0; k < hfCnt; ++k) {
                                     uint32_t f[3] = {0};
                                     if (!FFProcMemRead(ctx.metaBase + ctx.fOff + (uint64_t)(hfStart + k) * 12ULL, f, 12)) break;
                                     uint32_t foff = FFProcReadU32(hfoArr + (uint64_t)k * 4ULL);
                                     uint32_t tt = 0, subTid = UINT32_MAX;
-                                    if (!FFReadIl2CppTypeInfo(&ctx, f[1], &tt, &subTid) || subTid == UINT32_MAX) continue;
+                                    if (!FFReadIl2CppTypeInfo(&ctx, f[1], &tt, &subTid)) continue;
+                                    if (tt == 0x08U && !gotHitPart && foff >= 0x40 && foff <= 0x80) {
+                                        outOffsets->aimInfoHitPartOffset = foff;
+                                        gotHitPart = YES;
+                                        continue;
+                                    }
+                                    if (tt == 0x0cU && !gotDist && foff >= 0x40 && foff <= 0x80) {
+                                        outOffsets->aimInfoDistanceOffset = foff;
+                                        gotDist = YES;
+                                        continue;
+                                    }
+                                    if (subTid == UINT32_MAX) continue;
                                     uint32_t su[24] = {0};
                                     if (!FFProcMemRead(ctx.metaBase + ctx.tdOff + (uint64_t)subTid * ctx.tdStride, su, ctx.tdStride)) continue;
                                     NSString *sname = FFMetaStr(&ctx, su[0]);
@@ -1847,6 +2278,8 @@ BOOL FFResolveDynamicOffsets(const FFTargetProcessInfo *procInfo,
                                     } else if (tt == 17 && [sname isEqualToString:@"Vector3"] && foff >= 0x20 && foff <= 0x60) {
                                         if (vecCount == 0) outOffsets->aimInfoPointOffset = foff;
                                         else if (vecCount == 1) outOffsets->aimInfoNormalOffset = foff;
+                                        else if (vecCount == 2) outOffsets->aimInfoStartPosOffset = foff;
+                                        else if (vecCount == 3) outOffsets->aimInfoTraceVecOffset = foff;
                                         vecCount++;
                                     }
                                 }

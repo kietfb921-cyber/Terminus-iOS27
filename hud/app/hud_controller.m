@@ -537,8 +537,24 @@ static void AstraRunGameTickAsync(void) {
                 static BOOL sLoggedAimLock = NO;
                 if (!sLoggedAimLock) {
                     sLoggedAimLock = YES;
-                    AstraEmitLog([NSString stringWithFormat:@"[Aim] Đã khóa mục tiêu qua RAM (bone=%d, mode=%d)",
+                    AstraEmitLog([NSString stringWithFormat:@"[Aim] Đã khóa mục tiêu camera (bone=%d, mode=%d)",
                                   (int)settingsSnap.aimBone, (int)settingsSnap.aimTrigger]);
+                }
+            }
+            if (scene.silentAimLocked) {
+                static BOOL sLoggedSilentLock = NO;
+                if (!sLoggedSilentLock) {
+                    sLoggedSilentLock = YES;
+                    AstraEmitLog([NSString stringWithFormat:@"[Silent] Đã kích hoạt đạn đuổi (bone=%d)",
+                                  (int)settingsSnap.aimBone]);
+                }
+            }
+            if (scene.featureLog[0] &&
+                (settingsSnap.speedFireEnabled || settingsSnap.noRecoilEnabled || settingsSnap.noSpreadEnabled)) {
+                static char sLastFeatLog[192] = {0};
+                if (strcmp(sLastFeatLog, scene.featureLog) != 0) {
+                    strlcpy(sLastFeatLog, scene.featureLog, sizeof(sLastFeatLog));
+                    AstraEmitLog([NSString stringWithFormat:@"[Tune] %s", scene.featureLog]);
                 }
             }
         } else {
@@ -655,7 +671,7 @@ static void AstraRunGameTickAsync(void) {
         BOOL offOK = atomic_load(&gHasValidOffsets);
         NSString *statusMsg = nil;
         if (gGameProc.pid <= 1) {
-            statusMsg = @"Menu nổi đã bật • Hãy mở Free Fire VN";
+            statusMsg = @"ESP Overlay đã bật • Hãy mở Free Fire VN";
         } else if (!offOK) {
             statusMsg = [NSString stringWithFormat:@"Đã gắn PID %d • Đang giải mã metadata...", (int)gGameProc.pid];
         } else if (inMatch) {
@@ -757,7 +773,7 @@ void AstraHUDLaunch(AstraHUDConfig initialConfig,
             atomic_store(&gPaused, false);
             SBOverlaySetActive(YES);
             AstraStartAudioKeepalive();
-            AstraEmitStatus(AstraPhaseRunning, 1.0f, @"Menu nổi đã hiển thị lại", NO, 0, launchSettings.wideCamFOV, @"Sẵn sàng");
+            AstraEmitStatus(AstraPhaseRunning, 1.0f, @"ESP Overlay đã hiển thị lại", NO, 0, launchSettings.wideCamFOV, @"Sẵn sàng");
             return;
         }
 
@@ -884,11 +900,11 @@ void AstraHUDSetFloatingVisible(BOOL visible) {
         float fov = AstraCopySettingsSnapshot().wideCamFOV;
         if (visible) {
             AstraStartAudioKeepalive();
-            AstraEmitStatus(AstraPhaseRunning, 1.0f, @"Menu nổi đã bật", NO, 0, fov, @"Sẵn sàng");
+            AstraEmitStatus(AstraPhaseRunning, 1.0f, @"ESP Overlay đã bật", NO, 0, fov, @"Sẵn sàng");
         } else {
             SBOverlayPushPNGFrame(nil, CGRectZero);
             atomic_store(&gLastFrameBlank, true);
-            AstraEmitStatus(AstraPhasePaused, 1.0f, @"Đã ẩn menu nổi", NO, 0, fov, @"Tạm ẩn");
+            AstraEmitStatus(AstraPhasePaused, 1.0f, @"Đã tạm ẩn ESP Overlay", NO, 0, fov, @"Tạm ẩn");
         }
     });
 }
@@ -1004,7 +1020,7 @@ void AstraHUDSetTestOverlayEnabled(BOOL enabled) {
 
 void AstraHUDRunDiagnosticsAndTestOverlay(void) {
     if (!atomic_load(&gRunning)) {
-        AstraEmitLog(@"[Diag] Hãy nhấn \"Khởi Chạy Menu Nổi\" trước khi Dump RAM & Kiểm Tra.");
+        AstraEmitLog(@"[Diag] Hãy nhấn \"Khởi Chạy ESP Overlay\" trước khi Dump RAM & Kiểm Tra.");
         return;
     }
     dispatch_queue_t q = gGameQueue ?: gWorkQueue;

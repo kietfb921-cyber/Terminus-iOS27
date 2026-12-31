@@ -166,13 +166,60 @@ typedef struct {
     uint32_t playerBoneResolverOffset;          // +0x16b8
     uint32_t boneResolverDictOffset;            // +0x10
 
-    // Live PhysX crosshair raycast results updated by Player.UpdateAiming
+    // Live PhysX crosshair raycast results & Silent Aim targets on Player
     uint32_t playerLastAimInfoOffset;           // +0xf18 (COW.GamePlay.JNHPMNJDKEN*)
+    uint32_t playerAuxAimInfoOffset;            // +0xf20 (COW.GamePlay.JNHPMNJDKEN* BDIDJEBPDHD)
+    uint32_t playerLastAimAdjustedOffset;       // +0xf28 (bool LastAimingInfoFromWeaponAdjusted)
     uint32_t playerLastAimTargetOffset;         // +0xf30 (FDAJGPHKDCE* Attackable target or 0 if obstacle)
+    uint32_t playerEAimAssistOffset;            // +0x6e0 (COW.EAimAssist AEMKEONCNGA)
+    uint32_t playerHeadColliderOffset;          // +0x7b8 (UnityEngine.Collider HeadCollider)
+
+    uint32_t aimAssistHeuristicOffset;          // +0x18 (OJEPLDGCFEF -> OOHBDOBKPCP* JODOIJMAOBG)
+    uint32_t heuristicTargetEntityOffset;       // +0x18 (OOHBDOBKPCP -> FDAJGPHKDCE*)
+
     uint32_t aimInfoGameObjOffset;              // +0x18 (UnityEngine.GameObject)
     uint32_t aimInfoColliderOffset;             // +0x20 (UnityEngine.Collider)
     uint32_t aimInfoPointOffset;                // +0x28 (Vector3 hitPoint)
     uint32_t aimInfoNormalOffset;               // +0x34 (Vector3 hitNormal)
+    uint32_t aimInfoStartPosOffset;             // +0x40 (Vector3 startPos)
+    uint32_t aimInfoTraceVecOffset;             // +0x4c (Vector3 traceVec)
+    uint32_t aimInfoHitPartOffset;              // +0x58 (int32_t HitPart)
+    uint32_t aimInfoDistanceOffset;             // +0x5c (float distance)
+
+    // Weapon (LLKBKJNHFAO) / Trace (MMEKAHLMNPB) / GunFeel (COW.WeaponGunFeelProfileData)
+    uint32_t weaponMmekOffset;                  // +0x80 (HFCAFDGAPDF / MMEKAHLMNPB*)
+    uint32_t mmekAimInfoOffset;                 // +0x28 (JNHPMNJDKEN* IEFKFCPGDGH)
+    uint32_t mmekOriginOffset;                  // +0x40 (Vector3 EDFNKLJIIHN)
+    uint32_t weaponGunFeelOffset;               // +0x328 (COW.WeaponGunFeelProfileData*)
+
+    uint32_t springPosMagOffset;                // +0x1c (NNBIBGIFEJP float)
+    uint32_t springPosActiveOffset;             // +0x28 (NNBIBGIFEJP bool)
+    uint32_t springOscActiveOffset;             // +0x30 (NNBIBGIFEJP bool)
+    uint32_t springOscVecOffset;                // +0x3c (NNBIBGIFEJP float[4])
+    uint32_t springRotActiveOffset;             // +0x55 (NNBIBGIFEJP bool)
+    uint32_t springRotAngleOffset;              // +0x58 (NNBIBGIFEJP float2)
+    uint32_t springRotVelOffset;                // +0x60 (NNBIBGIFEJP float2)
+    uint32_t shakeCtrlActiveOffset;             // +0x3c (OJONAJONOAI bool)
+    uint32_t shakeCtrlCurOffset;                // +0x30 (OJONAJONOAI float3)
+
+    // Verified raw IL2CPP_TYPE_R4 (0x0c) tuning field offsets
+#define FF_MAX_TUNING_OFFSETS 12
+    uint32_t attrFireIntervalOffsets[FF_MAX_TUNING_OFFSETS];
+    uint32_t attrFireIntervalCount;
+    uint32_t attrScatterOffsets[FF_MAX_TUNING_OFFSETS];
+    uint32_t attrScatterCount;
+    uint32_t attrRecoilOffsets[FF_MAX_TUNING_OFFSETS];
+    uint32_t attrRecoilCount;
+    uint32_t weaponFireIntervalOffsets[FF_MAX_TUNING_OFFSETS];
+    uint32_t weaponFireIntervalCount;
+    uint32_t weaponScatterOffsets[FF_MAX_TUNING_OFFSETS];
+    uint32_t weaponScatterCount;
+    uint32_t weaponRecoilOffsets[FF_MAX_TUNING_OFFSETS];
+    uint32_t weaponRecoilCount;
+    uint32_t gunFeelRecoilOffsets[FF_MAX_TUNING_OFFSETS];
+    uint32_t gunFeelRecoilCount;
+    uint32_t gunFeelScatterOffsets[FF_MAX_TUNING_OFFSETS];
+    uint32_t gunFeelScatterCount;
 
     // IceWall (Gloo Wall) offsets
     uint32_t iceWallLevelIceWallOffset;         // +0x90

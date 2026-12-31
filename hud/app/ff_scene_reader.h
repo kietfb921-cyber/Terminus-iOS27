@@ -17,8 +17,8 @@ typedef struct {
     float espMaxDistance; // 50.0 .. 500.0 meters (default 300.0)
     BOOL wideCamEnabled;
     float wideCamFOV;     // 50.0 .. 115.0 (default 60.0)
-    BOOL aimEnabled;      // memory aim lock (safe GBLBPEIBBFE)
-    BOOL silentAimEnabled;// fire-only safe snap via GBLBPEIBBFE (zero-ban)
+    BOOL aimEnabled;      // aimbot: camera harness focus via GBLBPEIBBFE (Player+0x6f0)
+    BOOL silentAimEnabled;// silent aim: bullet steering via m_CurrentAimRotation (Player+0x1c94/+0x1ca4), camera untouched
     BOOL speedFireEnabled;// weapon fire rate / interval scale
     BOOL noRecoilEnabled; // camera spring recoil suppression
     BOOL noSpreadEnabled; // no spread / straight bullets
@@ -68,10 +68,12 @@ typedef struct {
     int32_t totalEnemyCount;
     int32_t rawPlayerCount;
     BOOL aimLocked;
+    BOOL silentAimLocked;
     FFVec3 cameraPos;
     float currentFOV;
     FFPlayerSnapshot players[FF_MAX_PLAYERS];
     char debugReason[48];
+    char featureLog[192];
 } FFSceneSnapshot;
 
 /// Reads a single frame of live match entities, camera view-projection matrix,
