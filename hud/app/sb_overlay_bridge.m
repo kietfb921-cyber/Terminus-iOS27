@@ -830,26 +830,27 @@ static BOOL SBRunSetupInSpringBoard(const RCSpringBoardSessionOps *ops,
     gSB.testBannerVA = testBanner;
     gSB.hideCapture = initHideCapture;
 
-        if (secField) {
-            uint64_t sfLayer = 0;
-            hasAllows = 0;
-            if (ops->sendMsg(ops->ctx, secField, "layer", 0, 0, 0, 0, 0, &sfLayer, error) && sfLayer) {
-                if (ops->sendMsg(ops->ctx, sfLayer, "respondsToSelector:", 1, allowsHitSel, 0, 0, 0, &hasAllows, error) && (hasAllows & 0xff)) {
-                    ops->sendMsg(ops->ctx, sfLayer, "setAllowsHitTesting:", 1, 0, 0, 0, 0, NULL, error);
-                }
+    uint64_t hasAllows = 0;
+    if (secField) {
+        uint64_t sfLayer = 0;
+        if (ops->sendMsg(ops->ctx, secField, "layer", 0, 0, 0, 0, 0, &sfLayer, error) && sfLayer) {
+            if (ops->sendMsg(ops->ctx, sfLayer, "respondsToSelector:", 1, allowsHitSel, 0, 0, 0, &hasAllows, error) && (hasAllows & 0xff)) {
+                ops->sendMsg(ops->ctx, sfLayer, "setAllowsHitTesting:", 1, 0, 0, 0, 0, NULL, error);
             }
         }
-        if (secCanvas) {
-            uint64_t scLayer = 0;
-            hasAllows = 0;
-            if (ops->sendMsg(ops->ctx, secCanvas, "layer", 0, 0, 0, 0, 0, &scLayer, error) && scLayer) {
-                if (ops->sendMsg(ops->ctx, scLayer, "respondsToSelector:", 1, allowsHitSel, 0, 0, 0, &hasAllows, error) && (hasAllows & 0xff)) {
-                    ops->sendMsg(ops->ctx, scLayer, "setAllowsHitTesting:", 1, 0, 0, 0, 0, NULL, error);
-                }
+    }
+    if (secCanvas) {
+        uint64_t scLayer = 0;
+        hasAllows = 0;
+        if (ops->sendMsg(ops->ctx, secCanvas, "layer", 0, 0, 0, 0, 0, &scLayer, error) && scLayer) {
+            if (ops->sendMsg(ops->ctx, scLayer, "respondsToSelector:", 1, allowsHitSel, 0, 0, 0, &hasAllows, error) && (hasAllows & 0xff)) {
+                ops->sendMsg(ops->ctx, scLayer, "setAllowsHitTesting:", 1, 0, 0, 0, 0, NULL, error);
             }
         }
-        if (allowsHitSel) {
-        uint64_t ovWinLayer = 0, ovIVLayer = 0, ovTestLayer = 0, hasAllows = 0;
+    }
+    if (allowsHitSel) {
+        uint64_t ovWinLayer = 0, ovIVLayer = 0, ovTestLayer = 0;
+        hasAllows = 0;
         if (ops->sendMsg(ops->ctx, overlayWin, "layer", 0, 0, 0, 0, 0, &ovWinLayer, error) && ovWinLayer) {
             if (ops->sendMsg(ops->ctx, ovWinLayer, "respondsToSelector:", 1, allowsHitSel, 0, 0, 0, &hasAllows, error) && (hasAllows & 0xff)) {
                 ops->sendMsg(ops->ctx, ovWinLayer, "setAllowsHitTesting:", 1, 0, 0, 0, 0, NULL, error);
