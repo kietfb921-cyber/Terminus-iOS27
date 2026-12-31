@@ -509,7 +509,7 @@ static void AstraRunGameTickAsync(void) {
             }
             if (gGameProc.globalMetadataAddr &&
                 !gGameOffsets.hasFullCombatTunings &&
-                scene.localPlayerPtr != 0 &&
+                scene.inMatch &&
                 sCombatResolveAttempts < 12 &&
                 (nowMs - sLastCombatResolveMs >= 2500)) {
                 sLastCombatResolveMs = nowMs;
