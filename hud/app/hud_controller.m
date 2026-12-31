@@ -198,7 +198,7 @@ static BOOL AstraMergeResolvedOffsets(FFGameOffsets *dst, const FFGameOffsets *s
         m.weaponTypeInfoRVA = src->weaponTypeInfoRVA;
     }
 
-    if (src->hasMatchCollections || !dst->hasMatchCollections) {
+    if (src->hasMatchCollections) {
         if (src->matchLocalPlayerOffset) m.matchLocalPlayerOffset = src->matchLocalPlayerOffset;
         if (src->matchPlayerDictCount > 0) {
             m.matchPlayerDictCount = src->matchPlayerDictCount;
@@ -209,6 +209,10 @@ static BOOL AstraMergeResolvedOffsets(FFGameOffsets *dst, const FFGameOffsets *s
         if (src->matchPlayerListCount > 0) {
             m.matchPlayerListCount = src->matchPlayerListCount;
             memcpy(m.matchPlayerListOffsets, src->matchPlayerListOffsets, sizeof(m.matchPlayerListOffsets));
+        }
+        if (src->matchPlayerHashSetCount > 0) {
+            m.matchPlayerHashSetCount = src->matchPlayerHashSetCount;
+            memcpy(m.matchPlayerHashSetOffsets, src->matchPlayerHashSetOffsets, sizeof(m.matchPlayerHashSetOffsets));
         }
     }
 
@@ -421,8 +425,45 @@ static BOOL AstraMergeResolvedOffsets(FFGameOffsets *dst, const FFGameOffsets *s
         m.silentGadgetVecOff = src->silentGadgetVecOff;
         m.silentGadgetStaticTiRVA = src->silentGadgetStaticTiRVA;
     }
+    BOOL invalidateOldVec1 = (m.silentGadgetMode == 1 && m.silentGadgetVecOff >= 0x568U && m.silentGadgetVecOff < 0x5a8U);
+    if (invalidateOldVec1) {
+        m.silentGadgetFn = 0;
+        m.silentGadgetMode = 0;
+        m.silentGadgetVecOff = 0;
+    }
+    if (src->silentGadgetFn != 0 && (ufBaseChanged || m.silentGadgetFn == 0)) {
+        m.silentGadgetFn = src->silentGadgetFn;
+        m.silentGadgetMode = src->silentGadgetMode;
+        m.silentGadgetPtrOff = src->silentGadgetPtrOff;
+        m.silentGadgetVecOff = src->silentGadgetVecOff;
+        m.silentGadgetStaticTiRVA = src->silentGadgetStaticTiRVA;
+    }
     if (src->reloadScaleIsFdiv != 0 && (takeCore || m.reloadScaleIsFdiv == 0)) {
         m.reloadScaleIsFdiv = src->reloadScaleIsFdiv;
+    }
+    if (src->fnAttrGetReloadScale && (ufBaseChanged || m.fnAttrGetReloadScale == 0)) {
+        m.fnAttrGetReloadScale = src->fnAttrGetReloadScale;
+    }
+    if (src->fnAttrAddReloadScale && (ufBaseChanged || m.fnAttrAddReloadScale == 0)) {
+        m.fnAttrAddReloadScale = src->fnAttrAddReloadScale;
+    }
+    if (src->fnPlayerReloadWeapon && (ufBaseChanged || m.fnPlayerReloadWeapon == 0)) {
+        m.fnPlayerReloadWeapon = src->fnPlayerReloadWeapon;
+    }
+    if (src->mmekScatterVtableOff1 && (takeCore || m.mmekScatterVtableOff1 == 0)) {
+        m.mmekScatterVtableOff1 = src->mmekScatterVtableOff1;
+    }
+    if (src->mmekScatterVtableOff2 && (takeCore || m.mmekScatterVtableOff2 == 0)) {
+        m.mmekScatterVtableOff2 = src->mmekScatterVtableOff2;
+    }
+    if (src->mmekOrigScatterFn1 && (ufBaseChanged || m.mmekOrigScatterFn1 == 0)) {
+        m.mmekOrigScatterFn1 = src->mmekOrigScatterFn1;
+    }
+    if (src->mmekOrigScatterFn2 && (ufBaseChanged || m.mmekOrigScatterFn2 == 0)) {
+        m.mmekOrigScatterFn2 = src->mmekOrigScatterFn2;
+    }
+    if (src->voidRetGadgetFn && (ufBaseChanged || m.voidRetGadgetFn == 0)) {
+        m.voidRetGadgetFn = src->voidRetGadgetFn;
     }
     if (src->gameVarDefTiRVA != 0 && (ufBaseChanged || m.gameVarDefTiRVA == 0)) {
         m.gameVarDefTiRVA = src->gameVarDefTiRVA;
@@ -430,6 +471,10 @@ static BOOL AstraMergeResolvedOffsets(FFGameOffsets *dst, const FFGameOffsets *s
     if (src->gameVarFireIntervalLowerBound >= 0.30f && src->gameVarFireIntervalLowerBound <= 0.98f &&
         (src->gameVarDefTiRVA != 0 || m.gameVarFireIntervalLowerBound <= 0.0f)) {
         m.gameVarFireIntervalLowerBound = src->gameVarFireIntervalLowerBound;
+    }
+    if (src->gameVarTakeDmgFireIntervalCheck >= 0.30f && src->gameVarTakeDmgFireIntervalCheck <= 1.50f &&
+        (src->gameVarDefTiRVA != 0 || m.gameVarTakeDmgFireIntervalCheck <= 0.0f)) {
+        m.gameVarTakeDmgFireIntervalCheck = src->gameVarTakeDmgFireIntervalCheck;
     }
 
     AstraMergeTuningArray(m.attrFireIntervalOffsets, &m.attrFireIntervalCount,
@@ -486,6 +531,7 @@ static BOOL AstraMergeResolvedOffsets(FFGameOffsets *dst, const FFGameOffsets *s
         (m.hasFullCombatTunings && !before.hasFullCombatTunings) ||
         (m.matchPlayerDictCount > before.matchPlayerDictCount) ||
         (m.matchPlayerListCount > before.matchPlayerListCount) ||
+        (m.matchPlayerHashSetCount > before.matchPlayerHashSetCount) ||
         (m.weaponSubStatFloatCount > before.weaponSubStatFloatCount) ||
         (m.weaponSubStatScatterCount > before.weaponSubStatScatterCount) ||
         (m.attrFireIntervalCount > before.attrFireIntervalCount) ||
@@ -504,9 +550,15 @@ static BOOL AstraMergeResolvedOffsets(FFGameOffsets *dst, const FFGameOffsets *s
         (m.attrReloadScaleOffset != 0 && before.attrReloadScaleOffset == 0) ||
         (m.reloadScaleIsFdiv != 0 && before.reloadScaleIsFdiv == 0) ||
         (m.gameVarDefTiRVA != 0 && before.gameVarDefTiRVA == 0) ||
+        (fabsf(m.gameVarFireIntervalLowerBound - before.gameVarFireIntervalLowerBound) > 0.001f) ||
+        (fabsf(m.gameVarTakeDmgFireIntervalCheck - before.gameVarTakeDmgFireIntervalCheck) > 0.001f) ||
+        (m.weaponScatterVtableOffset != 0 && before.weaponScatterVtableOffset == 0) ||
+        (m.weaponOrigScatterFn != 0 && before.weaponOrigScatterFn == 0) ||
         (m.weaponOrigAimFn != 0 && before.weaponOrigAimFn == 0) ||
         (m.silentGadgetFn != 0 && before.silentGadgetFn == 0) ||
         (m.zeroFloatGadgetFn != 0 && before.zeroFloatGadgetFn == 0) ||
+        (m.voidRetGadgetFn != 0 && before.voidRetGadgetFn == 0) ||
+        (m.mmekOrigScatterFn1 != 0 && before.mmekOrigScatterFn1 == 0) ||
         (m.baseGameTypeInfoRVA != before.baseGameTypeInfoRVA) ||
         (m.playerTypeInfoRVA != before.playerTypeInfoRVA) ||
         (m.matchGameTypeInfoRVA != before.matchGameTypeInfoRVA);
@@ -1015,16 +1067,20 @@ static void AstraRunGameTickAsync(void) {
                 sCombatProbeAttempts = 0;
             }
             sPrevProbeInMatch = scene.inMatch;
+            BOOL needEssentialCombat = (gGameOffsets.silentGadgetFn == 0 ||
+                                        gGameOffsets.zeroFloatGadgetFn == 0 ||
+                                        gGameOffsets.voidRetGadgetFn == 0 ||
+                                        gGameOffsets.weaponOrigAimFn == 0 ||
+                                        gGameOffsets.reloadScaleIsFdiv == 0);
+            uint64_t retryIntervalMs = (sCombatProbeAttempts < 10) ? 2500ULL : 5000ULL;
             if ((!gGameOffsets.hasFullCombatTunings || gGameOffsets.gunFeelRecoilCount == 0 ||
                  gGameOffsets.odcgFloatOffset == 0 || gGameOffsets.weaponScatterCount == 0 ||
-                 gGameOffsets.silentGadgetFn == 0 || gGameOffsets.zeroFloatGadgetFn == 0 ||
-                 gGameOffsets.weaponOrigAimFn == 0 ||
                  gGameOffsets.attrIsAmmoFreeOffset == 0 || gGameOffsets.weaponCurAmmoOffset == 0 ||
-                 gGameOffsets.attrReloadScaleOffset == 0 || gGameOffsets.reloadScaleIsFdiv == 0 ||
-                 gGameOffsets.gameVarDefTiRVA == 0) &&
+                 gGameOffsets.attrReloadScaleOffset == 0 || gGameOffsets.gameVarDefTiRVA == 0 ||
+                 needEssentialCombat) &&
                 scene.inMatch &&
-                sCombatProbeAttempts < 10 &&
-                (nowMs - sLastCombatProbeMs >= 2500)) {
+                (sCombatProbeAttempts < 10 || (needEssentialCombat && sCombatProbeAttempts < 36)) &&
+                (nowMs - sLastCombatProbeMs >= retryIntervalMs)) {
                 ++sCombatProbeAttempts;
                 FFProbeResidentCombatMethods(&gGameProc, &gGameOffsets, ^(NSString *line) {
                     AstraEmitLog(line);

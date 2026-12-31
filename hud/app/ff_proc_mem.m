@@ -145,9 +145,10 @@ static BOOL FFWalkPmapWithDiag(uint64_t rootVA,
     if (outPTE) *outPTE = 0;
     if (outLevel) *outLevel = 0;
     if (!rootVA || !userVA) return NO;
-    // Userland virtual addresses live below 40/48-bit split.
+    if ((userVA & (UINT64_C(1) << 55)) != 0) return NO;
+    // Userland virtual addresses live below 40/48-bit split (strip TBI top byte).
     uint64_t va = userVA & 0x0000ffffffffffffULL;
-    if (va < 0x100000000ULL) return NO;
+    if (va < 0x100000000ULL || va >= 0x0000800000000000ULL) return NO;
 
     const unsigned shifts[3] = {36, 25, 14};
     const uint64_t masks[3] = {
@@ -214,8 +215,9 @@ static BOOL FFWalkPmap(uint64_t rootVA, uint64_t userVA, uint64_t *outKernelVA) 
 
 static BOOL FFWalkPmapPTE(uint64_t rootVA, uint64_t userVA, uint64_t *outPTE) {
     if (!rootVA || !userVA || !outPTE) return NO;
+    if ((userVA & (UINT64_C(1) << 55)) != 0) return NO;
     uint64_t va = userVA & 0x0000ffffffffffffULL;
-    if (va < 0x100000000ULL) return NO;
+    if (va < 0x100000000ULL || va >= 0x0000800000000000ULL) return NO;
 
     const unsigned shifts[3] = {36, 25, 14};
     const uint64_t masks[3] = {
@@ -253,6 +255,14 @@ static BOOL FFIsUserPageExecutable(const FFTargetProcessInfo *target, uint64_t u
     if (!FFWalkPmapPTE(target->pmapRootVA, userVA, &pte)) return NO;
     // ARM64 stage-1 PTE bit 54 is UXN (Unprivileged Execute Never): 0 => executable in EL0.
     return (pte & (UINT64_C(1) << 54)) == 0;
+}
+
+static BOOL FFIsUserPageWritable(const FFTargetProcessInfo *target, uint64_t userVA) {
+    if (!target || !target->pmapRootVA || !userVA) return NO;
+    uint64_t pte = 0;
+    if (!FFWalkPmapPTE(target->pmapRootVA, userVA, &pte)) return NO;
+    // ARM64 stage-1 PTE bits [7:6] = AP[2:1]: AP[2] (bit 7) == 0 => RW (not RO/CoW), AP[1] (bit 6) == 1 => EL0.
+    return (pte & (UINT64_C(1) << 7)) == 0 && (pte & (UINT64_C(1) << 6)) != 0;
 }
 
 static BOOL FFLoadPAPT(NSString **outError) {
@@ -672,6 +682,8 @@ static BOOL FFTranslateVAForTargetEx(const FFTargetProcessInfo *target,
                                      BOOL bypassTLB,
                                      uint64_t *outKernelVA) {
     if (!target || !target->pmapRootVA || !outKernelVA) return NO;
+    if ((userVA & (UINT64_C(1) << 55)) != 0) return NO;
+    userVA &= 0x0000ffffffffffffULL;
     if (userVA < 0x100000000ULL || userVA >= 0x0000800000000000ULL) return NO;
     uint64_t userPage = userVA & ~kFFPageMask;
     uint32_t slotIdx = (uint32_t)(((userPage >> 14) ^ (uint64_t)target->pid) & (FF_TLB_SIZE - 1));
@@ -764,11 +776,15 @@ BOOL FFProcMemWriteForTarget(const FFTargetProcessInfo *target, uint64_t userVA,
     size_t remaining = size;
     while (remaining > 0) {
         uint64_t kva = 0;
-        if (!FFTranslateVAForTargetEx(target, cursor, YES, &kva)) return NO;
+        if (!FFTranslateVAForTargetEx(target, cursor, YES, &kva)) {
+            FFProcMemFlushTLB();
+            if (!FFTranslateVAForTargetEx(target, cursor, YES, &kva)) return NO;
+        }
+        if (!FFIsUserPageWritable(target, cursor)) return NO;
         size_t pageLeft = (size_t)(kFFPageSize - (cursor & kFFPageMask));
         size_t chunk = remaining < pageLeft ? remaining : pageLeft;
         if (krw_kwritebuf(kva, src, chunk) != KRWStatusOK) {
-            uint64_t userPage = cursor & ~kFFPageMask;
+            uint64_t userPage = (cursor & 0x0000ffffffffffffULL) & ~kFFPageMask;
             uint32_t slotIdx = (uint32_t)(((userPage >> 14) ^ (uint64_t)target->pid) & (FF_TLB_SIZE - 1));
             pthread_mutex_lock(&gFFMemLock);
             if (gMem.tlb[slotIdx].pid == target->pid && gMem.tlb[slotIdx].userPage == userPage) {
@@ -796,11 +812,15 @@ BOOL FFProcMemWriteNoReadbackForTarget(const FFTargetProcessInfo *target, uint64
     size_t remaining = size;
     while (remaining > 0) {
         uint64_t kva = 0;
-        if (!FFTranslateVAForTargetEx(target, cursor, YES, &kva)) return NO;
+        if (!FFTranslateVAForTargetEx(target, cursor, YES, &kva)) {
+            FFProcMemFlushTLB();
+            if (!FFTranslateVAForTargetEx(target, cursor, YES, &kva)) return NO;
+        }
+        if (!FFIsUserPageWritable(target, cursor)) return NO;
         size_t pageLeft = (size_t)(kFFPageSize - (cursor & kFFPageMask));
         size_t chunk = remaining < pageLeft ? remaining : pageLeft;
         size_t pos = 0;
-        uint64_t userPage = cursor & ~kFFPageMask;
+        uint64_t userPage = (cursor & 0x0000ffffffffffffULL) & ~kFFPageMask;
         uint32_t slotIdx = (uint32_t)(((userPage >> 14) ^ (uint64_t)target->pid) & (FF_TLB_SIZE - 1));
         while (pos < chunk) {
             uint64_t addr = kva + pos;

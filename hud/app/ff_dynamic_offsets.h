@@ -29,6 +29,7 @@ typedef enum : NSUInteger {
 
 #define FF_MAX_MATCH_PLAYER_DICTS 8
 #define FF_MAX_MATCH_PLAYER_LISTS 4
+#define FF_MAX_MATCH_PLAYER_HASHSETS 4
 #define FF_MAX_TUNING_OFFSETS 32
 
 typedef struct {
@@ -93,6 +94,8 @@ typedef struct {
     uint32_t matchPlayerDictValueOffsets[FF_MAX_MATCH_PLAYER_DICTS];
     uint32_t matchPlayerListCount;
     uint32_t matchPlayerListOffsets[FF_MAX_MATCH_PLAYER_LISTS];
+    uint32_t matchPlayerHashSetCount;
+    uint32_t matchPlayerHashSetOffsets[FF_MAX_MATCH_PLAYER_HASHSETS];
 
     // Player & ReplicationEntity fields
     uint32_t playerPRIDataPoolOffset;           // +0x70
@@ -291,16 +294,23 @@ typedef struct {
 
     // Reload speed & Server-safe SpeedFire lower bound
     uint64_t fnAttrGetReloadScale;              // PlayerAttributes::GetReloadScale / get_BuffWeaponReloadScale
+    uint64_t fnAttrAddReloadScale;              // PlayerAttributes::AddReloadScale
     uint64_t fnPlayerReloadWeapon;              // Player::ReloadWeapon / OnWeaponReloadStarted
     uint32_t attrReloadScaleOffset;             // +0x17c float BuffWeaponReloadScale (default 1.0)
-    uint8_t  reloadScaleIsFdiv;                 // 1=duration/scale (set >1), 2=duration*scale (set <1), 0=unknown
+    uint8_t  reloadScaleIsFdiv;                 // 1=speed(>1 faster; caller fdiv), 2=duration(<1 faster; caller fmul), 0=unprobed
     float    gameVarFireIntervalLowerBound;     // GameVarDef::FireIntervalScaleBuffECA_AccumulateLowerBound
+    float    gameVarTakeDmgFireIntervalCheck;   // GameVarDef::TakeDamageStartFireIntervalCheck
     uint64_t gameVarDefTiRVA;
 
-    // Vtable-redirect No Spread (LLKBKJNHFAO::IAAJBIOHJBG at vtable + 0xfa8 -> signed __TEXT zero-float leaf)
+    // Vtable-redirect No Spread (LLKBKJNHFAO::IAAJBIOHJBG +0xfa8 & MMEKAHLMNPB +0x1e8/+0x278)
     uint32_t weaponScatterVtableOffset;         // +0xfa8 (slot 231 = 0x138 + 231*16)
     uint64_t weaponOrigScatterFn;               // LLKBKJNHFAO::IAAJBIOHJBG VA
     uint64_t zeroFloatGadgetFn;                 // signed __TEXT `movi d0, #0 / fmov s0, wzr; ret` leaf gadget
+    uint32_t mmekScatterVtableOff1;             // +0x1e8 on MMEKAHLMNPB (ray scatter dir modifier in EPKKNLCIBGO)
+    uint32_t mmekScatterVtableOff2;             // +0x278 on MMEKAHLMNPB (shotgun scatter modifier in AILMANIELEA)
+    uint64_t mmekOrigScatterFn1;                // MMEKAHLMNPB::vtable+0x1e8 VA
+    uint64_t mmekOrigScatterFn2;                // MMEKAHLMNPB::vtable+0x278 VA
+    uint64_t voidRetGadgetFn;                   // signed __TEXT `ret` leaf gadget
 
     // IceWall (Gloo Wall) offsets
     uint32_t iceWallLevelIceWallOffset;         // +0x90
