@@ -20,6 +20,9 @@ struct AstraSettingsSignature: Equatable {
     var wideCamEnabled: Bool
     var wideCamFOV: Double
     var aimEnabled: Bool
+    var silentAimEnabled: Bool
+    var noSpreadEnabled: Bool
+    var hideFromCapture: Bool
     var showAimFov: Bool
     var aimIgnoreBots: Bool
     var aimFovRadius: Double
@@ -56,6 +59,9 @@ final class AstraHUDModel: ObservableObject {
     @Published var wideCamEnabled: Bool = false
     @Published var wideCamFOV: Double = 60.0
     @Published var aimEnabled: Bool = false
+    @Published var silentAimEnabled: Bool = false
+    @Published var noSpreadEnabled: Bool = false
+    @Published var hideFromCapture: Bool = true
     @Published var showAimFov: Bool = true
     @Published var aimIgnoreBots: Bool = false
     @Published var aimFovRadius: Double = 110.0
@@ -78,6 +84,9 @@ final class AstraHUDModel: ObservableObject {
         static let wideCamEnabled  = "AstraHUD.wideCamEnabled"
         static let wideCamFOV      = "AstraHUD.wideCamFOV"
         static let aimEnabled      = "AstraHUD.aimEnabled"
+        static let silentAimEnabled = "AstraHUD.silentAimEnabled"
+        static let noSpreadEnabled  = "AstraHUD.noSpreadEnabled"
+        static let hideFromCapture  = "AstraHUD.hideFromCapture"
         static let showAimFov      = "AstraHUD.showAimFov"
         static let aimIgnoreBots   = "AstraHUD.aimIgnoreBots"
         static let aimFovRadius    = "AstraHUD.aimFovRadius"
@@ -124,6 +133,9 @@ final class AstraHUDModel: ObservableObject {
         wideCamEnabled  = Self.loadBool(DefaultsKey.wideCamEnabled, defaultVal: false)
         wideCamFOV      = Self.loadDouble(DefaultsKey.wideCamFOV, defaultVal: 60.0, minVal: 50.0, maxVal: 115.0)
         aimEnabled      = Self.loadBool(DefaultsKey.aimEnabled, defaultVal: false)
+        silentAimEnabled = Self.loadBool(DefaultsKey.silentAimEnabled, defaultVal: false)
+        noSpreadEnabled = Self.loadBool(DefaultsKey.noSpreadEnabled, defaultVal: false)
+        hideFromCapture = Self.loadBool(DefaultsKey.hideFromCapture, defaultVal: true)
         showAimFov      = Self.loadBool(DefaultsKey.showAimFov, defaultVal: true)
         aimIgnoreBots   = Self.loadBool(DefaultsKey.aimIgnoreBots, defaultVal: false)
         aimFovRadius    = Self.loadDouble(DefaultsKey.aimFovRadius, defaultVal: 110.0, minVal: 40.0, maxVal: 260.0)
@@ -146,6 +158,9 @@ final class AstraHUDModel: ObservableObject {
         ud.set(wideCamEnabled, forKey: DefaultsKey.wideCamEnabled)
         ud.set(wideCamFOV, forKey: DefaultsKey.wideCamFOV)
         ud.set(aimEnabled, forKey: DefaultsKey.aimEnabled)
+        ud.set(silentAimEnabled, forKey: DefaultsKey.silentAimEnabled)
+        ud.set(noSpreadEnabled, forKey: DefaultsKey.noSpreadEnabled)
+        ud.set(hideFromCapture, forKey: DefaultsKey.hideFromCapture)
         ud.set(showAimFov, forKey: DefaultsKey.showAimFov)
         ud.set(aimIgnoreBots, forKey: DefaultsKey.aimIgnoreBots)
         ud.set(aimFovRadius, forKey: DefaultsKey.aimFovRadius)
@@ -168,6 +183,9 @@ final class AstraHUDModel: ObservableObject {
             wideCamEnabled: wideCamEnabled,
             wideCamFOV: wideCamFOV,
             aimEnabled: aimEnabled,
+            silentAimEnabled: silentAimEnabled,
+            noSpreadEnabled: noSpreadEnabled,
+            hideFromCapture: hideFromCapture,
             showAimFov: showAimFov,
             aimIgnoreBots: aimIgnoreBots,
             aimFovRadius: aimFovRadius,
@@ -198,6 +216,9 @@ final class AstraHUDModel: ObservableObject {
             wideCamEnabled: wideCamEnabled,
             wideCamFOV: Float(wideCamFOV),
             aimEnabled: aimEnabled,
+            silentAimEnabled: silentAimEnabled,
+            noSpreadEnabled: noSpreadEnabled,
+            hideFromCapture: hideFromCapture,
             showAimFov: showAimFov,
             aimIgnoreBots: aimIgnoreBots,
             aimFovRadius: Float(aimFovRadius),
@@ -240,6 +261,9 @@ final class AstraHUDModel: ObservableObject {
                 self.wideCamEnabled = updated.wideCamEnabled
                 self.wideCamFOV = Double(updated.wideCamFOV)
                 self.aimEnabled = updated.aimEnabled
+                self.silentAimEnabled = updated.silentAimEnabled
+                self.noSpreadEnabled = updated.noSpreadEnabled
+                self.hideFromCapture = updated.hideFromCapture
                 self.showAimFov = updated.showAimFov
                 self.aimIgnoreBots = updated.aimIgnoreBots
                 self.aimFovRadius = Double(updated.aimFovRadius)
@@ -739,6 +763,7 @@ struct AstraSettingsSheet: View {
                     VStack(spacing: 14) {
                         espSection
                         aimbotSection
+                        captureSection
                         wideCamSection
                         orientationSection
                     }
@@ -798,6 +823,8 @@ struct AstraSettingsSheet: View {
         VStack(alignment: .leading, spacing: 12) {
             sectionTitle("AIMBOT (KHÓA TÂM RAM)", icon: "scope", color: Color(red: 1.0, green: 0.35, blue: 0.42))
             toggleRow("Bật Aimbot", isOn: $model.aimEnabled)
+            toggleRow("Bật Silent Aim", isOn: $model.silentAimEnabled)
+            toggleRow("Đạn Thẳng (No Spread)", isOn: $model.noSpreadEnabled)
             toggleRow("Hiện Vòng FOV", isOn: $model.showAimFov)
             toggleRow("Bỏ Qua Bot", isOn: $model.aimIgnoreBots)
 
@@ -839,6 +866,18 @@ struct AstraSettingsSheet: View {
                 }
                 .pickerStyle(.segmented)
             }
+        }
+        .padding(14)
+        .background(cardBg)
+    }
+
+    private var captureSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            sectionTitle("BẢO MẬT QUAY & CHỤP", icon: "eye.slash.fill", color: .purple)
+            toggleRow("Ẩn ESP & Vòng FOV khi quay/chụp/chia sẻ", isOn: $model.hideFromCapture)
+            Text("Dùng lớp bảo mật gốc iOS: vẫn hiển thị trên màn hình thật nhưng tự động ẩn trong ảnh chụp, quay video và chia sẻ màn hình.")
+                .font(.system(size: 11))
+                .foregroundColor(.white.opacity(0.55))
         }
         .padding(14)
         .background(cardBg)

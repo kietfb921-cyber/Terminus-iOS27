@@ -1132,17 +1132,17 @@ static void FFReadLocalPlayerAimTriggers(uint64_t localPlayer,
         }
 
         // 2. Authoritative live weapon state on weapon instance (0-RTT local firing & scope state)
-        if (FFIsUserPtr(weapon)) {
-            if (!isFiring && off->weaponStateMgrOffset && off->weaponStateCurFiringOffset) {
-                uint64_t stateMgr = FFProcReadU64(weapon + off->weaponStateMgrOffset);
-                if (FFIsUserPtr(stateMgr) && FFProcReadU8(stateMgr + off->weaponStateCurFiringOffset) != 0) {
-                    isFiring = YES;
-                }
-            }
-            if (off->weaponIsSightingOffset) {
-                isSighting = (FFProcReadU8(weapon + off->weaponIsSightingOffset) != 0);
+    if (FFIsUserPtr(weapon)) {
+        if (!isFiring && off->weaponStateMgrOffset && off->weaponStateCurFiringOffset) {
+            uint64_t stateMgr = FFProcReadU64(weapon + off->weaponStateMgrOffset);
+            if (FFIsUserPtr(stateMgr) && FFProcReadU8(stateMgr + off->weaponStateCurFiringOffset) != 0) {
+                isFiring = YES;
             }
         }
+        if (off->weaponIsSightingOffset && FFProcReadU8(weapon + off->weaponIsSightingOffset) != 0) {
+            isSighting = YES;
+        }
+    }
 
         // 3. Network PRIData fallback ONLY if neither local controller nor weapon object was resolved
         if (!hasUCH && !FFIsUserPtr(weapon)) {
@@ -1197,11 +1197,6 @@ static BOOL FFWriteAimFocusTarget(uint64_t localPlayer,
         FFClearAimFocusTarget(localPlayer, off);
         return NO;
     }
-    if (off->playerIsAuxAimingOffset &&
-        FFProcReadU8(localPlayer + off->playerIsAuxAimingOffset) != 0) {
-        FFClearAimFocusTarget(localPlayer, off);
-        return NO;
-    }
 
     uint64_t gblb = FFProcReadU64(localPlayer + off->playerSightCameraRotOffset);
     if (!FFIsUserPtr(gblb)) return NO;
@@ -1231,10 +1226,10 @@ static BOOL FFWriteAimFocusTarget(uint64_t localPlayer,
 
     if (ok && off->gblbDurationOffset) {
         if (off->gblbElapsedOffset == off->gblbDurationOffset + 4U) {
-            float timing[2] = {0.25f, 0.0f};
+            float timing[2] = {0.06f, 0.0f};
             FFProcMemWriteNoReadback(gblb + off->gblbDurationOffset, timing, sizeof(timing));
         } else {
-            float dur = 0.25f, elapsed = 0.0f;
+            float dur = 0.06f, elapsed = 0.0f;
             FFProcMemWriteNoReadback(gblb + off->gblbDurationOffset, &dur, sizeof(dur));
             if (off->gblbElapsedOffset) {
                 FFProcMemWriteNoReadback(gblb + off->gblbElapsedOffset, &elapsed, sizeof(elapsed));
@@ -1242,6 +1237,95 @@ static BOOL FFWriteAimFocusTarget(uint64_t localPlayer,
         }
     }
     if (ok) gAimTargetActive = YES;
+    return ok;
+}
+
+typedef struct {
+    float x, y, z, w;
+} FFQuat;
+
+static BOOL FFQuaternionLookRotation(FFVec3 forward, FFQuat *outQ) {
+    float lenSq = forward.x * forward.x + forward.y * forward.y + forward.z * forward.z;
+    if (!isfinite(lenSq) || lenSq < 1e-8f) return NO;
+    float invLen = 1.0f / sqrtf(lenSq);
+    FFVec3 z = {forward.x * invLen, forward.y * invLen, forward.z * invLen};
+
+    FFVec3 up = {0.0f, 1.0f, 0.0f};
+    if (fabsf(z.y) > 0.999f) up = (FFVec3){0.0f, 0.0f, 1.0f};
+
+    // x = normalize(cross(up, z))
+    FFVec3 x = {
+        up.y * z.z - up.z * z.y,
+        up.z * z.x - up.x * z.z,
+        up.x * z.y - up.y * z.x,
+    };
+    float xLen = sqrtf(x.x * x.x + x.y * x.y + x.z * x.z);
+    if (xLen < 1e-6f) return NO;
+    x.x /= xLen; x.y /= xLen; x.z /= xLen;
+
+    // y = cross(z, x)
+    FFVec3 y = {
+        z.y * x.z - z.z * x.y,
+        z.z * x.x - z.x * x.z,
+        z.x * x.y - z.y * x.x,
+    };
+
+    float m00 = x.x, m01 = y.x, m02 = z.x;
+    float m10 = x.y, m11 = y.y, m12 = z.y;
+    float m20 = x.z, m21 = y.z, m22 = z.z;
+    float trace = m00 + m11 + m22;
+    FFQuat q = {0};
+    if (trace > 0.0f) {
+        float s = sqrtf(trace + 1.0f) * 2.0f;
+        q.w = 0.25f * s;
+        q.x = (m21 - m12) / s;
+        q.y = (m02 - m20) / s;
+        q.z = (m10 - m01) / s;
+    } else if (m00 > m11 && m00 > m22) {
+        float s = sqrtf(1.0f + m00 - m11 - m22) * 2.0f;
+        q.w = (m21 - m12) / s;
+        q.x = 0.25f * s;
+        q.y = (m01 + m10) / s;
+        q.z = (m02 + m20) / s;
+    } else if (m11 > m22) {
+        float s = sqrtf(1.0f + m11 - m00 - m22) * 2.0f;
+        q.w = (m02 - m20) / s;
+        q.x = (m01 + m10) / s;
+        q.y = 0.25f * s;
+        q.z = (m12 + m21) / s;
+    } else {
+        float s = sqrtf(1.0f + m22 - m00 - m11) * 2.0f;
+        q.w = (m10 - m01) / s;
+        q.x = (m02 + m20) / s;
+        q.y = (m12 + m21) / s;
+        q.z = 0.25f * s;
+    }
+    if (!isfinite(q.x) || !isfinite(q.y) || !isfinite(q.z) || !isfinite(q.w)) return NO;
+    *outQ = q;
+    return YES;
+}
+
+/// Writes Silent Aim rotation directly to `Player + 0x68c` (`playerAimRotationOffset`) and
+/// `playerCurrentAimRotOffset` / `playerTargetAimRotOffset` ONLY while firing, without touching `FollowCamera`.
+static BOOL FFWriteSilentAimRotation(uint64_t localPlayer,
+                                     const FFGameOffsets *off,
+                                     FFVec3 rayOrigin,
+                                     FFVec3 targetWorld) {
+    if (!FFIsUserPtr(localPlayer) || !off || !off->playerAimRotationOffset) return NO;
+    if (off->playerEnableUserControlOffset &&
+        FFProcReadU8(localPlayer + off->playerEnableUserControlOffset) == 0) {
+        return NO;
+    }
+    FFQuat q = {0};
+    if (!FFQuaternionLookRotation(FFV3Sub(targetWorld, rayOrigin), &q)) return NO;
+
+    BOOL ok = FFProcMemWriteNoReadback(localPlayer + off->playerAimRotationOffset, &q, sizeof(q));
+    if (ok && off->playerCurrentAimRotOffset) {
+        FFProcMemWriteNoReadback(localPlayer + off->playerCurrentAimRotOffset, &q, sizeof(q));
+    }
+    if (ok && off->playerTargetAimRotOffset) {
+        FFProcMemWriteNoReadback(localPlayer + off->playerTargetAimRotOffset, &q, sizeof(q));
+    }
     return ok;
 }
 
@@ -1746,7 +1830,7 @@ static void FFRecoverSkeletonFromHierarchy(const FFGameOffsets *off,
 #pragma mark - Live PhysX Crosshair Wall/Container Occlusion
 
 #define FF_MAX_WALL_BLOCKED_TARGETS 24
-#define FF_MAX_WALL_PATCHES 48
+#define FF_MAX_WALL_PATCHES 96
 
 typedef struct {
     BOOL hasWorldObstacle;
@@ -1895,7 +1979,7 @@ static void FFUpdatePhysXWallCaches(uint64_t localPlayer,
         gWallPatches[dstIdx].colliderPtr = hitCol;
         gWallPatches[dstIdx].hitPos = hitPos;
         gWallPatches[dstIdx].hitNormal = hitNormal;
-        gWallPatches[dstIdx].expiresAt = nowSec + 3.5;
+        gWallPatches[dstIdx].expiresAt = nowSec + 5.0;
     }
 }
 
@@ -1932,7 +2016,7 @@ static BOOL FFIsTargetInWallMemory(uint64_t playerPtr,
     for (int i = 0; i < FF_MAX_WALL_BLOCKED_TARGETS; ++i) {
         FFWallBlockedTarget *e = &gWallBlockedTargets[i];
         if (e->playerPtr != playerPtr) continue;
-        if (e->expiresAt <= nowSec || FFV3Dist(rayOrigin, e->camAnchor) > 1.40f) {
+        if (e->expiresAt <= nowSec || FFV3Dist(rayOrigin, e->camAnchor) > 3.0f) {
             if (isPrimaryAimPoint) e->playerPtr = 0;
             return NO;
         }
@@ -1997,7 +2081,10 @@ static BOOL FFSegmentBlockedByWallPatches(FFVec3 rayOrigin, FFVec3 targetPt, dou
         float dx = (rayOrigin.x + seg.x * t) - wp->hitPos.x;
         float dy = (rayOrigin.y + seg.y * t) - wp->hitPos.y;
         float dz = (rayOrigin.z + seg.z * t) - wp->hitPos.z;
-        if (fabsf(dy) <= 0.95f && (dx * dx + dz * dz) <= (0.85f * 0.85f)) {
+        float patchDist = FFV3Dist(rayOrigin, wp->hitPos);
+        float maxY = (patchDist < 18.0f) ? 1.85f : 1.25f;
+        float maxXZ = (patchDist < 18.0f) ? 2.40f : 1.25f;
+        if (fabsf(dy) <= maxY && (dx * dx + dz * dz) <= (maxXZ * maxXZ)) {
             return YES;
         }
     }
@@ -2262,7 +2349,7 @@ BOOL FFSceneReadFrame(const FFTargetProcessInfo *procInfo,
     // 4. Collect active Gloo Walls (IceWalls) for both Skeleton occlusion & Aimbot wall filtering
     FFIceWallOBB iceWalls[FF_MAX_ICEWALLS];
     int iceWallCount = 0;
-    if (settings && (settings->showSkeleton || settings->aimEnabled)) {
+    if (settings && (settings->showSkeleton || settings->aimEnabled || settings->silentAimEnabled)) {
         iceWallCount = FFCollectIceWalls(matchGame, off, iceWalls, FF_MAX_ICEWALLS);
     }
 
@@ -2279,7 +2366,8 @@ BOOL FFSceneReadFrame(const FFTargetProcessInfo *procInfo,
     double nowSec = FFNowSeconds();
     FFCrosshairPhysXHit curPhysXHit;
     FFResetWallOcclusionCachesIfNeeded(procInfo->pid, localPlayer);
-    if (FFIsUserPtr(localPlayer) && fwInv > 0.0f && settings && (settings->showSkeleton || settings->aimEnabled)) {
+    if (FFIsUserPtr(localPlayer) && fwInv > 0.0f && settings &&
+        (settings->showSkeleton || settings->aimEnabled || settings->silentAimEnabled)) {
         FFUpdatePhysXWallCaches(localPlayer, rayOrigin, camForward, off, nowSec, &curPhysXHit);
     } else {
         memset(&curPhysXHit, 0, sizeof(curPhysXHit));
@@ -2379,7 +2467,8 @@ BOOL FFSceneReadFrame(const FFTargetProcessInfo *procInfo,
         FFVec3 posePos[FFBoneCount] = {{0}};
         uint64_t poseNodePtrs[FFBoneCount] = {0};
         BOOL poseValid[FFBoneCount] = {NO};
-        BOOL needDictBones = (settings && (settings->showSkeleton || (settings->aimEnabled && settings->aimBone > 0)));
+        BOOL wantAimOrSilent = (settings && (settings->aimEnabled || settings->silentAimEnabled));
+        BOOL needDictBones = (settings && (settings->showSkeleton || (wantAimOrSilent && settings->aimBone > 0)));
         if (needDictBones) {
             FFGetPlayerBoneDictNodes(p, procInfo->pid, off, dictNodes);
             for (NSUInteger b = 0; b < FFBoneRoot; ++b) {
@@ -2416,10 +2505,15 @@ BOOL FFSceneReadFrame(const FFTargetProcessInfo *procInfo,
         // Renderer occlusion + IceWalls + live PhysX container/wall blocker detection
         BOOL rendererVisible = FFCheckRendererVisibleFromAvatarMgr(avatarMgr, off);
 
-        // Evaluate Aimbot candidate inside FOV circle (strictly nearest to crosshair, skipping occluded targets)
-        if (settings && settings->aimEnabled && rendererVisible && !(settings->aimIgnoreBots && isBot)) {
+        // Evaluate Aimbot / Silent Aim candidate inside FOV circle (strictly nearest to crosshair, skipping occluded targets)
+        if (settings && (settings->aimEnabled || settings->silentAimEnabled) &&
+            rendererVisible && !(settings->aimIgnoreBots && isBot)) {
             // Bias slightly (+0.055m) above `bone_Head` pivot to land dead-center inside `HeadCollider` sphere (not chest/neck)
-            FFVec3 aimPos = {headWorld.x, headWorld.y + 0.055f, headWorld.z};
+            FFVec3 baseHead = poseValid[FFBoneHead] ? posePos[FFBoneHead] : headWorld;
+            FFVec3 aimPos = {baseHead.x, baseHead.y + 0.055f, baseHead.z};
+            if (!hasRealHead && !poseValid[FFBoneHead] && poseValid[FFBoneNeck]) {
+                aimPos = (FFVec3){posePos[FFBoneNeck].x, posePos[FFBoneNeck].y + 0.14f, posePos[FFBoneNeck].z};
+            }
             if (aimBoneMode == 1) {
                 if (poseValid[FFBoneNeck]) {
                     aimPos = posePos[FFBoneNeck];
@@ -2510,8 +2604,9 @@ BOOL FFSceneReadFrame(const FFTargetProcessInfo *procInfo,
         pending[pendingCount++] = item;
     }
 
-    // 6. Shot-1 Zero-Ban Aimbot via GBLBPEIBBFE focus point (Main-thread LookRotation -> FLPPMHHLIAE)
-    if (settings && settings->aimEnabled && hasAimCandidate && FFIsUserPtr(localPlayer) && FFIsUserPtr(localWeapon)) {
+    // 6. Aimbot (GBLBPEIBBFE) & Silent Aim (write-only-while-firing Player + 0x68c)
+    if (settings && (settings->aimEnabled || settings->silentAimEnabled) &&
+        hasAimCandidate && FFIsUserPtr(localPlayer) && FFIsUserPtr(localWeapon)) {
         BOOL shouldAim = NO;
         switch (settings->aimTrigger) {
             case 0: shouldAim = YES; break;                     // Always
@@ -2519,11 +2614,18 @@ BOOL FFSceneReadFrame(const FFTargetProcessInfo *procInfo,
             case 2: shouldAim = isSighting; break;              // Scope only
             default: shouldAim = (isFiring || isSighting); break; // Fire + Scope (default)
         }
-        if (shouldAim) {
-            outScene->aimLocked = FFWriteAimFocusTarget(localPlayer, off, bestAimWorld);
+        BOOL locked = NO;
+        if (settings->aimEnabled && shouldAim) {
+            locked = FFWriteAimFocusTarget(localPlayer, off, bestAimWorld);
         } else {
             FFClearAimFocusTarget(localPlayer, off);
         }
+        if (settings->silentAimEnabled && isFiring) {
+            if (FFWriteSilentAimRotation(localPlayer, off, rayOrigin, bestAimWorld)) {
+                locked = YES;
+            }
+        }
+        outScene->aimLocked = locked;
     } else {
         FFClearAimFocusTarget(localPlayer, off);
     }
@@ -2862,6 +2964,20 @@ void FFSceneDumpRAM(const FFTargetProcessInfo *procInfo,
     emit([NSString stringWithFormat:@"[RAM-DUMP] m_Match=%#llx(%@) localP(+%#x)=%@",
           chosenMatch, FFReadObjClassName(chosenMatch, off), off->matchLocalPlayerOffset,
           FFSummarizeEntity(localP, off)]);
+
+    if (FFIsUserPtr(localP)) {
+        uint64_t wpn = FFGetActiveWeaponPtr(localP, off);
+        if (FFIsUserPtr(wpn)) {
+            emit([NSString stringWithFormat:
+                  @"[RAM-DUMP] Weapon=%#llx(%@) f338=(%.4f,%.4f,%.4f,%.4f) f43c=(%.4f,%.4f,%.4f) f45c=%.4f f464=(%.4f,%.4f,%.4f) f490=(%.4f,%.4f,%.4f,%.4f)",
+                  wpn, FFReadObjClassName(wpn, off),
+                  FFProcReadF32(wpn + 0x338), FFProcReadF32(wpn + 0x33c), FFProcReadF32(wpn + 0x340), FFProcReadF32(wpn + 0x344),
+                  FFProcReadF32(wpn + 0x43c), FFProcReadF32(wpn + 0x440), FFProcReadF32(wpn + 0x444),
+                  FFProcReadF32(wpn + 0x45c),
+                  FFProcReadF32(wpn + 0x464), FFProcReadF32(wpn + 0x468), FFProcReadF32(wpn + 0x46c),
+                  FFProcReadF32(wpn + 0x490), FFProcReadF32(wpn + 0x494), FFProcReadF32(wpn + 0x498), FFProcReadF32(wpn + 0x49c)]);
+        }
+    }
 
     static const struct { uint32_t off; const char *name; } kMatchFields[] = {
         {0x128, "DEPGPMJOCKH"},

@@ -17,6 +17,9 @@ typedef struct {
     bool wideCamEnabled;
     float wideCamFOV;
     bool aimEnabled;
+    bool silentAimEnabled;
+    bool noSpreadEnabled;
+    bool hideFromCapture;
     bool showAimFov;
     bool aimIgnoreBots;
     float aimFovRadius;

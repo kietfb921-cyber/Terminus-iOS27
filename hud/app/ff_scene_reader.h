@@ -18,6 +18,9 @@ typedef struct {
     BOOL wideCamEnabled;
     float wideCamFOV;     // 50.0 .. 115.0 (default 60.0)
     BOOL aimEnabled;      // memory aim lock
+    BOOL silentAimEnabled;// silent aim (redirect shot vector while firing without snapping camera)
+    BOOL noSpreadEnabled; // no spread / straight bullets
+    BOOL hideFromCapture; // hide ESP & FOV from screenshot, screen recording & screen share (default YES)
     BOOL showAimFov;      // draw centered FOV circle
     BOOL aimIgnoreBots;   // skip bot targets in aimbot (default NO)
     float aimFovRadius;   // screen points radius: 40.0 .. 260.0 (default 110.0)

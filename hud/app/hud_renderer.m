@@ -299,7 +299,9 @@ void HUDRendererRenderScene(HUDRenderTargetBuffer *buf,
     }
     buf->dirtyRectPt = CGRectZero;
 
-    if (!settings || (!settings->espEnabled && !settings->showAimFov) || !scene || !scene->inMatch) {
+    BOOL aimOrSilentActive = (settings && (settings->aimEnabled || settings->silentAimEnabled));
+    BOOL drawFovCircle = (aimOrSilentActive && settings->showAimFov);
+    if (!settings || (!settings->espEnabled && !drawFovCircle) || !scene || !scene->inMatch) {
         buf->prevDirtyRectPt = CGRectZero;
         return;
     }
@@ -328,8 +330,8 @@ void HUDRendererRenderScene(HUDRenderTargetBuffer *buf,
     CGPoint topCenter = CGPointMake(logicalW * 0.5, 0.0);
     BOOL drewAny = NO;
 
-    // Centered Aim FOV Circle (crisp Retina ring; highlights crimson-amber while locked)
-    if (settings->showAimFov) {
+    // Centered Aim FOV Circle (only rendered in-match when Aimbot or Silent Aim is enabled)
+    if (drawFovCircle) {
         CGFloat radius = fmax(40.0, fmin(260.0, (CGFloat)settings->aimFovRadius));
         CGRect fovRect = CGRectMake(logicalW * 0.5 - radius, logicalH * 0.5 - radius, radius * 2.0, radius * 2.0);
         CGContextSetRGBStrokeColor(ctx, 0.0, 0.0, 0.0, 1.0);
