@@ -21,6 +21,8 @@ struct AstraSettingsSignature: Equatable {
     var wideCamFOV: Double
     var aimEnabled: Bool
     var silentAimEnabled: Bool
+    var speedFireEnabled: Bool
+    var noRecoilEnabled: Bool
     var noSpreadEnabled: Bool
     var hideFromCapture: Bool
     var showAimFov: Bool
@@ -60,6 +62,8 @@ final class AstraHUDModel: ObservableObject {
     @Published var wideCamFOV: Double = 60.0
     @Published var aimEnabled: Bool = false
     @Published var silentAimEnabled: Bool = false
+    @Published var speedFireEnabled: Bool = false
+    @Published var noRecoilEnabled: Bool = false
     @Published var noSpreadEnabled: Bool = false
     @Published var hideFromCapture: Bool = true
     @Published var showAimFov: Bool = true
@@ -83,8 +87,10 @@ final class AstraHUDModel: ObservableObject {
         static let espMaxDistance  = "AstraHUD.espMaxDistance"
         static let wideCamEnabled  = "AstraHUD.wideCamEnabled"
         static let wideCamFOV      = "AstraHUD.wideCamFOV"
-        static let aimEnabled      = "AstraHUD.aimEnabled"
+        static let aimEnabled       = "AstraHUD.aimEnabled"
         static let silentAimEnabled = "AstraHUD.silentAimEnabled"
+        static let speedFireEnabled = "AstraHUD.speedFireEnabled"
+        static let noRecoilEnabled  = "AstraHUD.noRecoilEnabled"
         static let noSpreadEnabled  = "AstraHUD.noSpreadEnabled"
         static let hideFromCapture  = "AstraHUD.hideFromCapture"
         static let showAimFov      = "AstraHUD.showAimFov"
@@ -132,10 +138,12 @@ final class AstraHUDModel: ObservableObject {
         espMaxDistance  = Self.loadDouble(DefaultsKey.espMaxDistance, defaultVal: 300.0, minVal: 50.0, maxVal: 500.0)
         wideCamEnabled  = Self.loadBool(DefaultsKey.wideCamEnabled, defaultVal: false)
         wideCamFOV      = Self.loadDouble(DefaultsKey.wideCamFOV, defaultVal: 60.0, minVal: 50.0, maxVal: 115.0)
-        aimEnabled      = Self.loadBool(DefaultsKey.aimEnabled, defaultVal: false)
+        aimEnabled       = Self.loadBool(DefaultsKey.aimEnabled, defaultVal: false)
         silentAimEnabled = Self.loadBool(DefaultsKey.silentAimEnabled, defaultVal: false)
-        noSpreadEnabled = Self.loadBool(DefaultsKey.noSpreadEnabled, defaultVal: false)
-        hideFromCapture = Self.loadBool(DefaultsKey.hideFromCapture, defaultVal: true)
+        speedFireEnabled = Self.loadBool(DefaultsKey.speedFireEnabled, defaultVal: false)
+        noRecoilEnabled  = Self.loadBool(DefaultsKey.noRecoilEnabled, defaultVal: false)
+        noSpreadEnabled  = Self.loadBool(DefaultsKey.noSpreadEnabled, defaultVal: false)
+        hideFromCapture  = Self.loadBool(DefaultsKey.hideFromCapture, defaultVal: true)
         showAimFov      = Self.loadBool(DefaultsKey.showAimFov, defaultVal: true)
         aimIgnoreBots   = Self.loadBool(DefaultsKey.aimIgnoreBots, defaultVal: false)
         aimFovRadius    = Self.loadDouble(DefaultsKey.aimFovRadius, defaultVal: 110.0, minVal: 40.0, maxVal: 260.0)
@@ -159,6 +167,8 @@ final class AstraHUDModel: ObservableObject {
         ud.set(wideCamFOV, forKey: DefaultsKey.wideCamFOV)
         ud.set(aimEnabled, forKey: DefaultsKey.aimEnabled)
         ud.set(silentAimEnabled, forKey: DefaultsKey.silentAimEnabled)
+        ud.set(speedFireEnabled, forKey: DefaultsKey.speedFireEnabled)
+        ud.set(noRecoilEnabled, forKey: DefaultsKey.noRecoilEnabled)
         ud.set(noSpreadEnabled, forKey: DefaultsKey.noSpreadEnabled)
         ud.set(hideFromCapture, forKey: DefaultsKey.hideFromCapture)
         ud.set(showAimFov, forKey: DefaultsKey.showAimFov)
@@ -184,6 +194,8 @@ final class AstraHUDModel: ObservableObject {
             wideCamFOV: wideCamFOV,
             aimEnabled: aimEnabled,
             silentAimEnabled: silentAimEnabled,
+            speedFireEnabled: speedFireEnabled,
+            noRecoilEnabled: noRecoilEnabled,
             noSpreadEnabled: noSpreadEnabled,
             hideFromCapture: hideFromCapture,
             showAimFov: showAimFov,
@@ -217,6 +229,8 @@ final class AstraHUDModel: ObservableObject {
             wideCamFOV: Float(wideCamFOV),
             aimEnabled: aimEnabled,
             silentAimEnabled: silentAimEnabled,
+            speedFireEnabled: speedFireEnabled,
+            noRecoilEnabled: noRecoilEnabled,
             noSpreadEnabled: noSpreadEnabled,
             hideFromCapture: hideFromCapture,
             showAimFov: showAimFov,
@@ -262,6 +276,8 @@ final class AstraHUDModel: ObservableObject {
                 self.wideCamFOV = Double(updated.wideCamFOV)
                 self.aimEnabled = updated.aimEnabled
                 self.silentAimEnabled = updated.silentAimEnabled
+                self.speedFireEnabled = updated.speedFireEnabled
+                self.noRecoilEnabled = updated.noRecoilEnabled
                 self.noSpreadEnabled = updated.noSpreadEnabled
                 self.hideFromCapture = updated.hideFromCapture
                 self.showAimFov = updated.showAimFov
@@ -821,9 +837,11 @@ struct AstraSettingsSheet: View {
 
     private var aimbotSection: some View {
         VStack(alignment: .leading, spacing: 12) {
-            sectionTitle("AIMBOT (KHÓA TÂM RAM)", icon: "scope", color: Color(red: 1.0, green: 0.35, blue: 0.42))
+            sectionTitle("AIMBOT & VŨ KHÍ (RAM AN TOÀN)", icon: "scope", color: Color(red: 1.0, green: 0.35, blue: 0.42))
             toggleRow("Bật Aimbot", isOn: $model.aimEnabled)
-            toggleRow("Bật Silent Aim", isOn: $model.silentAimEnabled)
+            toggleRow("Bật Silent Aim (Khóa Khi Bắn)", isOn: $model.silentAimEnabled)
+            toggleRow("Tốc Độ Bắn (Speed Fire)", isOn: $model.speedFireEnabled)
+            toggleRow("Không Giật (No Recoil)", isOn: $model.noRecoilEnabled)
             toggleRow("Đạn Thẳng (No Spread)", isOn: $model.noSpreadEnabled)
             toggleRow("Hiện Vòng FOV", isOn: $model.showAimFov)
             toggleRow("Bỏ Qua Bot", isOn: $model.aimIgnoreBots)

@@ -745,6 +745,13 @@ BOOL FFProcMemWriteForTarget(const FFTargetProcessInfo *target, uint64_t userVA,
         size_t pageLeft = (size_t)(kFFPageSize - (cursor & kFFPageMask));
         size_t chunk = remaining < pageLeft ? remaining : pageLeft;
         if (krw_kwritebuf(kva, src, chunk) != KRWStatusOK) {
+            uint64_t userPage = cursor & ~kFFPageMask;
+            uint32_t slotIdx = (uint32_t)(((userPage >> 14) ^ (uint64_t)target->pid) & (FF_TLB_SIZE - 1));
+            pthread_mutex_lock(&gFFMemLock);
+            if (gMem.tlb[slotIdx].pid == target->pid && gMem.tlb[slotIdx].userPage == userPage) {
+                gMem.tlb[slotIdx].gen = 0;
+            }
+            pthread_mutex_unlock(&gFFMemLock);
             return NO;
         }
         cursor += chunk;
@@ -770,24 +777,41 @@ BOOL FFProcMemWriteNoReadbackForTarget(const FFTargetProcessInfo *target, uint64
         size_t pageLeft = (size_t)(kFFPageSize - (cursor & kFFPageMask));
         size_t chunk = remaining < pageLeft ? remaining : pageLeft;
         size_t pos = 0;
+        uint64_t userPage = cursor & ~kFFPageMask;
+        uint32_t slotIdx = (uint32_t)(((userPage >> 14) ^ (uint64_t)target->pid) & (FF_TLB_SIZE - 1));
         if ((kva & 7ULL) != 0) {
             size_t head = (size_t)(8ULL - (kva & 7ULL));
             if (head > chunk) head = chunk;
-            if (krw_kwritebuf(kva, src, head) != KRWStatusOK) return NO;
+            if (krw_kwritebuf(kva, src, head) != KRWStatusOK) {
+                pthread_mutex_lock(&gFFMemLock);
+                if (gMem.tlb[slotIdx].pid == target->pid && gMem.tlb[slotIdx].userPage == userPage) gMem.tlb[slotIdx].gen = 0;
+                pthread_mutex_unlock(&gFFMemLock);
+                return NO;
+            }
             pos += head;
         }
         while (pos + 8 <= chunk) {
             uint64_t word = 0;
             memcpy(&word, src + pos, 8);
             if (krw_kwrite64_exact_noreadback(kva + pos, word) != KRWStatusOK) {
-                if (krw_kwritebuf(kva + pos, src + pos, chunk - pos) != KRWStatusOK) return NO;
+                if (krw_kwritebuf(kva + pos, src + pos, chunk - pos) != KRWStatusOK) {
+                    pthread_mutex_lock(&gFFMemLock);
+                    if (gMem.tlb[slotIdx].pid == target->pid && gMem.tlb[slotIdx].userPage == userPage) gMem.tlb[slotIdx].gen = 0;
+                    pthread_mutex_unlock(&gFFMemLock);
+                    return NO;
+                }
                 pos = chunk;
                 break;
             }
             pos += 8;
         }
         if (pos < chunk) {
-            if (krw_kwritebuf(kva + pos, src + pos, chunk - pos) != KRWStatusOK) return NO;
+            if (krw_kwritebuf(kva + pos, src + pos, chunk - pos) != KRWStatusOK) {
+                pthread_mutex_lock(&gFFMemLock);
+                if (gMem.tlb[slotIdx].pid == target->pid && gMem.tlb[slotIdx].userPage == userPage) gMem.tlb[slotIdx].gen = 0;
+                pthread_mutex_unlock(&gFFMemLock);
+                return NO;
+            }
         }
         cursor += chunk;
         src += chunk;

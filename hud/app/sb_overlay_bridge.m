@@ -86,6 +86,12 @@ enum {
     kSBCtrlScratchAckNum   = 0x4F8, // NSNumber * (consumer scratch)
     kSBCtrlIsEqualU64      = 0x500, // uint64_t (consumer 1-byte BOOL zero-extended to 8B)
     kSBCtrlChosenOps       = 0x508, // NSArray * (consumer scratch)
+    kSBCtrlHidePubSeq      = 0x510, // uint64_t (capture-hide toggle seq)
+    kSBCtrlHideAckSeq      = 0x518, // uint64_t (capture-hide ack seq)
+    kSBCtrlScratchHidePub  = 0x520, // NSNumber *
+    kSBCtrlScratchHideAck  = 0x528, // NSNumber *
+    kSBCtrlHideIsEqualU64  = 0x530, // uint64_t
+    kSBCtrlChosenHideOps   = 0x538, // NSArray *
     kSBCtrlBumpBase        = 0x580, // bump allocations inside SpringBoard
 };
 
@@ -100,6 +106,7 @@ static struct {
     uint64_t frameBytesVA[2];
     int writeSlot;
     uint64_t pubSeq;
+    uint64_t hidePubSeq;
 
     uint64_t overlayWinVA;
     uint64_t overlayIVVA;
@@ -757,9 +764,9 @@ static BOOL SBRunSetupInSpringBoard(const RCSpringBoardSessionOps *ops,
     SB_CHECK(SBSetLayerBoundsAndPos(ops, overlayIV, cfNumberCreateFn, keepAlive, numCache, portW * 0.5, portH * 0.5, portW, portH, error));
 
     // Native iOS secure-capture container (UITextField.secureTextEntry = YES)
-    // Hides ESP & FOV overlay from screenshots, screen recording, and screen sharing while visible on-screen.
-    uint64_t secField = 0, secContainer = overlayWin;
-    BOOL initHideCapture = ioSettings ? ioSettings->hideFromCapture : YES;
+    // Always created with secureTextEntry=YES first so UIKit spawns the canvas subview, then synced.
+    uint64_t secField = 0, secCanvas = 0, secContainer = overlayWin;
+    BOOL initHideCapture = initialSettings.hideFromCapture;
     if (tfCls) {
         if (ops->sendMsg(ops->ctx, tfCls, "new", 0, 0, 0, 0, 0, &secField, error) && secField) {
             SB_CHECK(SBKeep(ops, keepAlive, secField, error));
@@ -767,19 +774,25 @@ static BOOL SBRunSetupInSpringBoard(const RCSpringBoardSessionOps *ops,
             ops->sendMsg(ops->ctx, secField, "setUserInteractionEnabled:", 1, 0, 0, 0, 0, NULL, error);
             ops->sendMsg(ops->ctx, secField, "setEnabled:", 1, 0, 0, 0, 0, NULL, error);
             ops->sendMsg(ops->ctx, secField, "setClipsToBounds:", 1, 0, 0, 0, 0, NULL, error);
-            ops->sendMsg(ops->ctx, secField, "setSecureTextEntry:", 1, initHideCapture ? 1 : 0, 0, 0, 0, NULL, error);
+            ops->sendMsg(ops->ctx, secField, "setAutoresizingMask:", 1, 18, 0, 0, 0, NULL, error); // FlexibleWidth | FlexibleHeight
+            ops->sendMsg(ops->ctx, secField, "setContentVerticalAlignment:", 1, 3, 0, 0, 0, NULL, error); // Fill
+            ops->sendMsg(ops->ctx, secField, "setSecureTextEntry:", 1, 1, 0, 0, 0, NULL, error);
             SBSetLayerBoundsAndPos(ops, secField, cfNumberCreateFn, keepAlive, numCache, portW * 0.5, portH * 0.5, portW, portH, NULL);
             ops->sendMsg(ops->ctx, overlayWin, "addSubview:", 1, secField, 0, 0, 0, NULL, error);
             ops->sendMsg(ops->ctx, secField, "layoutIfNeeded", 0, 0, 0, 0, 0, NULL, error);
-            uint64_t subviews = 0, secCanvas = 0;
+            uint64_t subviews = 0;
             ops->sendMsg(ops->ctx, secField, "subviews", 0, 0, 0, 0, 0, &subviews, error);
             if (subviews) ops->sendMsg(ops->ctx, subviews, "firstObject", 0, 0, 0, 0, 0, &secCanvas, error);
             if (secCanvas) {
                 SB_CHECK(SBKeep(ops, keepAlive, secCanvas, error));
                 ops->sendMsg(ops->ctx, secCanvas, "setUserInteractionEnabled:", 1, 0, 0, 0, 0, NULL, error);
                 ops->sendMsg(ops->ctx, secCanvas, "setClipsToBounds:", 1, 0, 0, 0, 0, NULL, error);
+                ops->sendMsg(ops->ctx, secCanvas, "setAutoresizingMask:", 1, 18, 0, 0, 0, NULL, error);
                 SBSetLayerBoundsAndPos(ops, secCanvas, cfNumberCreateFn, keepAlive, numCache, portW * 0.5, portH * 0.5, portW, portH, NULL);
                 secContainer = secCanvas;
+            }
+            if (!initHideCapture) {
+                ops->sendMsg(ops->ctx, secField, "setSecureTextEntry:", 1, 0, 0, 0, 0, NULL, error);
             }
         }
     }
@@ -817,7 +830,25 @@ static BOOL SBRunSetupInSpringBoard(const RCSpringBoardSessionOps *ops,
     gSB.testBannerVA = testBanner;
     gSB.hideCapture = initHideCapture;
 
-    if (allowsHitSel) {
+        if (secField) {
+            uint64_t sfLayer = 0;
+            hasAllows = 0;
+            if (ops->sendMsg(ops->ctx, secField, "layer", 0, 0, 0, 0, 0, &sfLayer, error) && sfLayer) {
+                if (ops->sendMsg(ops->ctx, sfLayer, "respondsToSelector:", 1, allowsHitSel, 0, 0, 0, &hasAllows, error) && (hasAllows & 0xff)) {
+                    ops->sendMsg(ops->ctx, sfLayer, "setAllowsHitTesting:", 1, 0, 0, 0, 0, NULL, error);
+                }
+            }
+        }
+        if (secCanvas) {
+            uint64_t scLayer = 0;
+            hasAllows = 0;
+            if (ops->sendMsg(ops->ctx, secCanvas, "layer", 0, 0, 0, 0, 0, &scLayer, error) && scLayer) {
+                if (ops->sendMsg(ops->ctx, scLayer, "respondsToSelector:", 1, allowsHitSel, 0, 0, 0, &hasAllows, error) && (hasAllows & 0xff)) {
+                    ops->sendMsg(ops->ctx, scLayer, "setAllowsHitTesting:", 1, 0, 0, 0, 0, NULL, error);
+                }
+            }
+        }
+        if (allowsHitSel) {
         uint64_t ovWinLayer = 0, ovIVLayer = 0, ovTestLayer = 0, hasAllows = 0;
         if (ops->sendMsg(ops->ctx, overlayWin, "layer", 0, 0, 0, 0, 0, &ovWinLayer, error) && ovWinLayer) {
             if (ops->sendMsg(ops->ctx, ovWinLayer, "respondsToSelector:", 1, allowsHitSel, 0, 0, 0, &hasAllows, error) && (hasAllows & 0xff)) {
@@ -860,8 +891,12 @@ static BOOL SBRunSetupInSpringBoard(const RCSpringBoardSessionOps *ops,
     SB_CHECK(FFProcMemWriteForTarget(&gSB.target, gSB.ctrlVA + kSBCtrlIconHidden, &bTrue, 1));
     SB_CHECK(FFProcMemWriteForTarget(&gSB.target, gSB.ctrlVA + kSBCtrlOverlayHidden, &bFalse, 1));
     uint8_t bHideCap = initHideCapture ? 1 : 0;
+    gSB.hidePubSeq = 0;
+    uint64_t zeroSeq = 0;
     SB_CHECK(FFProcMemWriteForTarget(&gSB.target, gSB.ctrlVA + kSBCtrlTestHidden, &bTrue, 1));
     SB_CHECK(FFProcMemWriteForTarget(&gSB.target, gSB.ctrlVA + kSBCtrlHideCapture, &bHideCap, 1));
+    SB_CHECK(FFProcMemWriteForTarget(&gSB.target, gSB.ctrlVA + kSBCtrlHidePubSeq, &zeroSeq, 8));
+    SB_CHECK(FFProcMemWriteForTarget(&gSB.target, gSB.ctrlVA + kSBCtrlHideAckSeq, &zeroSeq, 8));
 
     // 6. Sequence-gated VSync display-link pipeline (`branchTable = @[frameOps, noopOps]`)
     uint64_t zeroNum = 0, frameOps = 0, noopOps = 0, branchTable = 0;
@@ -936,8 +971,53 @@ static BOOL SBRunSetupInSpringBoard(const RCSpringBoardSessionOps *ops,
     SB_CHECK(SBAppendSlotArgSetter(ops, invCls, frameOps, keepAlive, overlayIV, "setImage:", gSB.ctrlVA + kSBCtrlScratchImgPtr, 2, error));
     SB_CHECK(SBAppendSlotArgSetter(ops, invCls, frameOps, keepAlive, overlayWin, "setHidden:", gSB.ctrlVA + kSBCtrlOverlayHidden, 2, error));
     SB_CHECK(SBAppendSlotArgSetter(ops, invCls, frameOps, keepAlive, testBanner, "setHidden:", gSB.ctrlVA + kSBCtrlTestHidden, 2, error));
+
+    // Separate sequence-gated branch for capture-hiding toggle so UITextField.setSecureTextEntry:
+    // is NEVER invoked on 60Hz PNG frames (avoids UITextField layoutSubviews churn).
     if (secField) {
-        SB_CHECK(SBAppendSlotArgSetter(ops, invCls, frameOps, keepAlive, secField, "setSecureTextEntry:", gSB.ctrlVA + kSBCtrlHideCapture, 2, error));
+        uint64_t hideCapOps = 0, hideBranchTable = 0;
+        SB_CHECK(ops->sendMsg(ops->ctx, marrCls, "new", 0, 0, 0, 0, 0, &hideCapOps, error) && hideCapOps);
+        SB_CHECK(ops->sendMsg(ops->ctx, marrCls, "new", 0, 0, 0, 0, 0, &hideBranchTable, error) && hideBranchTable);
+        SB_CHECK(SBKeep(ops, keepAlive, hideCapOps, error));
+        SB_CHECK(SBKeep(ops, keepAlive, hideBranchTable, error));
+        SB_CHECK(ops->sendMsg(ops->ctx, hideBranchTable, "addObject:", 1, hideCapOps, 0, 0, 0, NULL, error));
+        SB_CHECK(ops->sendMsg(ops->ctx, hideBranchTable, "addObject:", 1, noopOps, 0, 0, 0, NULL, error));
+
+        SB_CHECK(SBAppendDynamicCallRet(ops, invCls, hideCapOps, keepAlive,
+                                        zeroNum, gSB.ctrlVA + kSBCtrlScratchHidePub,
+                                        "unsignedLongLongValue", 0, gSB.ctrlVA + kSBCtrlHideAckSeq, error));
+        SB_CHECK(SBAppendSlotArgSetter(ops, invCls, hideCapOps, keepAlive, secField,
+                                       "setSecureTextEntry:", gSB.ctrlVA + kSBCtrlHideCapture, 2, error));
+
+        SB_CHECK(SBAppendDynamicCallRet(ops, invCls, tickOps, keepAlive,
+                                        numCls, 0,
+                                        "numberWithUnsignedLongLong:",
+                                        gSB.ctrlVA + kSBCtrlHidePubSeq,
+                                        gSB.ctrlVA + kSBCtrlScratchHidePub, error));
+        SB_CHECK(SBAppendDynamicCallRet(ops, invCls, tickOps, keepAlive,
+                                        numCls, 0,
+                                        "numberWithUnsignedLongLong:",
+                                        gSB.ctrlVA + kSBCtrlHideAckSeq,
+                                        gSB.ctrlVA + kSBCtrlScratchHideAck, error));
+        SB_CHECK(SBAppendDynamicCallRet(ops, invCls, tickOps, keepAlive,
+                                        zeroNum, gSB.ctrlVA + kSBCtrlScratchHidePub,
+                                        "isEqualToNumber:",
+                                        gSB.ctrlVA + kSBCtrlScratchHideAck,
+                                        gSB.ctrlVA + kSBCtrlHideIsEqualU64, error));
+        SB_CHECK(SBAppendDynamicCallRet(ops, invCls, tickOps, keepAlive,
+                                        hideBranchTable, 0,
+                                        "objectAtIndex:",
+                                        gSB.ctrlVA + kSBCtrlHideIsEqualU64,
+                                        gSB.ctrlVA + kSBCtrlChosenHideOps, error));
+
+        uint64_t invRunHideOps = SBCreateInv(ops, invCls, hideCapOps, "makeObjectsPerformSelector:", keepAlive, error);
+        uint64_t hideSelBoxVA = SBBumpAlloc(8);
+        uint64_t hideInvokeSel = ops->sel(ops->ctx, "invoke");
+        SB_CHECK(invRunHideOps && hideSelBoxVA && hideInvokeSel);
+        SB_CHECK(FFProcMemWriteForTarget(&gSB.target, hideSelBoxVA, &hideInvokeSel, sizeof(hideInvokeSel)));
+        SB_CHECK(ops->sendMsg(ops->ctx, invRunHideOps, "setArgument:atIndex:", 2, hideSelBoxVA, 2, 0, 0, NULL, error));
+        SB_CHECK(SBAppendSlotArgSetter(ops, invCls, tickOps, keepAlive, invRunHideOps, "setTarget:", gSB.ctrlVA + kSBCtrlChosenHideOps, 2, error));
+        SB_CHECK(ops->sendMsg(ops->ctx, tickOps, "addObject:", 1, invRunHideOps, 0, 0, 0, NULL, error));
     }
 
     // 6b. `tickOps`: sequence compare (`pubSeq == ackSeq` -> `noopOps` : `frameOps`) + orientation readback
@@ -1299,7 +1379,9 @@ void SBOverlayPollAndSync(FFHUDSettings *ioSettings,
         gSB.hideCapture = wantHideCap;
         uint8_t bHideCap = wantHideCap ? 1 : 0;
         FFProcMemWriteNoReadbackForTarget(&gSB.target, gSB.ctrlVA + kSBCtrlHideCapture, &bHideCap, 1);
-        _SBOverlayPublishSeqLocked();
+        uint64_t nextHideSeq = ++gSB.hidePubSeq;
+        if (nextHideSeq == 0) nextHideSeq = ++gSB.hidePubSeq;
+        FFProcMemWriteNoReadbackForTarget(&gSB.target, gSB.ctrlVA + kSBCtrlHidePubSeq, &nextHideSeq, sizeof(nextHideSeq));
         pthread_mutex_unlock(&gSBPushLock);
     }
     CGSize logicalSz = (effOri == 3 || effOri == 4)

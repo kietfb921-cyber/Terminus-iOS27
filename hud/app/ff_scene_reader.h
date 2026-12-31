@@ -17,8 +17,10 @@ typedef struct {
     float espMaxDistance; // 50.0 .. 500.0 meters (default 300.0)
     BOOL wideCamEnabled;
     float wideCamFOV;     // 50.0 .. 115.0 (default 60.0)
-    BOOL aimEnabled;      // memory aim lock
-    BOOL silentAimEnabled;// silent aim (redirect shot vector while firing without snapping camera)
+    BOOL aimEnabled;      // memory aim lock (safe GBLBPEIBBFE)
+    BOOL silentAimEnabled;// fire-only safe snap via GBLBPEIBBFE (zero-ban)
+    BOOL speedFireEnabled;// weapon fire rate / interval scale
+    BOOL noRecoilEnabled; // camera spring recoil suppression
     BOOL noSpreadEnabled; // no spread / straight bullets
     BOOL hideFromCapture; // hide ESP & FOV from screenshot, screen recording & screen share (default YES)
     BOOL showAimFov;      // draw centered FOV circle

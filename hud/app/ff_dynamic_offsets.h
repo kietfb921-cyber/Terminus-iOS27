@@ -90,6 +90,12 @@ typedef struct {
     uint32_t priDataPoolDatasOffset;            // +0x10
     uint32_t priDataValueOffset;                // +0x18
     uint32_t playerAttributesOffset;            // +0x7e8
+    uint32_t playerAimAssistOffset;             // +0x6b8 (OJEPLDGCFEF)
+    uint32_t camBaseSpringRecoilOffset;         // +0x48 (NNBIBGIFEJP on CameraControllerBase)
+    uint32_t camBaseShakeCtrlOffset;            // +0x50 (OJONAJONOAI on CameraControllerBase)
+    uint32_t attrFireIntervalScaleOffset;       // PlayerAttributes.get_FireIntervalScale
+    uint32_t attrFireIntervalScaleTwoOffset;    // PlayerAttributes.get_FireIntervalScaleTwo
+    uint32_t attrScatterRateOffset;             // PlayerAttributes.GetScatterRate
     uint32_t attackableIsDeadOffset;            // +0x7c
     uint32_t playerIsReallyDeadOffset;          // +0xb04
     uint32_t playerNickNameOffset;              // +0x508

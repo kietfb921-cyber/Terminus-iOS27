@@ -65,6 +65,9 @@ void FFPopulateBaselineOffsets(FFGameOffsets *o) {
     o->priDataPoolDatasOffset = 0x10;
     o->priDataValueOffset = 0x18;
     o->playerAttributesOffset = 0x7e8;
+    o->playerAimAssistOffset = 0x6b8;
+    o->camBaseSpringRecoilOffset = 0x48;
+    o->camBaseShakeCtrlOffset = 0x50;
     o->attackableIsDeadOffset = 0x7c;
     o->playerIsReallyDeadOffset = 0xb04;
     o->playerNickNameOffset = 0x508;
@@ -372,6 +375,31 @@ static BOOL FFDecodeBL(uint64_t pc, uint32_t insn, uint64_t *outTarget) {
     if (imm26 & (1LL << 25)) imm26 -= (1LL << 26);
     if (outTarget) *outTarget = pc + (uint64_t)(imm26 * 4LL);
     return YES;
+}
+
+static uint32_t FFExtractFloatGetterFieldOffset(uint64_t fnAddr) {
+    if (!fnAddr) return 0;
+    uint32_t insns[128] = {0};
+    if (!FFProcMemRead(fnAddr, insns, sizeof(insns))) {
+        if (!FFProcMemRead(fnAddr, insns, 64 * sizeof(uint32_t))) return 0;
+    }
+    for (int i = 0; i < 6; ++i) {
+        uint32_t ins = insns[i];
+        // ldr s0, [x0, #imm]
+        if ((ins & 0xffc00000U) == 0xbd400000U && ((ins >> 5) & 0x1f) == 0 && (ins & 0x1f) == 0) {
+            uint32_t off = ((ins >> 10) & 0xfffU) * 4U;
+            if (off >= 0x10 && off < 0x4000) return off;
+        }
+    }
+    for (int i = 14; i < 128; ++i) {
+        uint32_t ins = insns[i];
+        // ldr sN, [x19, #imm]
+        if ((ins & 0xffc00000U) == 0xbd400000U && ((ins >> 5) & 0x1f) == 19) {
+            uint32_t off = ((ins >> 10) & 0xfffU) * 4U;
+            if (off >= 0x10 && off < 0x4000) return off;
+        }
+    }
+    return 0;
 }
 
 /// Scans a Getter RVA for `ldr xN, [x19/x0, #imm]` or `ldrb wN, [x19/x0, #imm]` after any IFix prologue.
@@ -838,7 +866,7 @@ static NSString *FFCachePathForUUID(const uint8_t uuid[16]) {
     NSMutableString *hex = [NSMutableString stringWithCapacity:32];
     for (int i = 0; i < 16; ++i) [hex appendFormat:@"%02x", uuid[i]];
     NSString *docs = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents"];
-    return [docs stringByAppendingPathComponent:[NSString stringWithFormat:@"ff_offsets_v12_%@.plist", hex]];
+    return [docs stringByAppendingPathComponent:[NSString stringWithFormat:@"ff_offsets_v13_%@.plist", hex]];
 }
 
 static BOOL FFLoadCachedOffsets(const uint8_t uuid[16], FFGameOffsets *outOffsets) {
@@ -1561,6 +1589,25 @@ BOOL FFResolveDynamicOffsets(const FFTargetProcessInfo *procInfo,
             uint64_t cachedTfFn = FFFindACMethodAddr(&ctx, mr.ufBase, camBaseTid, "get_CachedCameraTransfrom", 0);
             uint32_t cachedTfOff = FFExtractGetterFieldOffset(cachedTfFn, NO, YES);
             if (cachedTfOff) outOffsets->camControllerCachedTransformOffset = cachedTfOff;
+            uint32_t camBaseU[24] = {0};
+            if (FFProcMemRead(ctx.metaBase + ctx.tdOff + (uint64_t)camBaseTid * ctx.tdStride, camBaseU, ctx.tdStride)) {
+                uint32_t cbfStart = camBaseU[8], cbfCnt = camBaseU[17] & 0xffffU;
+                uint64_t cbfoArr = FFProcReadU64(ctx.fieldOffsetsTable + (uint64_t)camBaseTid * 8ULL);
+                if (cbfoArr && cbfStart != 0xffffffffU) {
+                    uint32_t nnbTid = FFFindTypeDef(&ctx, "COW.GamePlay", "NNBIBGIFEJP");
+                    uint32_t ojoTid = FFFindTypeDef(&ctx, "COW.GamePlay", "OJONAJONOAI");
+                    for (uint32_t k = 0; k < cbfCnt; ++k) {
+                        uint32_t f[3] = {0};
+                        if (!FFProcMemRead(ctx.metaBase + ctx.fOff + (uint64_t)(cbfStart + k) * 12ULL, f, 12)) break;
+                        uint32_t foff = FFProcReadU32(cbfoArr + (uint64_t)k * 4ULL);
+                        uint32_t tt = 0, subTid = UINT32_MAX;
+                        if (FFReadIl2CppTypeInfo(&ctx, f[1], &tt, &subTid) && tt == 18 && foff >= 0x20 && foff <= 0x100) {
+                            if (nnbTid != UINT32_MAX && subTid == nnbTid) outOffsets->camBaseSpringRecoilOffset = foff;
+                            if (ojoTid != UINT32_MAX && subTid == ojoTid) outOffsets->camBaseShakeCtrlOffset = foff;
+                        }
+                    }
+                }
+            }
         }
         if (uchTid != UINT32_MAX) {
             uint32_t fRaw = FFFindFieldOffsetInType(&ctx, uchTid, "m_RawDataCache", NULL);
@@ -1683,6 +1730,30 @@ BOOL FFResolveDynamicOffsets(const FFTargetProcessInfo *procInfo,
             uint64_t fcamFn = FFFindACMethodAddr(&ctx, mr.ufBase, playerTid, "get_MyFollowCamera", 0);
             uint32_t fcamOff = FFExtractGetterFieldOffset(fcamFn, NO, YES);
             if (fcamOff) outOffsets->playerFollowCamOffset = fcamOff;
+
+            uint64_t attrFn = FFFindACMethodAddr(&ctx, mr.ufBase, playerTid, "get_Attributes", 0);
+            uint32_t attrOff = FFExtractGetterFieldOffset(attrFn, NO, YES);
+            if (attrOff >= 0x100 && attrOff < 0x3800) outOffsets->playerAttributesOffset = attrOff;
+
+            uint32_t fAimAssist = FFFindFieldOffsetInType(&ctx, playerTid, "m_AimAssist", NULL);
+            if (fAimAssist != UINT32_MAX && fAimAssist >= 0x100 && fAimAssist < 0x3800) {
+                outOffsets->playerAimAssistOffset = fAimAssist;
+            }
+
+            uint32_t attrTid = FFFindTypeDef(&ctx, "COW.GamePlay", "PlayerAttributes");
+            if (attrTid != UINT32_MAX) {
+                uint64_t fi1Fn = FFFindACMethodAddr(&ctx, mr.ufBase, attrTid, "get_FireIntervalScale", 0);
+                uint32_t fi1Off = FFExtractFloatGetterFieldOffset(fi1Fn);
+                if (fi1Off) outOffsets->attrFireIntervalScaleOffset = fi1Off;
+
+                uint64_t fi2Fn = FFFindACMethodAddr(&ctx, mr.ufBase, attrTid, "get_FireIntervalScaleTwo", 0);
+                uint32_t fi2Off = FFExtractFloatGetterFieldOffset(fi2Fn);
+                if (fi2Off) outOffsets->attrFireIntervalScaleTwoOffset = fi2Off;
+
+                uint64_t scFn = FFFindACMethodAddr(&ctx, mr.ufBase, attrTid, "GetScatterRate", 0);
+                uint32_t scOff = FFExtractFloatGetterFieldOffset(scFn);
+                if (scOff) outOffsets->attrScatterRateOffset = scOff;
+            }
 
             struct { FFBoneSlot slot; const char *getter; } boneMap[] = {
                 {FFBoneHead, "get_HeadBoneTransform"},

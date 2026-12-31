@@ -123,6 +123,8 @@ static FFHUDSettings AstraToFFSettings(AstraHUDConfig c) {
         .wideCamFOV = c.wideCamFOV,
         .aimEnabled = (BOOL)c.aimEnabled,
         .silentAimEnabled = (BOOL)c.silentAimEnabled,
+        .speedFireEnabled = (BOOL)c.speedFireEnabled,
+        .noRecoilEnabled = (BOOL)c.noRecoilEnabled,
         .noSpreadEnabled = (BOOL)c.noSpreadEnabled,
         .hideFromCapture = (BOOL)c.hideFromCapture,
         .showAimFov = (BOOL)c.showAimFov,
@@ -149,6 +151,8 @@ static AstraHUDConfig AstraFromFFSettings(FFHUDSettings s) {
         .wideCamFOV = s.wideCamFOV,
         .aimEnabled = s.aimEnabled != NO,
         .silentAimEnabled = s.silentAimEnabled != NO,
+        .speedFireEnabled = s.speedFireEnabled != NO,
+        .noRecoilEnabled = s.noRecoilEnabled != NO,
         .noSpreadEnabled = s.noSpreadEnabled != NO,
         .hideFromCapture = s.hideFromCapture != NO,
         .showAimFov = s.showAimFov != NO,
@@ -461,8 +465,11 @@ static void AstraRunGameTickAsync(void) {
     // 2. Read scene & update overlay if attached and modules resolved
     static uint64_t sMatchEnterMs = 0;
     BOOL didDraw = NO;
-    if (gGameProc.pid > 1 && atomic_load(&gHasValidOffsets) &&
-        (settingsSnap.espEnabled || settingsSnap.wideCamEnabled || settingsSnap.aimEnabled || settingsSnap.showAimFov)) {
+    BOOL wantFrameWork = (settingsSnap.espEnabled || settingsSnap.wideCamEnabled ||
+                          settingsSnap.aimEnabled || settingsSnap.silentAimEnabled ||
+                          settingsSnap.speedFireEnabled || settingsSnap.noRecoilEnabled ||
+                          settingsSnap.noSpreadEnabled);
+    if (gGameProc.pid > 1 && atomic_load(&gHasValidOffsets) && wantFrameWork) {
         FFSceneSnapshot scene = {0};
         if (FFSceneReadFrame(&gGameProc, &gGameOffsets, &settingsSnap, logicalSz, &scene) && scene.inMatch) {
             gFacadeZeroCount = 0;
@@ -501,7 +508,9 @@ static void AstraRunGameTickAsync(void) {
                 }
             }
 
-            if (settingsSnap.espEnabled || settingsSnap.showAimFov) {
+            BOOL needOverlayDraw = (settingsSnap.espEnabled ||
+                                    ((settingsSnap.aimEnabled || settingsSnap.silentAimEnabled) && settingsSnap.showAimFov));
+            if (needOverlayDraw) {
                 CGFloat renderScale = (portraitSz.width > 500.0) ? 1.0 : 1.25;
                 if (HUDRendererPrepareBuffer(&gRenderBuf, portraitSz, renderScale)) {
                     BOOL hasDrawable = NO;
@@ -631,7 +640,7 @@ static void AstraRunGameTickAsync(void) {
         }
     }
 
-    BOOL shouldBlank = (!didDraw) && (!atomic_load(&gLastInMatch) || !settingsSnap.espEnabled) && !atomic_load(&gTestOverlayActive);
+    BOOL shouldBlank = (!didDraw) && !atomic_load(&gTestOverlayActive);
     if (shouldBlank && !atomic_exchange(&gLastFrameBlank, true)) {
         SBOverlayPushPNGFrame(nil, CGRectZero);
     }
