@@ -227,10 +227,12 @@ void FFPopulateBaselineOffsets(FFGameOffsets *o) {
     o->attrReloadNoConsumeOffset = 0x110;
     o->attrShootNoReloadOffset = 0x111;
     o->attrReloadScaleOffset = 0x17c;
-    o->reloadScaleIsFdiv = 0;
-    o->gameVarFireIntervalLowerBound = 0.65f;
+    o->reloadScaleIsFdiv = 2; // Verified on hardware: < 1.0 = faster reload, > 1.0 = slower reload
+    o->gameVarFireIntervalLowerBound = 0.72f;
+    o->gameVarDefTiRVA = 0xb9fb470ULL;
     o->weaponCurAmmoOffset = 0x4a8;
     o->weaponAimVtableOffset = 0xd88;
+    o->weaponScatterVtableOffset = 0xfa8;
 }
 
 #pragma mark - Retry & Mach-O / ARM64 Decoding Helpers
@@ -1987,6 +1989,7 @@ static BOOL FFTryDecodeVec4GetterGadget(uint64_t fnAddr,
     uint32_t rFlagReg = 31;
     uint32_t rFlagVal = 0;
     BOOL     rFlagReady = NO;
+    BOOL     rFlagIsMethodInit = NO;
 
     // Track 4 float lanes (v0..v31 x 4) and 32 SP spill slots (0..124B)
     uint8_t  sKind[32][4] = {{0}};
@@ -2280,11 +2283,26 @@ static BOOL FFTryDecodeVec4GetterGadget(uint64_t fnAddr,
                     rFlagReg = rt;
                     rFlagVal = 0;
                     rFlagReady = NO;
+                    rFlagIsMethodInit = NO;
                     if (FFProcMemReadRetry(rTI[rn], &clsPtr, sizeof(clsPtr)) &&
                         clsPtr >= 0x100000000ULL && clsPtr < 0x0000800000000000ULL &&
                         FFProcMemReadRetry(clsPtr + imm, &flagVal, isByte ? 1U : 4U)) {
                         rFlagVal = flagVal;
                         rFlagReady = YES;
+                    }
+                } else if (isByte && rKind[rn] == R_TI_ADDR) {
+                    // IL2CPP `s_Il2CppMethodInitialized` 1-byte guard in __DATA before `bl il2cpp_codegen_initialize_runtime_metadata`
+                    uint64_t flagAddr = rTI[rn] + imm;
+                    uint8_t flagByte = 0;
+                    rFlagReg = rt;
+                    rFlagVal = 0;
+                    rFlagReady = NO;
+                    rFlagIsMethodInit = NO;
+                    if (flagAddr >= lowerData && flagAddr < upperData &&
+                        FFProcMemReadRetry(flagAddr, &flagByte, 1U)) {
+                        rFlagVal = flagByte;
+                        rFlagReady = YES;
+                        rFlagIsMethodInit = YES;
                     }
                 } else if (!isByte && (rKind[rn] == R_THIS || rKind[rn] == R_SUBPTR || rKind[rn] == R_SF)) {
                     wKind[rt] = (rKind[rn] == R_THIS) ? S_THIS : ((rKind[rn] == R_SUBPTR) ? S_SUBPTR : S_STATIC);
@@ -2296,7 +2314,7 @@ static BOOL FFTryDecodeVec4GetterGadget(uint64_t fnAddr,
             continue;
         }
 
-        // cbz / cbnz wT, #imm19 (evaluate live TypeInfo init flags)
+        // cbz / cbnz wT, #imm19 (evaluate live TypeInfo init flags or method-init guard)
         if ((ins & 0x7e000000U) == 0x34000000U) {
             uint32_t rt = ins & 0x1fU;
             BOOL isNZ = ((ins >> 24) & 1U) != 0;
@@ -2304,8 +2322,9 @@ static BOOL FFTryDecodeVec4GetterGadget(uint64_t fnAddr,
             if (imm19 & 0x40000) imm19 -= 0x80000;
             int tgt = i + imm19;
             if (rt == rFlagReg && rFlagReady) {
-                BOOL taken = isNZ ? (rFlagVal != 0) : (rFlagVal == 0);
+                BOOL taken = rFlagIsMethodInit ? isNZ : (isNZ ? (rFlagVal != 0) : (rFlagVal == 0));
                 rFlagReady = NO;
+                rFlagIsMethodInit = NO;
                 if (taken) {
                     if (imm19 <= 0 || tgt >= maxReadInsns) return NO;
                     i = tgt - 1;
@@ -2315,7 +2334,7 @@ static BOOL FFTryDecodeVec4GetterGadget(uint64_t fnAddr,
             return NO;
         }
 
-        // tbz / tbnz wT, #bit, #imm14 (evaluate live TypeInfo init bit)
+        // tbz / tbnz wT, #bit, #imm14 (evaluate live TypeInfo init bit or method-init guard)
         if ((ins & 0x7e000000U) == 0x36000000U) {
             uint32_t rt = ins & 0x1fU;
             BOOL isNZ = ((ins >> 24) & 1U) != 0;
@@ -2325,8 +2344,9 @@ static BOOL FFTryDecodeVec4GetterGadget(uint64_t fnAddr,
             int tgt = i + imm14;
             if (rt == rFlagReg && rFlagReady && bit < 32U) {
                 uint32_t bval = (rFlagVal >> bit) & 1U;
-                BOOL taken = isNZ ? (bval != 0) : (bval == 0);
+                BOOL taken = (rFlagIsMethodInit && bit == 0U) ? isNZ : (isNZ ? (bval != 0) : (bval == 0));
                 rFlagReady = NO;
+                rFlagIsMethodInit = NO;
                 if (taken) {
                     if (imm14 <= 0 || tgt >= maxReadInsns) return NO;
                     i = tgt - 1;
@@ -2616,6 +2636,27 @@ static BOOL FFIsTypeRangePureScalarOrGap(const FFIL2CPPContext *ctx,
     return YES;
 }
 
+static BOOL FFTryDecodeZeroFloatGadget(uint64_t fnAddr) {
+    if (!fnAddr) return NO;
+    uint32_t insns[4] = {0};
+    if (!FFProcMemReadRetry(fnAddr, insns, sizeof(insns))) return NO;
+    BOOL zeroedS0 = NO;
+    for (int i = 0; i < 4; ++i) {
+        uint32_t ins = insns[i];
+        if ((ins & 0xfffff01fU) == 0xd503201fU) continue; // HINT / BTI / NOP
+        if (ins == 0x2f00e400U || ins == 0x4f00e400U || ins == 0x1e2703e0U ||
+            ins == 0x2e201c00U || ins == 0x6e201c00U) {
+            zeroedS0 = YES;
+            continue;
+        }
+        if (ins == 0xd65f03c0U) {
+            return zeroedS0;
+        }
+        return NO;
+    }
+    return NO;
+}
+
 static void FFResolveSilentAimAndAmmoOffsets(const FFIL2CPPContext *ctx,
                                              const FFMachORanges *mr,
                                              uint32_t attrTid,
@@ -2660,13 +2701,21 @@ static void FFResolveSilentAimAndAmmoOffsets(const FFIL2CPPContext *ctx,
             ioOffsets->weaponCurAmmoOffset = ammoOff;
         }
 
-        // 2. Resolve LLKBKJNHFAO::AMLKJPOJPCL vtable offset & orig fn
+        // 2. Resolve LLKBKJNHFAO::AMLKJPOJPCL (vtable + 0xd88) & IAAJBIOHJBG (vtable + 0xfa8)
         uint32_t aimRetIdx = UINT32_MAX, aimSlot = UINT32_MAX;
         uint64_t amlFn = FFFindACMethodWithSlot(ctx, mr->ufBase, weaponTid, "AMLKJPOJPCL", 0, &aimRetIdx, &aimSlot);
         if (amlFn) {
             ioOffsets->weaponOrigAimFn = amlFn;
             if (aimSlot != UINT32_MAX && aimSlot < 512) {
                 ioOffsets->weaponAimVtableOffset = 0x138U + aimSlot * 16U;
+            }
+        }
+        uint32_t scRetIdx = UINT32_MAX, scSlot = UINT32_MAX;
+        uint64_t scFn = FFFindACMethodWithSlot(ctx, mr->ufBase, weaponTid, "IAAJBIOHJBG", 1, &scRetIdx, &scSlot);
+        if (scFn) {
+            ioOffsets->weaponOrigScatterFn = scFn;
+            if (scSlot != UINT32_MAX && scSlot < 512) {
+                ioOffsets->weaponScatterVtableOffset = 0x138U + scSlot * 16U;
             }
         }
         if (!ioOffsets->weaponLgbkFn) {
@@ -2693,16 +2742,13 @@ static void FFResolveSilentAimAndAmmoOffsets(const FFIL2CPPContext *ctx,
         }
     }
 
-    if (ioOffsets->silentGadgetFn != 0) return;
+    if (ioOffsets->silentGadgetFn != 0 && ioOffsets->zeroFloatGadgetFn != 0) return;
 
-    // 3. Scan 4-float HFA 0-arg getters across UnityEngine / Assembly-CSharp images for a clean signed __TEXT gadget
+    // 3. Locate UnityEngine / Assembly-CSharp codegen image ranges for gadget discovery
     uint32_t quatTid  = FFFindTypeDef(ctx, "UnityEngine", "Quaternion");
     uint32_t vec4Tid  = FFFindTypeDef(ctx, "UnityEngine", "Vector4");
     uint32_t colorTid = FFFindTypeDef(ctx, "UnityEngine", "Color");
     uint32_t rectTid  = FFFindTypeDef(ctx, "UnityEngine", "Rect");
-    if (quatTid == UINT32_MAX && vec4Tid == UINT32_MAX && colorTid == UINT32_MAX && rectTid == UINT32_MAX) {
-        return;
-    }
 
     FFCodeGenImg imgs[8] = {0};
     int imgCnt = 0;
@@ -2765,6 +2811,111 @@ static void FFResolveSilentAimAndAmmoOffsets(const FFIL2CPPContext *ctx,
     }
     if (imgCnt == 0) return;
 
+    // 3a. Fast-path Zero-Float leaf gadget (`movi d0, #0 / fmov s0, wzr; ret`) for vtable+0xfa8 No Spread
+    if (ioOffsets->zeroFloatGadgetFn == 0) {
+        // Prefer UnityEngine.UI / CoreModule (hot in RAM) before Assembly-CSharp
+        for (int pass = 0; pass < 2 && ioOffsets->zeroFloatGadgetFn == 0; ++pass) {
+            for (int imIdx = 0; imIdx < imgCnt && ioOffsets->zeroFloatGadgetFn == 0; ++imIdx) {
+                const FFCodeGenImg *img = &imgs[imIdx];
+                if ((pass == 0 && !img->isCoreUnity) || (pass == 1 && img->isCoreUnity)) continue;
+                uint32_t maxTypes = (pass == 1 && img->typeEnd - img->typeStart > 4000U) ? (img->typeStart + 4000U) : img->typeEnd;
+                for (uint32_t tid = img->typeStart; tid < maxTypes && ioOffsets->zeroFloatGadgetFn == 0; ++tid) {
+                    uint32_t u[24] = {0};
+                    if (!FFReadTypeDef(ctx, tid, u)) continue;
+                    uint32_t mStart = u[9], mCnt = u[16] & 0xffffU;
+                    if (mStart == 0xffffffffU || mCnt == 0) continue;
+                    for (uint32_t k = 0; k < mCnt; ++k) {
+                        uint32_t m[10] = {0};
+                        if (!FFReadMethodDef(ctx, mStart + k, m)) break;
+                        uint32_t pcnt = (m[9] >> 16) & 0xffU;
+                        if (pcnt > 1U || m[4] >= 500000U) continue;
+                        uint32_t rtt = 0;
+                        if (!FFReadIl2CppTypeInfo(ctx, m[4], &rtt, NULL) || rtt != 0x0cU) continue;
+                        uint32_t rid = m[7] & 0xffffffU;
+                        if (rid < 1 || rid > img->methodCount) continue;
+                        uint64_t fn = 0;
+                        if (!FFProcReadU64Retry(img->methodPtrs + (uint64_t)(rid - 1) * 8ULL, &fn)) continue;
+                        if (fn > 0 && fn < 0x10000000ULL) fn += mr->ufBase;
+                        if (fn < mr->textStart || fn >= mr->textEnd) continue;
+                        if (FFTryDecodeZeroFloatGadget(fn)) {
+                            ioOffsets->zeroFloatGadgetFn = fn;
+                            FFLog(logger, @"[ZeroFloatProbe] voff=%#x orig=%#llx -> gadget=%#llx",
+                                  ioOffsets->weaponScatterVtableOffset, ioOffsets->weaponOrigScatterFn, fn);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (ioOffsets->silentGadgetFn != 0) return;
+    if (quatTid == UINT32_MAX && vec4Tid == UINT32_MAX && colorTid == UINT32_MAX && rectTid == UINT32_MAX) {
+        return;
+    }
+
+    uint64_t isPatchedFn = 0;
+    uint32_t ifixTid = FFFindTypeDef(ctx, "IFix", "WrappersManagerImpl");
+    if (ifixTid != UINT32_MAX) {
+        isPatchedFn = FFFindACMethodAddr(ctx, mr->ufBase, ifixTid, "IsPatched", 1);
+    }
+
+    // 3b. Fast-path Silent Aim gadget: UnityEngine.Vector4::get_negativeInfinity / get_positiveInfinity
+    //     (guaranteed hot __TEXT, zero IFix, initialized static_fields, unused during gameplay)
+    if (vec4Tid != UINT32_MAX) {
+        for (int imIdx = 0; imIdx < imgCnt && ioOffsets->silentGadgetFn == 0; ++imIdx) {
+            const FFCodeGenImg *img = &imgs[imIdx];
+            if (vec4Tid < img->typeStart || vec4Tid >= img->typeEnd) continue;
+            uint32_t vu[24] = {0};
+            if (!FFReadTypeDef(ctx, vec4Tid, vu)) continue;
+            uint32_t mStart = vu[9], mCnt = vu[16] & 0xffffU;
+            if (mStart == 0xffffffffU || mCnt == 0) continue;
+            static const char *const kSafeVec4Getters[] = {"get_negativeInfinity", "get_positiveInfinity"};
+            for (int si = 0; si < 2 && ioOffsets->silentGadgetFn == 0; ++si) {
+                char mnBuf[64] = {0};
+                for (uint32_t k = 0; k < mCnt; ++k) {
+                    uint32_t m[10] = {0};
+                    if (!FFReadMethodDef(ctx, mStart + k, m)) break;
+                    if (((m[9] >> 16) & 0xffU) != 0 || (m[8] & 0x0010U) == 0) continue;
+                    if (strcmp(FFMetaCStr(ctx, m[0], mnBuf, sizeof(mnBuf)), kSafeVec4Getters[si]) != 0) continue;
+                    uint32_t rid = m[7] & 0xffffffU;
+                    if (rid < 1 || rid > img->methodCount) continue;
+                    uint64_t fn = 0;
+                    if (!FFProcReadU64Retry(img->methodPtrs + (uint64_t)(rid - 1) * 8ULL, &fn)) continue;
+                    if (fn > 0 && fn < 0x10000000ULL) fn += mr->ufBase;
+                    if (fn < mr->textStart || fn >= mr->textEnd) continue;
+                    FFVec4GadgetInfo gi = {0};
+                    if (FFTryDecodeVec4GetterGadget(fn, mr, isPatchedFn, &gi) &&
+                        gi.mode == 3 && gi.staticTiRVA != 0 && gi.vecOff <= 0x2000U) {
+                        uint64_t clsPtr = 0, sf = 0;
+                        uint32_t cctor = 0;
+                        uint64_t words[2] = {0, 0};
+                        if (FFProcReadU64Retry(mr->ufBase + gi.staticTiRVA, &clsPtr) &&
+                            clsPtr >= 0x100000000ULL && clsPtr < 0x0000800000000000ULL &&
+                            FFProcReadU32Retry(clsPtr + 0xe0U, &cctor) && cctor != 0 &&
+                            FFProcReadU64Retry(clsPtr + 0xb8U, &sf) &&
+                            sf >= 0x100000000ULL && sf < 0x0000800000000000ULL &&
+                            FFProcMemReadRetry(sf + gi.vecOff, words, sizeof(words))) {
+                            BOOL anyPtr = (words[0] >= 0x100000000ULL && words[0] < 0x0000800000000000ULL) ||
+                                          (words[1] >= 0x100000000ULL && words[1] < 0x0000800000000000ULL);
+                            if (!anyPtr) {
+                                ioOffsets->silentGadgetFn = fn;
+                                ioOffsets->silentGadgetMode = gi.mode;
+                                ioOffsets->silentGadgetPtrOff = gi.ptrOff;
+                                ioOffsets->silentGadgetVecOff = gi.vecOff;
+                                ioOffsets->silentGadgetStaticTiRVA = gi.staticTiRVA;
+                                FFLog(logger, @"[SilentProbe] FAST %s voff=%#x orig=%#llx -> gadget=%#llx mode=3 vec=%#x tiRVA=%#llx",
+                                      kSafeVec4Getters[si], ioOffsets->weaponAimVtableOffset,
+                                      ioOffsets->weaponOrigAimFn, fn, gi.vecOff, gi.staticTiRVA);
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     uint8_t *retCache = calloc(1, 500000U); // 0=unknown, 1=non-4F, 2=4F HFA
     if (!retCache) return;
 
@@ -2774,12 +2925,6 @@ static void FFResolveSilentAimAndAmmoOffsets(const FFIL2CPPContext *ctx,
     uint32_t fkhkTid = FFFindTypeDefAnyNS(ctx, "COW.GamePlay", "", "FKHKILGCKEJ");
     if (aiamTid != UINT32_MAX) wpnCheckTids[wpnTidCnt++] = aiamTid;
     if (fkhkTid != UINT32_MAX) wpnCheckTids[wpnTidCnt++] = fkhkTid;
-
-    uint64_t isPatchedFn = 0;
-    uint32_t ifixTid = FFFindTypeDef(ctx, "IFix", "WrappersManagerImpl");
-    if (ifixTid != UINT32_MAX) {
-        isPatchedFn = FFFindACMethodAddr(ctx, mr->ufBase, ifixTid, "IsPatched", 1);
-    }
 
     uint64_t bestNoIFix[3] = {0, 0, 0};
     FFVec4GadgetInfo bestInfoNoIFix[3] = {0};
@@ -3751,17 +3896,15 @@ static void FFResolveReloadAndGameVar(const FFIL2CPPContext *ctx,
             if (matchedCallerFn && !ioOffsets->fnPlayerReloadWeapon) {
                 ioOffsets->fnPlayerReloadWeapon = matchedCallerFn;
             }
-            if (sawCallerOp || invertedInGetter) {
-                ioOffsets->reloadScaleIsFdiv = (invertedInGetter ^ invertedAtCaller) ? 1 : 2;
-            }
+            // Empirically verified on hardware: BuffWeaponReloadScale (+0x17c) is a duration multiplier (<1.0 = faster)
+            ioOffsets->reloadScaleIsFdiv = 2;
             static uint64_t sLoggedRelFn = 0;
-            if (logger && sLoggedRelFn != (ioOffsets->fnAttrGetReloadScale ^ matchedCallerFn ^ ((uint64_t)ioOffsets->reloadScaleIsFdiv << 40))) {
-                sLoggedRelFn = (ioOffsets->fnAttrGetReloadScale ^ matchedCallerFn ^ ((uint64_t)ioOffsets->reloadScaleIsFdiv << 40));
-                FFLog(logger, @"[ReloadProbe] attrOff=%#x getFn=%#llx relFn=%#llx invG=%d invC=%d saw=%d mode=%u",
+            if (logger && sLoggedRelFn != (ioOffsets->fnAttrGetReloadScale ^ matchedCallerFn ^ 0x200ULL)) {
+                sLoggedRelFn = (ioOffsets->fnAttrGetReloadScale ^ matchedCallerFn ^ 0x200ULL);
+                FFLog(logger, @"[ReloadProbe] attrOff=%#x getFn=%#llx relFn=%#llx invG=%d invC=%d saw=%d mode=2(fmul)",
                       ioOffsets->attrReloadScaleOffset, ioOffsets->fnAttrGetReloadScale,
                       matchedCallerFn ?: ioOffsets->fnPlayerReloadWeapon, invertedInGetter ? 1 : 0,
-                      invertedAtCaller ? 1 : 0, sawCallerOp ? 1 : 0,
-                      (unsigned)ioOffsets->reloadScaleIsFdiv);
+                      invertedAtCaller ? 1 : 0, sawCallerOp ? 1 : 0);
             }
         }
     }
@@ -3852,7 +3995,8 @@ static void FFRelocateOffsetsCodePtrs(FFGameOffsets *o, uint64_t ufBase, BOOL to
         &o->fnAttrGetIsAmmoFree, &o->fnAttrSetIsAmmoFree,
         &o->fnWpnGetCurAmmo, &o->fnWpnSetCurAmmo,
         &o->weaponOrigAimFn, &o->weaponLgbkFn, &o->silentGadgetFn,
-        &o->fnAttrGetReloadScale, &o->fnPlayerReloadWeapon
+        &o->fnAttrGetReloadScale, &o->fnPlayerReloadWeapon,
+        &o->weaponOrigScatterFn, &o->zeroFloatGadgetFn
     };
     for (size_t i = 0; i < sizeof(ptrs) / sizeof(ptrs[0]); ++i) {
         uint64_t v = *ptrs[i];
@@ -3869,7 +4013,7 @@ static NSString *FFCachePathForUUID(const uint8_t uuid[16]) {
     NSMutableString *hex = [NSMutableString stringWithCapacity:32];
     for (int i = 0; i < 16; ++i) [hex appendFormat:@"%02x", uuid[i]];
     NSString *docs = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents"];
-    return [docs stringByAppendingPathComponent:[NSString stringWithFormat:@"ff_offsets_v21_%@.plist", hex]];
+    return [docs stringByAppendingPathComponent:[NSString stringWithFormat:@"ff_offsets_v22_%@.plist", hex]];
 }
 
 static BOOL FFLoadCachedOffsets(const uint8_t uuid[16], uint64_t ufBase, FFGameOffsets *outOffsets) {
@@ -5801,6 +5945,7 @@ BOOL FFProbeResidentCombatMethods(const FFTargetProcessInfo *procInfo,
     uint32_t prevSubCnt = ioOffsets->weaponSubStatFloatCount;
     uint32_t prevSub0 = prevSubCnt > 0 ? ioOffsets->weaponSubStatFloatOffsets[0] : 0;
     uint64_t prevSilentGadget = ioOffsets->silentGadgetFn;
+    uint64_t prevZeroFloat = ioOffsets->zeroFloatGadgetFn;
     uint64_t prevOrigAim = ioOffsets->weaponOrigAimFn;
     uint32_t prevCurAmmo = ioOffsets->weaponCurAmmoOffset;
     uint32_t prevAmmoFree = ioOffsets->attrIsAmmoFreeOffset;
@@ -5923,7 +6068,8 @@ BOOL FFProbeResidentCombatMethods(const FFTargetProcessInfo *procInfo,
     BOOL needWpnValidation = (nCandWpnFi > 0 || nCandWpnSc > 0 || nCandSubFi > 0 || nCandSubSc > 0 || nCandGfSc > 0 ||
                               ioOffsets->weaponTypeInfoRVA == 0 ||
                               ioOffsets->weaponScatterCount == 0 || ioOffsets->weaponSubStatScatterCount == 0 ||
-                              ioOffsets->silentGadgetFn == 0 || ioOffsets->weaponOrigAimFn == 0 ||
+                              ioOffsets->silentGadgetFn == 0 || ioOffsets->zeroFloatGadgetFn == 0 ||
+                              ioOffsets->weaponOrigAimFn == 0 ||
                               ioOffsets->attrIsAmmoFreeOffset == 0 || ioOffsets->weaponCurAmmoOffset == 0);
     BOOL needMatchRetry = (!ioOffsets->hasMatchCollections);
     BOOL needCtx = (procInfo->globalMetadataAddr != 0 && procInfo->unityFrameworkBase != 0) &&
@@ -6105,7 +6251,8 @@ BOOL FFProbeResidentCombatMethods(const FFTargetProcessInfo *procInfo,
             FFScanMatchingTuningFieldsAndMethods(&ctx, mr.ufBase, gunFeelTid, kGfScNeedles, 5, kGfExNeedles, 9, NO,
                                                  ioOffsets->gunFeelScatterOffsets, &ioOffsets->gunFeelScatterCount);
         }
-        if (ioOffsets->silentGadgetFn == 0 || ioOffsets->weaponOrigAimFn == 0 ||
+        if (ioOffsets->silentGadgetFn == 0 || ioOffsets->zeroFloatGadgetFn == 0 ||
+            ioOffsets->weaponOrigAimFn == 0 ||
             ioOffsets->attrIsAmmoFreeOffset == 0 || ioOffsets->weaponCurAmmoOffset == 0) {
             FFResolveSilentAimAndAmmoOffsets(&ctx, &mr, attrTid, weaponTid, bmpiTid, jkcdTid, cbepTid, ioOffsets, logger);
         }
@@ -6262,6 +6409,7 @@ BOOL FFProbeResidentCombatMethods(const FFTargetProcessInfo *procInfo,
                    (ioOffsets->weaponGunFeelOffset != prevGfOff) ||
                    (ioOffsets->weaponSubStatFloatCount != prevSubCnt) || (newSub0 != prevSub0) ||
                    (ioOffsets->silentGadgetFn != prevSilentGadget) ||
+                   (ioOffsets->zeroFloatGadgetFn != prevZeroFloat) ||
                    (ioOffsets->weaponOrigAimFn != prevOrigAim) ||
                    (ioOffsets->weaponCurAmmoOffset != prevCurAmmo) ||
                    (ioOffsets->attrIsAmmoFreeOffset != prevAmmoFree) ||
@@ -6309,7 +6457,7 @@ BOOL FFProbeResidentCombatMethods(const FFTargetProcessInfo *procInfo,
         sLastDiagPID = procInfo->pid;
         sLastResMask = resMask;
         sLastDiagCounts = diagCounts;
-        FFLog(logger, @"[CombatProbe] res=0x%03x attr(%u/%u odcg=%u@%#x) wpn(%u/%u) sub(%u:%#x/%u) gf(%u/%u off=%#x) ammo=%#x/%#x rel=%u@%#x gv=%.2f voff=%#x gdt=%u:%#x cols=%d comp=%d full=%d",
+        FFLog(logger, @"[CombatProbe] res=0x%03x attr(%u/%u odcg=%u@%#x) wpn(%u/%u) sub(%u:%#x/%u) gf(%u/%u off=%#x) ammo=%#x/%#x rel=%u@%#x gv=%.2f voff=%#x gdt=%u:%#x zfg=%#llx cols=%d comp=%d full=%d",
               resMask,
               ioOffsets->attrFireIntervalCount, ioOffsets->attrScatterCount,
               ioOffsets->attrScatterObjCount, ioOffsets->odcgFloatOffset,
@@ -6322,6 +6470,7 @@ BOOL FFProbeResidentCombatMethods(const FFTargetProcessInfo *procInfo,
               ioOffsets->gameVarFireIntervalLowerBound,
               ioOffsets->weaponAimVtableOffset,
               (unsigned)ioOffsets->silentGadgetMode, ioOffsets->silentGadgetVecOff,
+              ioOffsets->zeroFloatGadgetFn,
               ioOffsets->hasMatchCollections ? 1 : 0,
               ioOffsets->completeDynamic ? 1 : 0,
               ioOffsets->hasFullCombatTunings ? 1 : 0);

@@ -297,6 +297,11 @@ typedef struct {
     float    gameVarFireIntervalLowerBound;     // GameVarDef::FireIntervalScaleBuffECA_AccumulateLowerBound
     uint64_t gameVarDefTiRVA;
 
+    // Vtable-redirect No Spread (LLKBKJNHFAO::IAAJBIOHJBG at vtable + 0xfa8 -> signed __TEXT zero-float leaf)
+    uint32_t weaponScatterVtableOffset;         // +0xfa8 (slot 231 = 0x138 + 231*16)
+    uint64_t weaponOrigScatterFn;               // LLKBKJNHFAO::IAAJBIOHJBG VA
+    uint64_t zeroFloatGadgetFn;                 // signed __TEXT `movi d0, #0 / fmov s0, wzr; ret` leaf gadget
+
     // IceWall (Gloo Wall) offsets
     uint32_t iceWallLevelIceWallOffset;         // +0x90
     uint32_t levelIceWallPosOffset;             // +0x1ec

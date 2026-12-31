@@ -826,6 +826,7 @@ static void FFCollectPlayersFromHashSet(uint64_t setObj,
 #pragma mark - Camera Resolution & FOV Control
 
 static void FFClearSilentAimTarget(pid_t pid, uint64_t localPlayer, uint64_t followCam, const FFGameOffsets *off);
+static void FFClearNoSpreadPatch(pid_t pid);
 
 void FFSceneResetState(void) {
     gFOVModified = NO;
@@ -833,6 +834,7 @@ void FFSceneResetState(void) {
     gSceneResetGen++;
     gAimTargetActive = NO;
     FFClearSilentAimTarget(0, 0, 0, NULL);
+    FFClearNoSpreadPatch(0);
 }
 
 /// Drives FOV purely through FollowCamera (`FOVOffset` + `INFAMJJMHMD` lerp) so
@@ -1798,7 +1800,97 @@ static void FFZeroShakeCtrl(uint64_t shakeObj, BOOL nrOn, const FFGameOffsets *o
     }
 }
 
+static struct {
+    BOOL active;
+    pid_t activePID;
+    uint32_t resetGen;
+    uint64_t patchedKlass;
+    uint32_t patchedVoff;
+    uint64_t origVtableFn;
+    uint64_t zeroFloatFn;
+} gNoSpreadPatch;
+
+static void FFClearNoSpreadPatch(pid_t pid) {
+    if (gNoSpreadPatch.active) {
+        pid_t attachedPID = FFProcMemCurrentPID();
+        pid_t cmpPID = (pid > 1) ? pid : gNoSpreadPatch.activePID;
+        BOOL canWrite = (gNoSpreadPatch.activePID > 1 && cmpPID == gNoSpreadPatch.activePID && attachedPID == gNoSpreadPatch.activePID);
+        if (canWrite && FFIsUserPtr(gNoSpreadPatch.patchedKlass) &&
+            gNoSpreadPatch.patchedVoff >= 0x138U && gNoSpreadPatch.origVtableFn) {
+            uint64_t curFn = 0;
+            if (FFProcReadU64Resilient(gNoSpreadPatch.patchedKlass + gNoSpreadPatch.patchedVoff, &curFn) &&
+                curFn == gNoSpreadPatch.zeroFloatFn) {
+                FFProcMemWriteNoReadback(gNoSpreadPatch.patchedKlass + gNoSpreadPatch.patchedVoff,
+                                         &gNoSpreadPatch.origVtableFn, sizeof(gNoSpreadPatch.origVtableFn));
+            }
+        }
+        memset(&gNoSpreadPatch, 0, sizeof(gNoSpreadPatch));
+    }
+}
+
+static BOOL FFApplyNoSpreadVtablePatch(pid_t pid,
+                                       uint64_t ufBase,
+                                       uint64_t localWeapon,
+                                       BOOL nsOn,
+                                       const FFGameOffsets *off) {
+    if (gNoSpreadPatch.active && (gNoSpreadPatch.activePID != pid || gNoSpreadPatch.resetGen != gSceneResetGen)) {
+        FFClearNoSpreadPatch(pid);
+    }
+    if (!nsOn || !FFIsUserPtr(localWeapon) || !off ||
+        !off->weaponScatterVtableOffset || !off->zeroFloatGadgetFn) {
+        FFClearNoSpreadPatch(pid);
+        return NO;
+    }
+    uint64_t weaponKlass = FFReadValidObjectKlass(localWeapon);
+    if (!weaponKlass) {
+        FFClearNoSpreadPatch(pid);
+        return NO;
+    }
+    if (gNoSpreadPatch.active && gNoSpreadPatch.patchedKlass != weaponKlass) {
+        FFClearNoSpreadPatch(pid);
+    }
+    uint64_t slotPair[2] = {0, 0};
+    if (!FFProcMemRead(weaponKlass + off->weaponScatterVtableOffset, slotPair, sizeof(slotPair))) {
+        return gNoSpreadPatch.active;
+    }
+    uint64_t curSlotFn = slotPair[0];
+    uint64_t curMethodInfo = slotPair[1];
+    BOOL slotValid = NO;
+    if (off->weaponOrigScatterFn != 0 && curSlotFn == off->weaponOrigScatterFn) {
+        slotValid = YES;
+    } else if (curSlotFn == off->zeroFloatGadgetFn && gNoSpreadPatch.active &&
+               gNoSpreadPatch.patchedKlass == weaponKlass && gNoSpreadPatch.origVtableFn != 0) {
+        slotValid = YES;
+    } else if (curSlotFn != off->zeroFloatGadgetFn && ufBase != 0 &&
+               curSlotFn >= ufBase && curSlotFn < ufBase + 0x20000000ULL &&
+               FFIsUserPtr(curMethodInfo)) {
+        uint64_t miFn = 0;
+        if (FFProcReadU64Resilient(curMethodInfo, &miFn) && miFn == curSlotFn) {
+            slotValid = YES;
+        }
+    }
+    if (!slotValid) return NO;
+    if (!gNoSpreadPatch.active) {
+        gNoSpreadPatch.active = YES;
+        gNoSpreadPatch.activePID = pid;
+        gNoSpreadPatch.resetGen = gSceneResetGen;
+        gNoSpreadPatch.patchedKlass = weaponKlass;
+        gNoSpreadPatch.patchedVoff = off->weaponScatterVtableOffset;
+        gNoSpreadPatch.origVtableFn = (curSlotFn != off->zeroFloatGadgetFn) ? curSlotFn : off->weaponOrigScatterFn;
+        gNoSpreadPatch.zeroFloatFn = off->zeroFloatGadgetFn;
+    }
+    if (curSlotFn != off->zeroFloatGadgetFn) {
+        uint64_t zf = off->zeroFloatGadgetFn;
+        if (!FFProcMemWriteNoReadback(weaponKlass + off->weaponScatterVtableOffset, &zf, sizeof(zf))) {
+            FFClearNoSpreadPatch(pid);
+            return NO;
+        }
+    }
+    return YES;
+}
+
 static void FFApplyWeaponTunings(pid_t pid,
+                                 uint64_t ufBase,
                                  uint64_t localPlayer,
                                  uint64_t localWeapon,
                                  uint64_t camBase,
@@ -1838,27 +1930,25 @@ static void FFApplyWeaponTunings(pid_t pid,
     int nsAttrHits = 0, nsWpnHits = 0, nsGfHits = 0;
     int nrlAttrHits = 0, nrlWpnHits = 0;
 
-    // 1. Speed Fire (server-safe lower bound from GameVarDef without stacking attr + wpn multipliers)
-    float fiLB = (off->gameVarFireIntervalLowerBound >= 0.30f && off->gameVarFireIntervalLowerBound <= 0.98f)
-        ? off->gameVarFireIntervalLowerBound : 0.65f;
-    float sfFactor = fminf(fmaxf(fiLB + 0.02f, 0.56f), 0.85f);
+    // 1. Speed Fire (scale ONLY ONE primary FireIntervalScale field to stay inside PvP server rate limits -> 0 fake damage)
+    float fiLB = (off->gameVarFireIntervalLowerBound >= 0.55f && off->gameVarFireIntervalLowerBound <= 0.95f)
+        ? off->gameVarFireIntervalLowerBound : 0.72f;
+    float sfFactor = fminf(fmaxf(fiLB + 0.03f, 0.72f), 0.88f);
+    uint32_t primaryFiOff = off->attrFireIntervalScaleOffset
+        ?: ((off->attrFireIntervalCount > 0) ? off->attrFireIntervalOffsets[0] : 0);
     if (attrs) {
-        BOOL fi1Seen = NO, fi2Seen = NO;
+        if (primaryFiOff && FFTuningWriteOrRestoreFloat(attrs, primaryFiOff, sfOn, sfFactor, 0.08f, 5.0f)) {
+            sfAttrHits++;
+        }
+        // Restore any secondary fire-interval scales so multiple factors never compound (0.75^4 -> fake damage)
         for (uint32_t i = 0; i < off->attrFireIntervalCount && i < FF_MAX_TUNING_OFFSETS; ++i) {
             uint32_t aOff = off->attrFireIntervalOffsets[i];
-            if (aOff == off->attrFireIntervalScaleOffset) fi1Seen = YES;
-            if (aOff == off->attrFireIntervalScaleTwoOffset) fi2Seen = YES;
-            if (FFTuningWriteOrRestoreFloat(attrs, aOff, sfOn, sfFactor, 0.08f, 5.0f)) {
-                sfAttrHits++;
+            if (aOff && aOff != primaryFiOff) {
+                FFTuningWriteOrRestoreFloat(attrs, aOff, NO, 1.0f, 0.08f, 5.0f);
             }
         }
-        if (!fi1Seen && off->attrFireIntervalScaleOffset &&
-            FFTuningWriteOrRestoreFloat(attrs, off->attrFireIntervalScaleOffset, sfOn, sfFactor, 0.08f, 5.0f)) {
-            sfAttrHits++;
-        }
-        if (!fi2Seen && off->attrFireIntervalScaleTwoOffset &&
-            FFTuningWriteOrRestoreFloat(attrs, off->attrFireIntervalScaleTwoOffset, sfOn, sfFactor, 0.08f, 5.0f)) {
-            sfAttrHits++;
+        if (off->attrFireIntervalScaleTwoOffset && off->attrFireIntervalScaleTwoOffset != primaryFiOff) {
+            FFTuningWriteOrRestoreFloat(attrs, off->attrFireIntervalScaleTwoOffset, NO, 1.0f, 0.08f, 5.0f);
         }
     }
     BOOL wpnSfEnable = sfOn && (sfAttrHits == 0);
@@ -1935,7 +2025,10 @@ static void FFApplyWeaponTunings(pid_t pid,
         }
     }
 
-    // 3. No Spread (PlayerAttributes + ODCGOPGCDFF + Weapon + WeaponSubStat + WeaponGunFeelProfileData)
+    // 3. No Spread (vtable+0xfa8 IAAJBIOHJBG -> zeroFloatGadgetFn + PlayerAttributes/ODCG/Weapon/SubStat/GunFeel)
+    if (FFApplyNoSpreadVtablePatch(pid, ufBase, wpn, nsOn, off)) {
+        nsWpnHits++;
+    }
     if (attrs) {
         BOOL scSeen = NO;
         for (uint32_t i = 0; i < off->attrScatterCount && i < FF_MAX_TUNING_OFFSETS; ++i) {
@@ -1983,17 +2076,15 @@ static void FFApplyWeaponTunings(pid_t pid,
         }
     }
 
-    // 4. Server-Synced Fast Reload (never set IsAmmoFree/ShootNoReload/CurAmmo which desync server mag -> fake damage)
+    // 4. Server-Synced Fast Reload (BuffWeaponReloadScale +0x17c is a duration multiplier: 0.22f = ~4.5x faster reload, 0 fake damage)
     if (attrs) {
         // Restore legacy desync flags if previously written
         if (off->attrIsAmmoFreeOffset)      FFTuningWriteOrRestoreU8(attrs, off->attrIsAmmoFreeOffset, NO, 1);
         if (off->attrReloadNoConsumeOffset) FFTuningWriteOrRestoreU8(attrs, off->attrReloadNoConsumeOffset, NO, 1);
         if (off->attrShootNoReloadOffset)   FFTuningWriteOrRestoreU8(attrs, off->attrShootNoReloadOffset, NO, 1);
-        if (off->attrReloadScaleOffset && (off->reloadScaleIsFdiv == 1 || off->reloadScaleIsFdiv == 2)) {
-            float relFactor = (off->reloadScaleIsFdiv == 1) ? 4.0f : 0.25f;
-            if (FFTuningWriteOrRestoreFloat(attrs, off->attrReloadScaleOffset, nrlOn, relFactor, 0.10f, 10.0f)) {
-                nrlAttrHits++;
-            }
+        uint32_t relOff = off->attrReloadScaleOffset ?: 0x17cU;
+        if (FFTuningWriteOrRestoreFloat(attrs, relOff, nrlOn, 0.22f, 0.10f, 10.0f)) {
+            nrlAttrHits++;
         }
     }
 
@@ -3394,7 +3485,7 @@ BOOL FFSceneReadFrame(const FFTargetProcessInfo *procInfo,
     BOOL isSighting = NO;
     if (FFIsUserPtr(localPlayer)) {
         FFReadLocalPlayerAimTriggers(procInfo, localPlayer, off, &localWeapon, &isFiring, &isSighting);
-        FFApplyWeaponTunings(procInfo->pid, localPlayer, localWeapon, camBase, followCam,
+        FFApplyWeaponTunings(procInfo->pid, procInfo->unityFrameworkBase, localPlayer, localWeapon, camBase, followCam,
                              settings, off, outScene->featureLog, sizeof(outScene->featureLog));
     }
 

@@ -342,6 +342,7 @@ static BOOL AstraMergeResolvedOffsets(FFGameOffsets *dst, const FFGameOffsets *s
     ASTRA_MERGE_U32(attrShootNoReloadOffset);
     ASTRA_MERGE_U32(weaponCurAmmoOffset);
     ASTRA_MERGE_U32(weaponAimVtableOffset);
+    ASTRA_MERGE_U32(weaponScatterVtableOffset);
     ASTRA_MERGE_U32(silentGadgetPtrOff);
     ASTRA_MERGE_U32(silentGadgetVecOff);
     ASTRA_MERGE_U32(attrReloadScaleOffset);
@@ -408,6 +409,8 @@ static BOOL AstraMergeResolvedOffsets(FFGameOffsets *dst, const FFGameOffsets *s
     ASTRA_MERGE_FN(weaponOrigAimFn);
     ASTRA_MERGE_FN(weaponLgbkFn);
     ASTRA_MERGE_FN(silentGadgetFn);
+    ASTRA_MERGE_FN(weaponOrigScatterFn);
+    ASTRA_MERGE_FN(zeroFloatGadgetFn);
     ASTRA_MERGE_FN(fnAttrGetReloadScale);
     ASTRA_MERGE_FN(fnPlayerReloadWeapon);
 #undef ASTRA_MERGE_FN
@@ -503,6 +506,7 @@ static BOOL AstraMergeResolvedOffsets(FFGameOffsets *dst, const FFGameOffsets *s
         (m.gameVarDefTiRVA != 0 && before.gameVarDefTiRVA == 0) ||
         (m.weaponOrigAimFn != 0 && before.weaponOrigAimFn == 0) ||
         (m.silentGadgetFn != 0 && before.silentGadgetFn == 0) ||
+        (m.zeroFloatGadgetFn != 0 && before.zeroFloatGadgetFn == 0) ||
         (m.baseGameTypeInfoRVA != before.baseGameTypeInfoRVA) ||
         (m.playerTypeInfoRVA != before.playerTypeInfoRVA) ||
         (m.matchGameTypeInfoRVA != before.matchGameTypeInfoRVA);
@@ -1013,7 +1017,8 @@ static void AstraRunGameTickAsync(void) {
             sPrevProbeInMatch = scene.inMatch;
             if ((!gGameOffsets.hasFullCombatTunings || gGameOffsets.gunFeelRecoilCount == 0 ||
                  gGameOffsets.odcgFloatOffset == 0 || gGameOffsets.weaponScatterCount == 0 ||
-                 gGameOffsets.silentGadgetFn == 0 || gGameOffsets.weaponOrigAimFn == 0 ||
+                 gGameOffsets.silentGadgetFn == 0 || gGameOffsets.zeroFloatGadgetFn == 0 ||
+                 gGameOffsets.weaponOrigAimFn == 0 ||
                  gGameOffsets.attrIsAmmoFreeOffset == 0 || gGameOffsets.weaponCurAmmoOffset == 0 ||
                  gGameOffsets.attrReloadScaleOffset == 0 || gGameOffsets.reloadScaleIsFdiv == 0 ||
                  gGameOffsets.gameVarDefTiRVA == 0) &&
