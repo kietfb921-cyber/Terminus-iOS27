@@ -154,6 +154,32 @@ static inline FFMat4 FFMat4Mul(const FFMat4 *a, const FFMat4 *b) {
     return r;
 }
 
+static void FFSanitizePoseBones(FFVec3 rootWorld,
+                                FFVec3 posePos[FFBoneCount],
+                                BOOL poseValid[FFBoneCount]) {
+    if (!isfinite(rootWorld.x) || !isfinite(rootWorld.y) || !isfinite(rootWorld.z)) return;
+    BOOL hasHips = poseValid[FFBoneHips] &&
+                   isfinite(posePos[FFBoneHips].x) &&
+                   FFV3LenSq(posePos[FFBoneHips]) > 0.25f &&
+                   FFV3Dist(posePos[FFBoneHips], rootWorld) <= 1.35f;
+    FFVec3 hipsPos = hasHips ? posePos[FFBoneHips] : rootWorld;
+    for (NSUInteger b = 0; b < FFBoneRoot; ++b) {
+        if (!poseValid[b]) continue;
+        FFVec3 bp = posePos[b];
+        if (!isfinite(bp.x) || !isfinite(bp.y) || !isfinite(bp.z) || FFV3LenSq(bp) <= 0.25f) {
+            poseValid[b] = NO;
+            continue;
+        }
+        float dRoot = FFV3Dist(bp, rootWorld);
+        float dHips = FFV3Dist(bp, hipsPos);
+        if (!isfinite(dRoot) || !isfinite(dHips) ||
+            dRoot > 1.85f || dHips > 1.50f ||
+            fabsf(bp.y - rootWorld.y) > 2.20f) {
+            poseValid[b] = NO;
+        }
+    }
+}
+
 static BOOL FFProjectWorldToScreen(const FFMat4 *vp,
                                    FFVec3 world,
                                    CGSize screenPts,
@@ -164,7 +190,7 @@ static BOOL FFProjectWorldToScreen(const FFMat4 *vp,
     float cy = vp->m[1] * world.x + vp->m[5] * world.y + vp->m[9]  * world.z + vp->m[13];
     float cw = vp->m[3] * world.x + vp->m[7] * world.y + vp->m[11] * world.z + vp->m[15];
     if (outClipW) *outClipW = cw;
-    if (cw < 0.05f) return NO;
+    if (cw < 0.12f) return NO;
     float invW = 1.0f / cw;
     float ndcX = cx * invW;
     float ndcY = cy * invW;
@@ -1125,7 +1151,7 @@ static int FFCollectIceWalls(uint64_t matchGame,
         if (off->attackableIsDeadOffset && FFProcReadU8(entity + off->attackableIsDeadOffset) != 0) continue;
 
         uint64_t lvlWall = FFProcReadU64(entity + off->iceWallLevelIceWallOffset);
-        if (!FFIsUserPtr(lvlWall)) continue;
+        if (!FFIsUserPtr(lvlWall) || !FFReadValidObjectKlass(lvlWall)) continue;
 
         FFVec3 pos = {0};
         FFVec4 rot = {0, 0, 0, 1};
@@ -1805,120 +1831,6 @@ static BOOL FFTuningWriteOrRestoreFloat(uint64_t objPtr,
     return NO;
 }
 
-static void FFZeroSpringRecoil(uint64_t springObj, BOOL nrOn, const FFGameOffsets *off, int *outHits) {
-    if (!FFReadValidObjectKlass(springObj)) return;
-    if (nrOn) {
-        // Check quick active/driver sentinel before hammering 11 config fields every 16ms tick
-        BOOL anyHot = NO;
-        float posInit = FFProcReadF32(springObj + 0x14);
-        if (isfinite(posInit) && fabsf(posInit) > 0.0005f) anyHot = YES;
-        if (off->springPosActiveOffset && FFProcReadU8(springObj + off->springPosActiveOffset) != 0) anyHot = YES;
-        if (off->springOscActiveOffset && FFProcReadU8(springObj + off->springOscActiveOffset) != 0) anyHot = YES;
-        if (off->springRotActiveOffset && FFProcReadU8(springObj + off->springRotActiveOffset) != 0) anyHot = YES;
-        if (!anyHot) {
-            if (outHits) *outHits = 1;
-            return;
-        }
-    }
-    // Backup & zero/restore config/driver fields so CBIMOMAGICA cannot kick inside LateUpdate.
-    // Note: keep +0x10 (posDuration) & +0x18 (posElapsed) untouched so CBIMOMAGICA duration-expiry check still triggers,
-    // and accept symmetric [-500, 500] for oscSpeed.xy (+0x4c/+0x50) since CBIMOMAGICA negates them to -60.0f.
-    FFTuningWriteOrRestoreFloat(springObj, 0x14, nrOn, 0.0f, 0.0f, 20.0f);   // posInitMag
-    FFTuningWriteOrRestoreFloat(springObj, off->springPosMagOffset ?: 0x1c, nrOn, 0.0f, 0.0f, 20.0f); // posCurMag
-    FFTuningWriteOrRestoreFloat(springObj, 0x2c, nrOn, 0.0f, 0.01f, 100.0f); // perlinFreq
-    FFTuningWriteOrRestoreFloat(springObj, 0x34, nrOn, 0.0f, -200.0f, 200.0f); // oscInitAmp.x
-    FFTuningWriteOrRestoreFloat(springObj, 0x38, nrOn, 0.0f, -200.0f, 200.0f); // oscInitAmp.y
-    FFTuningWriteOrRestoreFloat(springObj, 0x4c, nrOn, 0.0f, -500.0f, 500.0f); // oscSpeed.x
-    FFTuningWriteOrRestoreFloat(springObj, 0x50, nrOn, 0.0f, -500.0f, 500.0f); // oscSpeed.y
-    FFTuningWriteOrRestoreFloat(springObj, 0x68, nrOn, 0.0f, -90.0f, 90.0f);   // maxRot.x
-    FFTuningWriteOrRestoreFloat(springObj, 0x6c, nrOn, 0.0f, -90.0f, 90.0f);   // maxRot.y
-    FFTuningWriteOrRestoreFloat(springObj, 0x70, nrOn, 0.0f, 0.01f, 500.0f);  // stiffness
-    FFTuningWriteOrRestoreFloat(springObj, 0x74, nrOn, 0.0f, 0.01f, 500.0f);  // damping
-
-    if (nrOn) {
-        uint8_t zeroB = 0;
-        float zero4[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        BOOL anyOK = NO;
-        if (off->springPosActiveOffset) {
-            if (FFProcReadU8(springObj + off->springPosActiveOffset) != 0) {
-                anyOK |= FFProcMemWriteNoReadback(springObj + off->springPosActiveOffset, &zeroB, 1);
-            } else {
-                anyOK = YES;
-            }
-        }
-        if (off->springOscActiveOffset) {
-            if (FFProcReadU8(springObj + off->springOscActiveOffset) != 0) {
-                anyOK |= FFProcMemWriteNoReadback(springObj + off->springOscActiveOffset, &zeroB, 1);
-            } else {
-                anyOK = YES;
-            }
-        }
-        if (off->springOscVecOffset) {
-            float cur4[4] = {0};
-            if (FFProcMemRead(springObj + off->springOscVecOffset, cur4, sizeof(cur4)) &&
-                (fabsf(cur4[0]) > 0.0001f || fabsf(cur4[1]) > 0.0001f || fabsf(cur4[2]) > 0.0001f || fabsf(cur4[3]) > 0.0001f)) {
-                anyOK |= FFProcMemWriteNoReadback(springObj + off->springOscVecOffset, zero4, sizeof(zero4));
-            }
-        }
-        if (off->springRotActiveOffset) {
-            if (FFProcReadU8(springObj + off->springRotActiveOffset) != 0) {
-                anyOK |= FFProcMemWriteNoReadback(springObj + off->springRotActiveOffset, &zeroB, 1);
-            } else {
-                anyOK = YES;
-            }
-        }
-        if (off->springRotAngleOffset) {
-            float cur4[4] = {0};
-            if (FFProcMemRead(springObj + off->springRotAngleOffset, cur4, sizeof(cur4)) &&
-                (fabsf(cur4[0]) > 0.0001f || fabsf(cur4[1]) > 0.0001f || fabsf(cur4[2]) > 0.0001f || fabsf(cur4[3]) > 0.0001f)) {
-                anyOK |= FFProcMemWriteNoReadback(springObj + off->springRotAngleOffset, zero4, sizeof(zero4));
-            }
-        }
-        if (anyOK && outHits) *outHits = 1;
-    }
-}
-
-static void FFZeroShakeCtrl(uint64_t shakeObj, BOOL nrOn, const FFGameOffsets *off, int *outHits) {
-    if (!FFReadValidObjectKlass(shakeObj)) return;
-    if (nrOn) {
-        BOOL anyHot = NO;
-        float shScale = FFProcReadF32(shakeObj + 0x40);
-        if (isfinite(shScale) && fabsf(shScale) > 0.0005f) anyHot = YES;
-        if (off->shakeCtrlActiveOffset && FFProcReadU8(shakeObj + off->shakeCtrlActiveOffset) != 0) anyHot = YES;
-        if (!anyHot) {
-            if (outHits) *outHits = 1;
-            return;
-        }
-    }
-    FFTuningWriteOrRestoreFloat(shakeObj, 0x18, nrOn, 0.0f, -50.0f, 50.0f); // shake amp x
-    FFTuningWriteOrRestoreFloat(shakeObj, 0x1c, nrOn, 0.0f, -50.0f, 50.0f); // shake amp y
-    FFTuningWriteOrRestoreFloat(shakeObj, 0x20, nrOn, 0.0f, -50.0f, 50.0f); // shake amp z
-    FFTuningWriteOrRestoreFloat(shakeObj, 0x40, nrOn, 0.0f, 0.0f, 50.0f);   // master intensity scale
-    FFTuningWriteOrRestoreFloat(shakeObj, 0x44, nrOn, 0.0f, 0.01f, 100.0f); // perlinFreq
-    FFTuningWriteOrRestoreFloat(shakeObj, 0x48, nrOn, 0.0f, 0.0f, 30.0f);   // fadeInDuration
-    FFTuningWriteOrRestoreFloat(shakeObj, 0x4c, nrOn, 0.0f, 0.0f, 30.0f);   // fadeOutDuration
-    if (nrOn) {
-        uint8_t zeroB = 0;
-        float zero3[3] = {0.0f, 0.0f, 0.0f};
-        BOOL anyOK = NO;
-        if (off->shakeCtrlActiveOffset) {
-            if (FFProcReadU8(shakeObj + off->shakeCtrlActiveOffset) != 0) {
-                anyOK |= FFProcMemWriteNoReadback(shakeObj + off->shakeCtrlActiveOffset, &zeroB, 1);
-            } else {
-                anyOK = YES;
-            }
-        }
-        if (off->shakeCtrlCurOffset) {
-            float cur3[3] = {0};
-            if (FFProcMemRead(shakeObj + off->shakeCtrlCurOffset, cur3, sizeof(cur3)) &&
-                (fabsf(cur3[0]) > 0.0001f || fabsf(cur3[1]) > 0.0001f || fabsf(cur3[2]) > 0.0001f)) {
-                anyOK |= FFProcMemWriteNoReadback(shakeObj + off->shakeCtrlCurOffset, zero3, sizeof(zero3));
-            }
-        }
-        if (anyOK && outHits) *outHits = 1;
-    }
-}
-
 typedef struct {
     uint64_t klass;
     uint32_t voff;
@@ -1955,131 +1867,6 @@ static void FFClearNoSpreadPatch(pid_t pid) {
     }
 }
 
-static BOOL FFPatchSingleVtableSlot(uint64_t klass,
-                                    uint32_t voff,
-                                    uint64_t expectedOrigFn,
-                                    uint64_t gadgetFn,
-                                    uint64_t ufBase,
-                                    FFVtablePatchSlot *outSlot) {
-    if (!FFIsKlassPtr(klass) || voff < 0x138U || !gadgetFn) return NO;
-    uint64_t slotFnRaw = 0, methodInfoRaw = 0;
-    if (!FFProcReadU64Resilient(klass + voff, &slotFnRaw) ||
-        !FFProcReadU64Resilient(klass + voff + 8U, &methodInfoRaw)) {
-        return NO;
-    }
-    uint64_t curSlotFn = FFStripTBI(slotFnRaw);
-    uint64_t curMethodInfo = FFStripTBI(methodInfoRaw);
-
-    uint64_t recoveredOrig = 0;
-    if (expectedOrigFn != 0 && curSlotFn == expectedOrigFn) {
-        recoveredOrig = curSlotFn;
-    } else if (curSlotFn == gadgetFn) {
-        if (expectedOrigFn != 0 && FFIsUserPtr(curMethodInfo)) {
-            uint64_t miFn = 0;
-            if (FFProcReadU64Resilient(curMethodInfo, &miFn) && FFStripTBI(miFn) == expectedOrigFn) {
-                recoveredOrig = expectedOrigFn;
-            }
-        }
-        if (!recoveredOrig && gNoSpreadPatch.active) {
-            for (int i = 0; i < gNoSpreadPatch.slotCount; ++i) {
-                if (gNoSpreadPatch.slots[i].klass == klass && gNoSpreadPatch.slots[i].voff == voff) {
-                    recoveredOrig = gNoSpreadPatch.slots[i].origFn;
-                    break;
-                }
-            }
-        }
-    } else if (ufBase != 0 && curSlotFn >= ufBase && curSlotFn < ufBase + 0x20000000ULL &&
-               FFIsUserPtr(curMethodInfo)) {
-        uint64_t miFn = 0;
-        if (FFProcReadU64Resilient(curMethodInfo, &miFn)) {
-            uint64_t miTarget = FFStripTBI(miFn);
-            if (miTarget == curSlotFn || (miTarget >= ufBase && miTarget < ufBase + 0x20000000ULL)) {
-                recoveredOrig = curSlotFn;
-            }
-        }
-    }
-    if (!recoveredOrig) return NO;
-    if (curSlotFn != gadgetFn) {
-        if (!FFProcMemWrite(klass + voff, &gadgetFn, sizeof(gadgetFn))) {
-            return NO;
-        }
-    }
-    if (outSlot) {
-        outSlot->klass = klass;
-        outSlot->voff = voff;
-        outSlot->origFn = recoveredOrig;
-        outSlot->gadgetFn = gadgetFn;
-    }
-    return YES;
-}
-
-static BOOL FFApplyNoSpreadVtablePatch(pid_t pid,
-                                       uint64_t ufBase,
-                                       uint64_t localWeapon,
-                                       BOOL nsOn,
-                                       const FFGameOffsets *off) {
-    if (gNoSpreadPatch.active && (gNoSpreadPatch.activePID != pid || gNoSpreadPatch.resetGen != gSceneResetGen)) {
-        FFClearNoSpreadPatch(pid);
-    }
-    if (!nsOn || !FFIsUserPtr(localWeapon) || !off || !off->zeroFloatGadgetFn) {
-        FFClearNoSpreadPatch(pid);
-        return NO;
-    }
-    uint64_t weaponKlass = FFReadValidObjectKlass(localWeapon);
-    if (!weaponKlass) {
-        FFClearNoSpreadPatch(pid);
-        return NO;
-    }
-    if (gNoSpreadPatch.active) {
-        BOOL classMismatch = NO;
-        for (int i = 0; i < gNoSpreadPatch.slotCount; ++i) {
-            if (gNoSpreadPatch.slots[i].klass != weaponKlass) {
-                classMismatch = YES;
-                break;
-            }
-        }
-        if (!classMismatch && gNoSpreadPatch.slotCount > 0) {
-            return YES;
-        }
-        if (classMismatch) {
-            FFClearNoSpreadPatch(pid);
-        }
-    }
-
-    FFVtablePatchSlot nextSlots[6] = {{0}};
-    int nextCnt = 0;
-
-    // 1. Patch weaponKlass + 0xfa8 (IAAJBIOHJBG) -> zeroFloatGadgetFn (returns 0.0f s8 to EPKKNLCIBGO/AILMANIELEA)
-    if (off->weaponScatterVtableOffset && off->zeroFloatGadgetFn && nextCnt < 6 &&
-        FFPatchSingleVtableSlot(weaponKlass, off->weaponScatterVtableOffset, off->weaponOrigScatterFn,
-                                off->zeroFloatGadgetFn, ufBase, &nextSlots[nextCnt])) {
-        nextCnt++;
-    }
-    // 2. Patch virtual KGLCPMPEILO(0) & LOEJLCIIFJO(0) scatter getters on weaponKlass -> zeroFloatGadgetFn
-    // Never patch MMEKAHLMNPB::vtable (+0x1e8 / +0x278 AILMANIELEA) — leaving MMEK intact prevents hold-fire timeout/desync.
-    if (off->weaponScatterKglVtableOffset && off->weaponScatterKglVtableOffset != off->weaponScatterVtableOffset &&
-        off->zeroFloatGadgetFn && nextCnt < 6 &&
-        FFPatchSingleVtableSlot(weaponKlass, off->weaponScatterKglVtableOffset, off->weaponOrigScatterKglFn,
-                                off->zeroFloatGadgetFn, ufBase, &nextSlots[nextCnt])) {
-        nextCnt++;
-    }
-    if (off->weaponScatterLoejVtableOffset &&
-        off->weaponScatterLoejVtableOffset != off->weaponScatterVtableOffset &&
-        off->weaponScatterLoejVtableOffset != off->weaponScatterKglVtableOffset &&
-        off->zeroFloatGadgetFn && nextCnt < 6 &&
-        FFPatchSingleVtableSlot(weaponKlass, off->weaponScatterLoejVtableOffset, off->weaponOrigScatterLoejFn,
-                                off->zeroFloatGadgetFn, ufBase, &nextSlots[nextCnt])) {
-        nextCnt++;
-    }
-    if (nextCnt == 0) return NO;
-    gNoSpreadPatch.active = YES;
-    gNoSpreadPatch.activePID = pid;
-    gNoSpreadPatch.resetGen = gSceneResetGen;
-    gNoSpreadPatch.slotCount = nextCnt;
-    memcpy(gNoSpreadPatch.slots, nextSlots, sizeof(nextSlots));
-    return YES;
-}
-
 static void FFApplyWeaponTunings(pid_t pid,
                                  uint64_t ufBase,
                                  uint64_t localPlayer,
@@ -2093,13 +1880,15 @@ static void FFApplyWeaponTunings(pid_t pid,
     FFResetTuningBackupsIfNeeded(pid);
     if (!off || !FFIsUserPtr(localPlayer)) return;
 
-    BOOL sfOn = settings && settings->speedFireEnabled;
-    BOOL nrOn = settings && settings->noRecoilEnabled;
-    BOOL nsOn = settings && settings->noSpreadEnabled;
+    BOOL frlOn = settings && settings->fastReloadEnabled;
     BOOL nrlOn = settings && settings->noReloadEnabled;
-    if (!sfOn && !nrOn && !nsOn && !nrlOn &&
+    if (!frlOn && !nrlOn &&
         !gNoSpreadPatch.active && gTuningBackupCount == 0 && gU8BackupCount == 0) {
         return;
+    }
+
+    if (gNoSpreadPatch.active) {
+        FFClearNoSpreadPatch(pid);
     }
 
     uint64_t attrs = 0;
@@ -2108,184 +1897,13 @@ static void FFApplyWeaponTunings(pid_t pid,
     }
     if (FFIsUserPtr(attrs) && !FFReadValidObjectKlass(attrs)) attrs = 0;
 
-    uint64_t wpn = (FFIsUserPtr(localWeapon) && FFReadValidObjectKlass(localWeapon)) ? localWeapon : 0;
-    uint64_t subStat = 0;
-    if (wpn && off->weaponSubStatOffset) {
-        FFProcReadU64Resilient(wpn + off->weaponSubStatOffset, &subStat);
-        if (FFIsUserPtr(subStat) && !FFReadValidObjectKlass(subStat)) subStat = 0;
-    }
-    uint64_t gunFeel = 0;
-    if (wpn && off->weaponGunFeelOffset) {
-        FFProcReadU64Resilient(wpn + off->weaponGunFeelOffset, &gunFeel);
-    }
-    if (FFIsUserPtr(gunFeel) && !FFReadValidObjectKlass(gunFeel)) gunFeel = 0;
+    int frlAttrHits = 0;
+    int nrlAttrHits = 0;
 
-    int sfAttrHits = 0, sfWpnHits = 0;
-    int nrSpringHits = 0, nrShakeHits = 0, nrGfHits = 0, nrAttrHits = 0, nrWpnHits = 0;
-    int nsAttrHits = 0, nsWpnHits = 0, nsGfHits = 0;
-    int nrlAttrHits = 0, nrlWpnHits = 0;
-
-    // 1. Speed Fire: push fire rate to just above live GameVarDef floor so server never drops packets
-    float gvLb = (off->gameVarFireIntervalLowerBound >= 0.35f && off->gameVarFireIntervalLowerBound <= 0.95f)
-        ? off->gameVarFireIntervalLowerBound : 0.72f;
-    float gvTd = (off->gameVarCheckAll &&
-                  off->gameVarTakeDmgFireIntervalCheck >= 0.35f &&
-                  off->gameVarTakeDmgFireIntervalCheck <= 0.95f)
-        ? off->gameVarTakeDmgFireIntervalCheck : 0.0f;
-    float serverFloor = fmaxf(gvLb, gvTd);
-    const float sfTargetCombined = fminf(0.85f, fmaxf(0.68f, serverFloor + 0.01f));
-    uint32_t primaryFiOff = off->attrFireIntervalScaleOffset
-        ?: ((off->attrFireIntervalCount > 0) ? off->attrFireIntervalOffsets[0] : 0);
-    if (attrs) {
-        float secScale = 1.0f;
-        for (uint32_t i = 0; i < off->attrFireIntervalCount && i < FF_MAX_TUNING_OFFSETS; ++i) {
-            uint32_t aOff = off->attrFireIntervalOffsets[i];
-            if (aOff && aOff != primaryFiOff) {
-                FFTuningWriteOrRestoreFloat(attrs, aOff, NO, 1.0f, 0.08f, 5.0f);
-                float v = FFProcReadF32(attrs + aOff);
-                if (isfinite(v) && v >= 0.25f && v <= 1.25f) secScale *= v;
-            }
-        }
-        if (off->attrFireIntervalScaleTwoOffset && off->attrFireIntervalScaleTwoOffset != primaryFiOff) {
-            FFTuningWriteOrRestoreFloat(attrs, off->attrFireIntervalScaleTwoOffset, NO, 1.0f, 0.08f, 5.0f);
-        }
-        if (primaryFiOff) {
-            // Compute factor relative to backed-up slot->origVal and compensate skill buffs above server floor
-            float relScale = (secScale < 0.99f && secScale >= 0.25f)
-                ? fminf(1.50f, fmaxf(sfTargetCombined, sfTargetCombined / secScale))
-                : sfTargetCombined;
-            if (FFTuningWriteOrRestoreFloat(attrs, primaryFiOff, sfOn, relScale, 0.08f, 5.0f)) {
-                sfAttrHits++;
-            }
-        }
-    }
-    BOOL wpnSfEnable = sfOn && (sfAttrHits == 0);
-    if (wpn) {
-        uint32_t firstWpnFi = (off->weaponFireIntervalCount > 0) ? off->weaponFireIntervalOffsets[0] : 0;
-        if (firstWpnFi && FFTuningWriteOrRestoreFloat(wpn, firstWpnFi, wpnSfEnable, sfTargetCombined, 0.01f, 5.0f)) {
-            sfWpnHits++;
-        }
-        for (uint32_t i = 1; i < off->weaponFireIntervalCount && i < FF_MAX_TUNING_OFFSETS; ++i) {
-            FFTuningWriteOrRestoreFloat(wpn, off->weaponFireIntervalOffsets[i], NO, 1.0f, 0.01f, 5.0f);
-        }
-    }
-    if (subStat) {
-        BOOL useSubFi = wpnSfEnable && (sfWpnHits == 0);
-        uint32_t subFiOff = (off->weaponSubStatFloatCount > 0) ? off->weaponSubStatFloatOffsets[0] : 0x34U;
-        if (subFiOff && FFTuningWriteOrRestoreFloat(subStat, subFiOff, useSubFi, sfTargetCombined, 0.03f, 2.0f)) {
-            sfWpnHits++;
-        }
-        for (uint32_t i = 1; i < off->weaponSubStatFloatCount && i < FF_MAX_TUNING_OFFSETS; ++i) {
-            FFTuningWriteOrRestoreFloat(subStat, off->weaponSubStatFloatOffsets[i], NO, 1.0f, 0.01f, 5.0f);
-        }
-    }
-
-    // 2. No Recoil (Camera SpringRecoil NNBIBGIFEJP + ShakeCtrl OJONAJONOAI + Player Recoil Timers + GunFeel/Attrs/Weapon)
-    uint64_t camCands[2] = {camBase, (followCamFallback != camBase) ? followCamFallback : 0};
-    for (int ci = 0; ci < 2; ++ci) {
-        uint64_t cb = camCands[ci];
-        if (!FFIsUserPtr(cb) || !FFReadValidObjectKlass(cb)) continue;
-        uint64_t springObj = 0;
-        if (off->camBaseSpringRecoilOffset && !nrSpringHits) {
-            FFProcReadU64Resilient(cb + off->camBaseSpringRecoilOffset, &springObj);
-            FFZeroSpringRecoil(springObj, nrOn, off, &nrSpringHits);
-        }
-        uint64_t shakeObj = 0;
-        if (off->camBaseShakeCtrlOffset && !nrShakeHits) {
-            FFProcReadU64Resilient(cb + off->camBaseShakeCtrlOffset, &shakeObj);
-            FFZeroShakeCtrl(shakeObj, nrOn, off, &nrShakeHits);
-        }
-    }
-    if (nrOn) {
-        uint32_t kickTimers[2] = {off->playerRecoilTimer1Offset, off->playerRecoilTimer2Offset};
-        for (int kt = 0; kt < 2; ++kt) {
-            uint32_t toff = kickTimers[kt];
-            if (!toff) continue;
-            float cur3[3] = {0};
-            if (FFProcMemRead(localPlayer + toff, cur3, sizeof(cur3)) &&
-                (cur3[0] > 0.0f || fabsf(cur3[1]) > 0.0001f || fabsf(cur3[2]) > 0.0001f)) {
-                float idle3[3] = {-1.0f, 0.0f, 0.0f}; // BJBCOCDJBON expired sentinel
-                if (FFProcMemWriteNoReadback(localPlayer + toff, idle3, sizeof(idle3))) {
-                    nrWpnHits++;
-                }
-            }
-        }
-    }
-    if (gunFeel) {
-        for (uint32_t i = 0; i < off->gunFeelRecoilCount && i < FF_MAX_TUNING_OFFSETS; ++i) {
-            if (FFTuningWriteOrRestoreFloat(gunFeel, off->gunFeelRecoilOffsets[i], nrOn, 0.0f, -200.0f, 200.0f)) {
-                nrGfHits++;
-            }
-        }
-    }
-    if (attrs) {
-        for (uint32_t i = 0; i < off->attrRecoilCount && i < FF_MAX_TUNING_OFFSETS; ++i) {
-            if (FFTuningWriteOrRestoreFloat(attrs, off->attrRecoilOffsets[i], nrOn, 0.0f, -50.0f, 50.0f)) {
-                nrAttrHits++;
-            }
-        }
-    }
-    if (wpn) {
-        for (uint32_t i = 0; i < off->weaponRecoilCount && i < FF_MAX_TUNING_OFFSETS; ++i) {
-            if (FFTuningWriteOrRestoreFloat(wpn, off->weaponRecoilOffsets[i], nrOn, 0.0f, -50.0f, 50.0f)) {
-                nrWpnHits++;
-            }
-        }
-    }
-
-    // 3. No Spread (vtable+0xfa8 IAAJBIOHJBG -> zeroFloatGadgetFn + PlayerAttributes/ODCG/Weapon/SubStat/GunFeel)
-    if (FFApplyNoSpreadVtablePatch(pid, ufBase, wpn, nsOn, off)) {
-        nsWpnHits++;
-    }
-    if (attrs) {
-        BOOL scSeen = NO;
-        for (uint32_t i = 0; i < off->attrScatterCount && i < FF_MAX_TUNING_OFFSETS; ++i) {
-            uint32_t aOff = off->attrScatterOffsets[i];
-            if (aOff == off->attrScatterRateOffset) scSeen = YES;
-            if (FFTuningWriteOrRestoreFloat(attrs, aOff, nsOn, 0.0f, -5.0f, 250.0f)) {
-                nsAttrHits++;
-            }
-        }
-        if (!scSeen && off->attrScatterRateOffset &&
-            FFTuningWriteOrRestoreFloat(attrs, off->attrScatterRateOffset, nsOn, 0.0f, -5.0f, 250.0f)) {
-            nsAttrHits++;
-        }
-        if (off->odcgFloatOffset >= 0x10) {
-            for (uint32_t i = 0; i < off->attrScatterObjCount && i < 8; ++i) {
-                uint64_t odcgObj = 0;
-                if (FFProcReadU64Resilient(attrs + off->attrScatterObjOffsets[i], &odcgObj) &&
-                    FFReadValidObjectKlass(odcgObj)) {
-                    if (FFTuningWriteOrRestoreFloat(odcgObj, off->odcgFloatOffset, nsOn, 0.0f, 0.0f, 250.0f)) {
-                        nsAttrHits++;
-                    }
-                }
-            }
-        }
-    }
-    if (wpn) {
-        for (uint32_t i = 0; i < off->weaponScatterCount && i < FF_MAX_TUNING_OFFSETS; ++i) {
-            if (FFTuningWriteOrRestoreFloat(wpn, off->weaponScatterOffsets[i], nsOn, 0.0f, 0.0f, 250.0f)) {
-                nsWpnHits++;
-            }
-        }
-    }
-    if (subStat) {
-        for (uint32_t i = 0; i < off->weaponSubStatScatterCount && i < FF_MAX_TUNING_OFFSETS; ++i) {
-            if (FFTuningWriteOrRestoreFloat(subStat, off->weaponSubStatScatterOffsets[i], nsOn, 0.0f, 0.0f, 250.0f)) {
-                nsWpnHits++;
-            }
-        }
-    }
-    if (gunFeel) {
-        for (uint32_t i = 0; i < off->gunFeelScatterCount && i < FF_MAX_TUNING_OFFSETS; ++i) {
-            if (FFTuningWriteOrRestoreFloat(gunFeel, off->gunFeelScatterOffsets[i], nsOn, 0.0f, 0.0f, 250.0f)) {
-                nsGfHits++;
-            }
-        }
-    }
-
-    // 4. Safe True No Reload: QBL-minimal 1-byte ShootNoReload (+0x111) + fast BuffWeaponReloadScale (+0x17c)
-    // Keep IsAmmoFree (+0x194) and ReloadNoConsumeAmmoclip (+0x110) OFF/restored so server ammo tracking never times out.
+    // Only write NAPO-matched safe Reload features:
+    //  - No Reload: 1-byte ShootNoReload (+0x111)
+    //  - Fast Reload: BuffWeaponReloadScale (+0x17c = 0.1f, or 10.0f if fdiv)
+    // Never write No Recoil, No Spread, Speed Fire, IsAmmoFree, or ReloadNoConsumeAmmoclip.
     if (attrs) {
         if (off->attrIsAmmoFreeOffset) {
             FFTuningWriteOrRestoreU8(attrs, off->attrIsAmmoFreeOffset, NO, 1);
@@ -2299,20 +1917,17 @@ static void FFApplyWeaponTunings(pid_t pid,
         }
         uint32_t relOff = off->attrReloadScaleOffset ?: 0x17cU;
         uint8_t relMode = (off->reloadScaleIsFdiv == 1 || off->reloadScaleIsFdiv == 2) ? off->reloadScaleIsFdiv : 2;
-        float relFactor = (relMode == 1) ? 3.50f : 0.15f;
-        if (FFTuningWriteOrRestoreFloat(attrs, relOff, nrlOn, relFactor, 0.05f, 10.0f)) {
-            nrlAttrHits++;
+        float relFactor = (relMode == 1) ? 10.0f : 0.1f;
+        if (FFTuningWriteOrRestoreFloat(attrs, relOff, frlOn, relFactor, 0.05f, 10.0f)) {
+            frlAttrHits++;
         }
     }
 
     if (outLog && outLogSize > 0) {
+        uint8_t relModeLog = (off->reloadScaleIsFdiv == 1 || off->reloadScaleIsFdiv == 2) ? off->reloadScaleIsFdiv : 2;
         snprintf(outLog, outLogSize,
-                 "SF(%d/%d) NR(sp=%d,sh=%d,gf=%d,a=%d,w=%d) NS(a=%d,w=%d,gf=%d) NRL(a=%d,w=%d) w=%d/%d/%d",
-                 sfAttrHits, sfWpnHits,
-                 nrSpringHits, nrShakeHits, nrGfHits, nrAttrHits, nrWpnHits,
-                 nsAttrHits, nsWpnHits, nsGfHits,
-                 nrlAttrHits, nrlWpnHits,
-                 wpn ? 1 : 0, subStat ? 1 : 0, gunFeel ? 1 : 0);
+                 "FRL(a=%d,m=%u) NRL(a=%d)",
+                 frlAttrHits, (unsigned)relModeLog, nrlAttrHits);
     }
 }
 
@@ -2448,21 +2063,34 @@ static struct {
 typedef struct {
     BOOL active;
     BOOL workerEngaged;
+    BOOL triggerSatisfied;
     pid_t activePID;
     uint32_t resetGen;
+    int32_t aimTrigger;
     uint64_t localPlayer;
     uint64_t targetPlayer;
     uint64_t targetBoneNode;
     uint64_t targetBoneTfAccess;
     int32_t targetBoneTfIdx;
+    uint64_t neckTfAccess;
+    int32_t neckTfIdx;
+    BOOL hasNeckBlend;
     uint64_t weaponPtr;
     uint64_t aimObj0;
     uint64_t aimObj1;
+    uint64_t aimObj2;
+    uint64_t fireVbPtrs[3];
+    uint64_t scopeVbPtrs[2];
+    uint32_t vbPressedOff;
     uint32_t lastAimOff;
     uint32_t auxAimOff;
     uint32_t pointOff;
+    uint32_t weaponMmekOff;
+    uint32_t mmekAimOff;
     uint32_t stateObjOff;
     uint32_t stateFiringOff;
+    uint32_t stateMgrOff;
+    uint32_t stateCurFiringOff;
     float boneYBias;
     FFVec3 camPos;
     FFVec3 targetWorld;
@@ -2474,6 +2102,22 @@ static pthread_mutex_t gSilentBTLock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t gSilentBTCond = PTHREAD_COND_INITIALIZER;
 static BOOL gSilentBTWorkerStarted = NO;
 static atomic_bool gSilentBTActiveAtomic = false;
+
+static void FFResolveSilentWeaponMmekAim(uint64_t weaponPtr,
+                                         uint32_t weaponMmekOff,
+                                         uint32_t mmekAimOff,
+                                         uint64_t avoid0,
+                                         uint64_t avoid1,
+                                         uint64_t *outMmekAim) {
+    if (outMmekAim) *outMmekAim = 0;
+    if (!outMmekAim || !FFIsUserPtr(weaponPtr) || !weaponMmekOff || !mmekAimOff) return;
+    uint64_t mmek = FFStripTBI(FFProcReadU64(weaponPtr + weaponMmekOff));
+    if (!FFIsUserPtr(mmek)) return;
+    uint64_t aimObj = FFStripTBI(FFProcReadU64(mmek + mmekAimOff));
+    if (!FFIsUserPtr(aimObj) || aimObj == avoid0 || aimObj == avoid1) return;
+    if (!FFReadValidObjectKlass(aimObj)) return;
+    *outMmekAim = aimObj;
+}
 
 static BOOL FFReadTransformHierarchyUncached(uint64_t tfAccess, int32_t index, FFVec3 *outPos) {
     if (!FFIsUserPtr(tfAccess) || index < 0 || index > 65536 || !outPos) return NO;
@@ -2512,50 +2156,111 @@ static BOOL FFReadTransformHierarchyUncached(uint64_t tfAccess, int32_t index, F
     return YES;
 }
 
+static BOOL FFValidateAimPointSlot(uint64_t obj, uint32_t pointOff) {
+    if (!FFIsUserPtr(obj) || !pointOff) return NO;
+    if (!FFReadValidObjectKlass(obj)) return NO;
+    FFVec3 curPt = {0};
+    if (!FFProcMemRead(obj + pointOff, &curPt, sizeof(curPt))) return NO;
+    if (!isfinite(curPt.x) || !isfinite(curPt.y) || !isfinite(curPt.z)) return NO;
+    if (FFV3LenSq(curPt) <= 0.25f) return NO;
+    return YES;
+}
+
 static BOOL FFApplyBulletTrackPoint(uint64_t localPlayer,
+                                    uint64_t weaponPtr,
                                     uint32_t lastAimOff,
                                     uint32_t auxAimOff,
+                                    uint32_t weaponMmekOff,
+                                    uint32_t mmekAimOff,
                                     uint32_t pointOff,
                                     FFVec3 camPos,
                                     FFVec3 targetWorld,
+                                    BOOL writeNow,
                                     uint64_t *outPtr0,
-                                    uint64_t *outPtr1) {
+                                    uint64_t *outPtr1,
+                                    uint64_t *outPtr2) {
     if (outPtr0) *outPtr0 = 0;
     if (outPtr1) *outPtr1 = 0;
+    if (outPtr2) *outPtr2 = 0;
     if (!FFIsUserPtr(localPlayer) || !pointOff || (!lastAimOff && !auxAimOff)) return NO;
     if (!isfinite(targetWorld.x) || !isfinite(targetWorld.y) || !isfinite(targetWorld.z)) return NO;
-    if (FFV3LenSq(targetWorld) <= 0.25f) return NO; // QBL guard: never write degenerate origin
+    if (FFV3LenSq(targetWorld) <= 0.25f) return NO;
     float targetDist = FFV3Dist(camPos, targetWorld);
-    if (!isfinite(targetDist) || targetDist < 0.05f || targetDist > 350.0f) return NO;
+    if (!isfinite(targetDist) || targetDist < 0.20f || targetDist > 350.0f) return NO;
 
-    uint64_t ptrs[2] = {0, 0};
+    uint64_t ptrs[3] = {0, 0, 0};
     if (lastAimOff) {
         uint64_t p0 = FFStripTBI(FFProcReadU64(localPlayer + lastAimOff));
-        if (FFIsUserPtr(p0)) ptrs[0] = p0;
+        if (FFValidateAimPointSlot(p0, pointOff)) ptrs[0] = p0;
     }
     if (auxAimOff) {
         uint64_t p1 = FFStripTBI(FFProcReadU64(localPlayer + auxAimOff));
-        if (FFIsUserPtr(p1) && p1 != ptrs[0]) ptrs[1] = p1;
+        if (p1 != ptrs[0] && FFValidateAimPointSlot(p1, pointOff)) ptrs[1] = p1;
+    }
+    if (FFIsUserPtr(weaponPtr) && weaponMmekOff && mmekAimOff) {
+        uint64_t p2 = 0;
+        FFResolveSilentWeaponMmekAim(weaponPtr, weaponMmekOff, mmekAimOff, ptrs[0], ptrs[1], &p2);
+        if (p2 && FFValidateAimPointSlot(p2, pointOff)) ptrs[2] = p2;
     }
     if (outPtr0) *outPtr0 = ptrs[0];
     if (outPtr1) *outPtr1 = ptrs[1];
+    if (outPtr2) *outPtr2 = ptrs[2];
+
+    if (!writeNow) {
+        return (ptrs[0] != 0 || ptrs[1] != 0 || ptrs[2] != 0);
+    }
 
     BOOL syncedAny = NO;
-    for (int i = 0; i < 2; ++i) {
+    for (int i = 0; i < 3; ++i) {
         uint64_t obj = ptrs[i];
-        if (!obj || !FFReadValidObjectKlass(obj)) continue;
-        FFVec3 curPt = {0};
-        if (!FFProcMemRead(obj + pointOff, &curPt, sizeof(curPt))) continue;
-        if (!isfinite(curPt.x) || !isfinite(curPt.y) || !isfinite(curPt.z)) continue;
-        if (FFV3Dist(curPt, targetWorld) < 0.015f) {
-            syncedAny = YES;
-            continue;
-        }
+        if (!obj) continue;
+        // Unconditional 12-byte point write (QBL WriteVec3): never skip when curPt looks close so burst transitions stay locked.
         if (FFProcMemWriteNoReadback(obj + pointOff, &targetWorld, sizeof(targetWorld))) {
             syncedAny = YES;
         }
     }
     return syncedAny;
+}
+
+static void FFWorkerPollLiveTriggers(const FFSilentBulletTrackState *snap,
+                                     BOOL *outFiring,
+                                     BOOL *outSighting) {
+    BOOL firing = NO;
+    BOOL sighting = NO;
+    if (snap->weaponPtr) {
+        if (snap->stateObjOff && snap->stateFiringOff) {
+            uint64_t stateObj = FFStripTBI(FFProcReadU64(snap->weaponPtr + snap->stateObjOff));
+            if (FFIsUserPtr(stateObj) && (FFProcReadU8(stateObj + snap->stateFiringOff) & 1U) != 0) {
+                firing = YES;
+            }
+        }
+        if (!firing && snap->stateMgrOff && snap->stateCurFiringOff) {
+            uint64_t stateMgr = FFStripTBI(FFProcReadU64(snap->weaponPtr + snap->stateMgrOff));
+            if (FFIsUserPtr(stateMgr) && FFProcReadU8(stateMgr + snap->stateCurFiringOff) != 0) {
+                firing = YES;
+            }
+        }
+    }
+    if (!firing && snap->vbPressedOff) {
+        for (int i = 0; i < 3; ++i) {
+            uint64_t vb = snap->fireVbPtrs[i];
+            if (FFIsUserPtr(vb) && FFProcReadU8(vb + snap->vbPressedOff) != 0) {
+                firing = YES;
+                break;
+            }
+        }
+    }
+    if (snap->vbPressedOff && (snap->aimTrigger == 2 || snap->aimTrigger >= 3)) {
+        for (int i = 0; i < 2; ++i) {
+            uint64_t vb = snap->scopeVbPtrs[i];
+            if (FFIsUserPtr(vb) && FFProcReadU8(vb + snap->vbPressedOff) != 0) {
+                sighting = YES;
+                break;
+            }
+        }
+    }
+    if (outFiring) *outFiring = firing;
+    if (outSighting) *outSighting = sighting;
 }
 
 static void *FFSilentBTWorkerMain(void *unused) {
@@ -2570,11 +2275,15 @@ static void *FFSilentBTWorkerMain(void *unused) {
         pthread_mutex_unlock(&gSilentBTLock);
 
         double lastBoneRefreshSec = 0.0;
+        double fireHoldUntilSec = snap.triggerSatisfied ? (FFNowSeconds() + 0.06) : 0.0;
         uint64_t ptr0 = snap.aimObj0;
         uint64_t ptr1 = snap.aimObj1;
+        uint64_t ptr2 = snap.aimObj2;
+        BOOL liveFiring = NO;
+        BOOL liveSighting = NO;
 
         for (uint32_t iter = 0; ; ++iter) {
-            if ((iter & 7U) == 0U && iter > 0U) {
+            if ((iter & 31U) == 0U && iter > 0U) {
                 pthread_mutex_lock(&gSilentBTLock);
                 BOOL keepRunning = (gSilentBT.active && gSilentBT.workerEngaged &&
                                     gSilentBT.resetGen == snap.resetGen &&
@@ -2583,6 +2292,7 @@ static void *FFSilentBTWorkerMain(void *unused) {
                     snap = gSilentBT;
                     if (snap.aimObj0) ptr0 = snap.aimObj0;
                     if (snap.aimObj1) ptr1 = snap.aimObj1;
+                    if (snap.aimObj2) ptr2 = snap.aimObj2;
                 }
                 pthread_mutex_unlock(&gSilentBTLock);
                 if (!keepRunning) break;
@@ -2600,36 +2310,88 @@ static void *FFSilentBTWorkerMain(void *unused) {
                 break;
             }
 
-            if ((now - lastBoneRefreshSec) >= 0.004 &&
+            BOOL didRefreshPtrs = ((iter & 63U) == 0U || (!ptr0 && !ptr1));
+            if (didRefreshPtrs) {
+                FFWorkerPollLiveTriggers(&snap, &liveFiring, &liveSighting);
+                if (liveFiring) {
+                    fireHoldUntilSec = now + 0.250; // QBL 250ms release grace
+                }
+                uint64_t p0 = snap.lastAimOff ? FFStripTBI(FFProcReadU64(snap.localPlayer + snap.lastAimOff)) : 0;
+                uint64_t p1 = snap.auxAimOff ? FFStripTBI(FFProcReadU64(snap.localPlayer + snap.auxAimOff)) : 0;
+                if (FFValidateAimPointSlot(p0, snap.pointOff)) ptr0 = p0; else ptr0 = 0;
+                if (p1 != ptr0 && FFValidateAimPointSlot(p1, snap.pointOff)) ptr1 = p1; else ptr1 = 0;
+                uint64_t p2 = 0;
+                if (FFIsUserPtr(snap.weaponPtr) && snap.weaponMmekOff && snap.mmekAimOff) {
+                    FFResolveSilentWeaponMmekAim(snap.weaponPtr, snap.weaponMmekOff, snap.mmekAimOff, ptr0, ptr1, &p2);
+                    if (p2 && !FFValidateAimPointSlot(p2, snap.pointOff)) p2 = 0;
+                }
+                ptr2 = p2;
+            } else if ((iter & 3U) == 0U && !liveFiring && snap.aimTrigger != 0) {
+                FFWorkerPollLiveTriggers(&snap, &liveFiring, &liveSighting);
+                if (liveFiring) {
+                    fireHoldUntilSec = now + 0.250;
+                }
+            }
+
+            if ((now - lastBoneRefreshSec) >= 0.0015 &&
                 snap.targetBoneTfAccess && snap.targetBoneTfIdx >= 0) {
                 FFVec3 liveBone = {0};
                 if (FFReadTransformHierarchyUncached(snap.targetBoneTfAccess, snap.targetBoneTfIdx, &liveBone) &&
                     isfinite(liveBone.x) && FFV3LenSq(liveBone) > 0.25f &&
                     FFV3Dist(liveBone, snap.targetWorld) < 2.0f) {
-                    snap.targetWorld = (FFVec3){liveBone.x, liveBone.y + snap.boneYBias, liveBone.z};
+                    if (snap.hasNeckBlend && snap.neckTfAccess && snap.neckTfIdx >= 0) {
+                        FFVec3 liveNeck = {0};
+                        if (FFReadTransformHierarchyUncached(snap.neckTfAccess, snap.neckTfIdx, &liveNeck) &&
+                            isfinite(liveNeck.x) && FFV3Dist(liveBone, liveNeck) >= 0.04f &&
+                            FFV3Dist(liveBone, liveNeck) <= 0.35f) {
+                            const float blend = 0.18f;
+                            snap.targetWorld = (FFVec3){
+                                liveBone.x + (liveNeck.x - liveBone.x) * blend,
+                                liveBone.y + (liveNeck.y - liveBone.y) * blend,
+                                liveBone.z + (liveNeck.z - liveBone.z) * blend
+                            };
+                        } else {
+                            snap.targetWorld = (FFVec3){liveBone.x, liveBone.y + snap.boneYBias, liveBone.z};
+                        }
+                    } else {
+                        snap.targetWorld = (FFVec3){liveBone.x, liveBone.y + snap.boneYBias, liveBone.z};
+                    }
                 }
                 lastBoneRefreshSec = now;
             }
 
-            if ((iter & 15U) == 0U || (!ptr0 && !ptr1)) {
-                uint64_t p0 = snap.lastAimOff ? FFStripTBI(FFProcReadU64(snap.localPlayer + snap.lastAimOff)) : 0;
-                uint64_t p1 = snap.auxAimOff ? FFStripTBI(FFProcReadU64(snap.localPlayer + snap.auxAimOff)) : 0;
-                if (FFIsUserPtr(p0)) ptr0 = p0;
-                if (FFIsUserPtr(p1) && p1 != ptr0) ptr1 = p1; else ptr1 = 0;
+            BOOL fireActive = (liveFiring || now < fireHoldUntilSec);
+            BOOL shouldWrite = snap.triggerSatisfied;
+            if (!shouldWrite) {
+                switch (snap.aimTrigger) {
+                    case 0: shouldWrite = YES; break;
+                    case 1: shouldWrite = fireActive; break;
+                    case 2: shouldWrite = liveSighting; break;
+                    default: shouldWrite = (fireActive || liveSighting); break;
+                }
             }
 
-            uint64_t objs[2] = {ptr0, ptr1};
-            for (int k = 0; k < 2; ++k) {
-                uint64_t obj = objs[k];
-                if (!FFIsUserPtr(obj)) continue;
-                FFVec3 curPt = {0};
-                if (!FFProcMemRead(obj + snap.pointOff, &curPt, sizeof(curPt))) continue;
-                if (!isfinite(curPt.x) || !isfinite(curPt.y) || !isfinite(curPt.z)) continue;
-                if (FFV3Dist(curPt, snap.targetWorld) < 0.015f) continue;
-                if (!FFReadValidObjectKlass(obj)) continue;
-                FFProcMemWriteNoReadback(obj + snap.pointOff, &snap.targetWorld, sizeof(snap.targetWorld));
+            if (!shouldWrite) {
+                // Armed inside FOV waiting for finger-down: 35us poll catches Bullet #1 before game consumes frame
+                usleep(35);
+                continue;
             }
-            usleep(180);
+
+            float distToTarget = FFV3Dist(snap.camPos, snap.targetWorld);
+            if (isfinite(distToTarget) && distToTarget >= 0.20f && distToTarget <= 350.0f &&
+                FFV3LenSq(snap.targetWorld) > 0.25f) {
+                // Zero-read tight write path (matches QBL W_Vec3_1b127c): overwrite ptr0 (+0xf18), ptr1 (+0xf20), ptr2 (mmek)
+                if (ptr0) FFProcMemWriteNoReadback(ptr0 + snap.pointOff, &snap.targetWorld, sizeof(snap.targetWorld));
+                if (ptr1) FFProcMemWriteNoReadback(ptr1 + snap.pointOff, &snap.targetWorld, sizeof(snap.targetWorld));
+                if (ptr2) FFProcMemWriteNoReadback(ptr2 + snap.pointOff, &snap.targetWorld, sizeof(snap.targetWorld));
+            }
+
+            if (fireActive) {
+                sched_yield(); // QBL overdrive while firing: zero usleep so every bullet in rapid bursts bends 100%
+            } else {
+                if ((iter & 63U) == 0U) usleep(45);
+                else sched_yield();
+            }
         }
     }
     return NULL;
@@ -2682,6 +2444,8 @@ static BOOL FFWriteSilentAimTarget(pid_t pid,
                                     uint64_t followCam,
                                     uint64_t targetPlayer,
                                     uint64_t targetBoneNode,
+                                    uint64_t neckBoneNode,
+                                    BOOL hasNeckBlend,
                                     float boneYBias,
                                     FFVec3 rayOrigin,
                                     FFVec3 targetWorld,
@@ -2698,7 +2462,7 @@ static BOOL FFWriteSilentAimTarget(pid_t pid,
     }
 
     BOOL canBulletTrack = (off->playerLastAimInfoOffset != 0 && off->aimInfoPointOffset != 0);
-    BOOL canVtableGadget = (FFIsUserPtr(localWeapon) && off->silentGadgetFn != 0 &&
+    BOOL canVtableGadget = (!canBulletTrack && FFIsUserPtr(localWeapon) && off->silentGadgetFn != 0 &&
                             (off->silentGadgetMode == 1 || off->silentGadgetMode == 2) &&
                             off->weaponAimVtableOffset != 0);
     if (!canBulletTrack && !canVtableGadget) {
@@ -2721,29 +2485,68 @@ static BOOL FFWriteSilentAimTarget(pid_t pid,
                (btCurrentlyActive || (gSilentPatch.active && gSilentPatch.activePID == pid))) {
         triggerActive = YES;
     }
-    if (!triggerActive) {
+
+    // Keep worker armed while enemy is inside FOV (if BulletTrack supported) so Bullet #1 bends on contact without waiting for HUD tick.
+    if (!triggerActive && !canBulletTrack) {
         FFClearSilentAimTarget(pid, localPlayer, followCam, off);
         return NO;
     }
 
     FFVec3 delta = FFV3Sub(targetWorld, rayOrigin);
     float dlen = FFV3Len(delta);
-    if (!isfinite(dlen) || dlen < 0.05f) {
+    if (!isfinite(dlen) || dlen < 0.20f || dlen > 350.0f) {
         FFClearSilentAimTarget(pid, localPlayer, followCam, off);
         return NO;
     }
 
-    // 1. Primary QBL Bullet Track (+0xf18 & +0xf20 -> +0x28 hitPoint, 12 bytes) + wake continuous worker
+    // 1. Primary QBL Bullet Track (+0xf18 & +0xf20 & MMEK->+0x28 -> +0x28 point, 12 bytes) + wake continuous worker
     BOOL btOK = NO;
     if (canBulletTrack) {
-        uint64_t obj0 = 0, obj1 = 0;
-        btOK = FFApplyBulletTrackPoint(localPlayer, off->playerLastAimInfoOffset, off->playerAuxAimInfoOffset,
-                                       off->aimInfoPointOffset, rayOrigin, targetWorld, &obj0, &obj1);
-        uint64_t boneTfAccess = 0;
-        int32_t boneTfIdx = -1;
+        uint64_t obj0 = 0, obj1 = 0, obj2 = 0;
+        btOK = FFApplyBulletTrackPoint(localPlayer, localWeapon,
+                                       off->playerLastAimInfoOffset, off->playerAuxAimInfoOffset,
+                                       off->weaponMmekOffset, off->mmekAimInfoOffset,
+                                       off->aimInfoPointOffset, rayOrigin, targetWorld,
+                                       triggerActive, &obj0, &obj1, &obj2);
+        uint64_t boneTfAccess = 0, neckTfAccess = 0;
+        int32_t boneTfIdx = -1, neckTfIdx = -1;
         if (targetBoneNode) {
             FFReadTransformHierarchyRef(targetBoneNode, off, &boneTfAccess, &boneTfIdx);
         }
+        if (hasNeckBlend && neckBoneNode) {
+            FFReadTransformHierarchyRef(neckBoneNode, off, &neckTfAccess, &neckTfIdx);
+        }
+
+        // Cache UCH virtual fire/scope button pointers per localPlayer so worker can poll fire at ~35us latency.
+        static uint64_t sCachedVbPlayer = 0;
+        static uint32_t sCachedVbGen = 0;
+        static uint64_t sFireVbs[3] = {0, 0, 0};
+        static uint64_t sScopeVbs[2] = {0, 0};
+        if (sCachedVbGen != gSceneResetGen || sCachedVbPlayer != localPlayer ||
+            (!sFireVbs[0] && !sFireVbs[1] && !sFireVbs[2])) {
+            sCachedVbGen = gSceneResetGen;
+            sCachedVbPlayer = localPlayer;
+            memset(sFireVbs, 0, sizeof(sFireVbs));
+            memset(sScopeVbs, 0, sizeof(sScopeVbs));
+            uint64_t uch = off->playerUserControlHandlerOffset
+                ? FFProcReadU64(localPlayer + off->playerUserControlHandlerOffset) : 0;
+            uint64_t arr = (FFIsUserPtr(uch) && off->uchCachedButtonsOffset)
+                ? FFProcReadU64(uch + off->uchCachedButtonsOffset) : 0;
+            if (FFIsUserPtr(arr)) {
+                uint32_t len = FFProcReadU32(arr + 0x18);
+                if (len > 45 && len <= 256) {
+                    uint64_t ptrs[48] = {0};
+                    if (FFProcMemRead(arr + 0x20, ptrs, 48U * sizeof(uint64_t))) {
+                        sFireVbs[0] = FFIsUserPtr(ptrs[18]) ? ptrs[18] : 0;
+                        sFireVbs[1] = FFIsUserPtr(ptrs[36]) ? ptrs[36] : 0;
+                        sFireVbs[2] = FFIsUserPtr(ptrs[44]) ? ptrs[44] : 0;
+                        sScopeVbs[0] = FFIsUserPtr(ptrs[31]) ? ptrs[31] : 0;
+                        sScopeVbs[1] = FFIsUserPtr(ptrs[45]) ? ptrs[45] : 0;
+                    }
+                }
+            }
+        }
+
         pthread_mutex_lock(&gSilentBTLock);
         if (!gSilentBTWorkerStarted) {
             pthread_t th;
@@ -2753,27 +2556,40 @@ static BOOL FFWriteSilentAimTarget(pid_t pid,
             }
         }
         gSilentBT.active = YES;
-        gSilentBT.workerEngaged = triggerActive;
+        gSilentBT.workerEngaged = YES;
+        gSilentBT.triggerSatisfied = triggerActive;
         gSilentBT.activePID = pid;
         gSilentBT.resetGen = gSceneResetGen;
+        gSilentBT.aimTrigger = aimTrigger;
         gSilentBT.localPlayer = localPlayer;
         gSilentBT.targetPlayer = targetPlayer;
         gSilentBT.targetBoneNode = targetBoneNode;
         gSilentBT.targetBoneTfAccess = boneTfAccess;
         gSilentBT.targetBoneTfIdx = boneTfIdx;
+        gSilentBT.neckTfAccess = neckTfAccess;
+        gSilentBT.neckTfIdx = neckTfIdx;
+        gSilentBT.hasNeckBlend = hasNeckBlend;
         gSilentBT.weaponPtr = FFIsUserPtr(localWeapon) ? localWeapon : 0;
         gSilentBT.aimObj0 = obj0;
         gSilentBT.aimObj1 = obj1;
+        gSilentBT.aimObj2 = obj2;
+        memcpy(gSilentBT.fireVbPtrs, sFireVbs, sizeof(sFireVbs));
+        memcpy(gSilentBT.scopeVbPtrs, sScopeVbs, sizeof(sScopeVbs));
+        gSilentBT.vbPressedOff = off->vbPressedOffset;
         gSilentBT.lastAimOff = off->playerLastAimInfoOffset;
         gSilentBT.auxAimOff = off->playerAuxAimInfoOffset;
         gSilentBT.pointOff = off->aimInfoPointOffset;
+        gSilentBT.weaponMmekOff = off->weaponMmekOffset;
+        gSilentBT.mmekAimOff = off->mmekAimInfoOffset;
         gSilentBT.stateObjOff = off->weaponStateObjOffset;
         gSilentBT.stateFiringOff = off->weaponStateIsFiringOffset;
+        gSilentBT.stateMgrOff = off->weaponStateMgrOffset;
+        gSilentBT.stateCurFiringOff = off->weaponStateCurFiringOffset;
         gSilentBT.boneYBias = boneYBias;
         gSilentBT.camPos = rayOrigin;
         gSilentBT.targetWorld = targetWorld;
-        gSilentBT.expiresAt = nowSec + 0.25;
-        atomic_store(&gSilentBTActiveAtomic, true);
+        gSilentBT.expiresAt = nowSec + 0.30;
+        atomic_store(&gSilentBTActiveAtomic, triggerActive ? true : false);
         pthread_cond_signal(&gSilentBTCond);
         pthread_mutex_unlock(&gSilentBTLock);
     } else {
@@ -2781,6 +2597,12 @@ static BOOL FFWriteSilentAimTarget(pid_t pid,
         memset(&gSilentBT, 0, sizeof(gSilentBT));
         atomic_store(&gSilentBTActiveAtomic, false);
         pthread_mutex_unlock(&gSilentBTLock);
+    }
+
+    if (!triggerActive) {
+        if (gSilentPatch.active) FFClearSilentVtablePatchOnly(pid);
+        gSilentTargetActive = NO;
+        return NO;
     }
 
     // 2. Optional clean non-IFix mode 1/2 AMLKJPOJPCL vtable steer
@@ -2897,11 +2719,13 @@ static BOOL FFWriteSilentAimTarget(pid_t pid,
 void FFSilentAimPostRenderPulse(const FFGameOffsets *off, BOOL silentEnabled, BOOL aimEnabled) {
     if (!silentEnabled || aimEnabled || !off) return;
     pthread_mutex_lock(&gSilentBTLock);
-    if (!gSilentBT.active || !gSilentBT.workerEngaged ||
+    if (!gSilentBT.active || !gSilentBT.workerEngaged || !gSilentBT.triggerSatisfied ||
         gSilentBT.resetGen != gSceneResetGen || !FFIsUserPtr(gSilentBT.localPlayer)) {
-        gSilentBT.active = NO;
-        gSilentBT.workerEngaged = NO;
-        atomic_store(&gSilentBTActiveAtomic, false);
+        if (!gSilentBT.active || gSilentBT.resetGen != gSceneResetGen) {
+            gSilentBT.active = NO;
+            gSilentBT.workerEngaged = NO;
+            atomic_store(&gSilentBTActiveAtomic, false);
+        }
         pthread_mutex_unlock(&gSilentBTLock);
         return;
     }
@@ -2917,7 +2741,6 @@ void FFSilentAimPostRenderPulse(const FFGameOffsets *off, BOOL silentEnabled, BO
         pthread_mutex_unlock(&gSilentBTLock);
         return;
     }
-    // Single instant post-render re-arm without sleeping on gGameQueue; continuous worker handles inter-frame pins
     FFVec3 targetPos = snap.targetWorld;
     if (snap.targetBoneNode) {
         FFVec3 liveBone = {0};
@@ -2926,8 +2749,9 @@ void FFSilentAimPostRenderPulse(const FFGameOffsets *off, BOOL silentEnabled, BO
             targetPos = (FFVec3){liveBone.x, liveBone.y + snap.boneYBias, liveBone.z};
         }
     }
-    FFApplyBulletTrackPoint(snap.localPlayer, snap.lastAimOff, snap.auxAimOff,
-                            snap.pointOff, snap.camPos, targetPos, NULL, NULL);
+    FFApplyBulletTrackPoint(snap.localPlayer, snap.weaponPtr, snap.lastAimOff, snap.auxAimOff,
+                            snap.weaponMmekOff, snap.mmekAimOff, snap.pointOff,
+                            snap.camPos, targetPos, YES, NULL, NULL, NULL);
 }
 
 static BOOL FFIsBotPlayerKlass(uint64_t klass, pid_t gamePID, const FFGameOffsets *off) {
@@ -3891,10 +3715,10 @@ BOOL FFSceneReadFrame(const FFTargetProcessInfo *procInfo,
         ? settings->espMaxDistance : 300.0f;
     outScene->rawPlayerCount = rawCount;
 
-    // 4. Collect active Gloo Walls (IceWalls) for both Skeleton occlusion & Aimbot wall filtering
+    // 4. Collect active Gloo Walls (IceWalls) ONLY when Aimbot/SilentAim needs occlusion checks
     FFIceWallOBB iceWalls[FF_MAX_ICEWALLS];
     int iceWallCount = 0;
-    if (settings && (settings->showSkeleton || settings->aimEnabled || settings->silentAimEnabled)) {
+    if (settings && (settings->aimEnabled || settings->silentAimEnabled)) {
         iceWallCount = FFCollectIceWalls(matchGame, off, iceWalls, FF_MAX_ICEWALLS);
     }
 
@@ -4098,10 +3922,10 @@ BOOL FFSceneReadFrame(const FFTargetProcessInfo *procInfo,
         BOOL enemyNearScreen = NO;
         if (projHead || projRoot) {
             CGFloat m = fmax(160.0, (CGFloat)baseFovRadius + 80.0);
-            BOOL headOn = (projHead && quickHW > 0.05f &&
+            BOOL headOn = (projHead && quickHW > 0.20f &&
                            quickHead.x >= -m && quickHead.x <= screenPts.width + m &&
                            quickHead.y >= -m && quickHead.y <= screenPts.height + m);
-            BOOL rootOn = (projRoot && quickRW > 0.05f &&
+            BOOL rootOn = (projRoot && quickRW > 0.20f &&
                            quickRoot.x >= -m && quickRoot.x <= screenPts.width + m &&
                            quickRoot.y >= -m && quickRoot.y <= screenPts.height + m);
             enemyNearScreen = (headOn || rootOn);
@@ -4151,14 +3975,17 @@ BOOL FFSceneReadFrame(const FFTargetProcessInfo *procInfo,
                 }
                 FFRecoverSkeletonFromHierarchy(off, poseNodePtrs, posePos, poseValid);
             }
-            if (poseSlot && poseSlot->expiresAt > frameNowSec) {
+            if (poseSlot && poseSlot->expiresAt > frameNowSec &&
+                FFV3Dist(poseSlot->rootWorld, rootWorld) <= 0.35f) {
                 for (NSUInteger b = 0; b < FFBoneRoot; ++b) {
-                    if (!poseValid[b] && poseSlot->poseValid[b]) {
+                    if (!poseValid[b] && poseSlot->poseValid[b] &&
+                        FFV3Dist(poseSlot->posePos[b], rootWorld) <= 1.85f) {
                         posePos[b] = poseSlot->posePos[b];
                         poseValid[b] = YES;
                     }
                 }
             }
+            FFSanitizePoseBones(rootWorld, posePos, poseValid);
         }
         if (!poseSlot && emptyPoseSlot >= 0) {
             poseSlot = &sPoseCache[emptyPoseSlot];
@@ -4174,7 +4001,7 @@ BOOL FFSceneReadFrame(const FFTargetProcessInfo *procInfo,
             poseSlot->playerPtr = p;
             poseSlot->expiresAt = frameNowSec + 0.25;
             if (!tfCacheHot || freshSlot) {
-                poseSlot->tfRefExpiresAt = frameNowSec + 1.50;
+                poseSlot->tfRefExpiresAt = frameNowSec + 3.50;
             }
             poseSlot->headWorld = headWorld;
             poseSlot->rootWorld = rootWorld;
@@ -4226,11 +4053,21 @@ BOOL FFSceneReadFrame(const FFTargetProcessInfo *procInfo,
 
         // Evaluate Aimbot / Silent Aim candidate inside FOV circle (nearest to player prioritized + crosshair proximity)
         if (wantAimOrSilent && enemyNearScreen && !(settings->aimIgnoreBots && isBot)) {
-            // Bias slightly (+0.055m) above `bone_Head` pivot to land dead-center inside `HeadCollider` sphere (not chest/neck)
+            // QBL-exact inner skull target: blend Head 15-18% toward Neck (never +5.5cm above crown) so bent shots register headshots reliably inside HeadCollider.
             FFVec3 baseHead = poseValid[FFBoneHead] ? posePos[FFBoneHead] : headWorld;
-            FFVec3 headAimPos = {baseHead.x, baseHead.y + 0.055f, baseHead.z};
-            if (!hasRealHead && !poseValid[FFBoneHead] && poseValid[FFBoneNeck]) {
-                headAimPos = (FFVec3){posePos[FFBoneNeck].x, posePos[FFBoneNeck].y + 0.14f, posePos[FFBoneNeck].z};
+            FFVec3 headAimPos = {baseHead.x, baseHead.y - 0.020f, baseHead.z};
+            if (poseValid[FFBoneNeck]) {
+                float hnDist = FFV3Dist(baseHead, posePos[FFBoneNeck]);
+                if (isfinite(hnDist) && hnDist >= 0.04f && hnDist <= 0.35f) {
+                    const float blend = 0.18f;
+                    headAimPos = (FFVec3){
+                        baseHead.x + (posePos[FFBoneNeck].x - baseHead.x) * blend,
+                        baseHead.y + (posePos[FFBoneNeck].y - baseHead.y) * blend,
+                        baseHead.z + (posePos[FFBoneNeck].z - baseHead.z) * blend
+                    };
+                }
+            } else if (!hasRealHead && !poseValid[FFBoneHead]) {
+                headAimPos = (FFVec3){baseHead.x, baseHead.y - 0.04f, baseHead.z};
             }
             FFVec3 neckAimPos = poseValid[FFBoneNeck]
                 ? posePos[FFBoneNeck]
@@ -4324,16 +4161,7 @@ BOOL FFSceneReadFrame(const FFTargetProcessInfo *procInfo,
                 FFVec3 bpos = posePos[b];
                 item.boneValid[b] = YES;
                 item.bonesWorld[b] = bpos;
-                BOOL occluded = NO;
-                if (iceWallCount > 0) {
-                    for (int w = 0; w < iceWallCount; ++w) {
-                        if (FFSegmentIntersectsOBB(rayOrigin, bpos, &iceWalls[w])) {
-                            occluded = YES;
-                            break;
-                        }
-                    }
-                }
-                item.boneOccluded[b] = occluded;
+                item.boneOccluded[b] = NO;
             }
         }
 
@@ -4467,10 +4295,12 @@ BOOL FFSceneReadFrame(const FFTargetProcessInfo *procInfo,
         }
         uint64_t chosenBoneNode = (effectiveBoneMode == 1) ? bestAimNeckNode
                                 : ((effectiveBoneMode == 2) ? bestAimChestNode : bestAimHeadNode);
-        float chosenYBias = (effectiveBoneMode == 0) ? 0.055f : 0.0f;
+        BOOL useNeckBlend = (effectiveBoneMode == 0 && bestAimNeckNode != 0);
+        float chosenYBias = (effectiveBoneMode == 0) ? -0.020f : 0.0f;
         outScene->silentAimLocked = FFWriteSilentAimTarget(procInfo->pid, procInfo->unityFrameworkBase,
                                                            localPlayer, localWeapon, followCam, bestAimPlayer,
-                                                           chosenBoneNode, chosenYBias,
+                                                           chosenBoneNode, bestAimNeckNode, useNeckBlend,
+                                                           chosenYBias,
                                                            silentRayOrigin, bestAimWorld, settings->aimTrigger,
                                                            isFiring, isSighting, off);
     } else {
@@ -4491,7 +4321,7 @@ BOOL FFSceneReadFrame(const FFTargetProcessInfo *procInfo,
                 -(freshW2C.m[8] * freshW2C.m[12] + freshW2C.m[9] * freshW2C.m[13] + freshW2C.m[10] * freshW2C.m[14]),
             };
         }
-        int refreshCap = (pendingCount < 12) ? pendingCount : 12;
+        int refreshCap = pendingCount;
         BOOL wantSkelRefresh = (settings && settings->showSkeleton);
         for (int ri = 0; ri < refreshCap; ++ri) {
             FFPendingPlayer3D *it = &pending[ri];
@@ -4520,6 +4350,7 @@ BOOL FFSceneReadFrame(const FFTargetProcessInfo *procInfo,
                         it->bonesWorld[b] = fb;
                     }
                 }
+                FFSanitizePoseBones(it->rootWorld, it->bonesWorld, it->boneValid);
             }
         }
     }
@@ -4530,8 +4361,8 @@ BOOL FFSceneReadFrame(const FFTargetProcessInfo *procInfo,
         CGPoint headPt = CGPointZero, rootPt = CGPointZero;
         float headW = 0, rootW = 0;
         FFVec3 topWorld = {it->headWorld.x, it->headWorld.y + 0.22f, it->headWorld.z};
-        BOOL hasHeadPt = FFProjectWorldToScreen(&viewProj, topWorld, screenPts, &headPt, &headW);
-        BOOL hasRootPt = FFProjectWorldToScreen(&viewProj, it->rootWorld, screenPts, &rootPt, &rootW);
+        BOOL hasHeadPt = FFProjectWorldToScreen(&viewProj, topWorld, screenPts, &headPt, &headW) && (headW >= 0.20f);
+        BOOL hasRootPt = FFProjectWorldToScreen(&viewProj, it->rootWorld, screenPts, &rootPt, &rootW) && (rootW >= 0.20f);
         if (!hasHeadPt && !hasRootPt) continue;
 
         FFPlayerSnapshot snap = {0};
@@ -4562,10 +4393,10 @@ BOOL FFSceneReadFrame(const FFTargetProcessInfo *procInfo,
                 if (!it->boneValid[b]) continue;
                 CGPoint bpt = CGPointZero;
                 float bw = 0;
-                if (FFProjectWorldToScreen(&viewProj, it->bonesWorld[b], screenPts, &bpt, &bw)) {
+                if (FFProjectWorldToScreen(&viewProj, it->bonesWorld[b], screenPts, &bpt, &bw) && bw >= 0.20f) {
                     snap.bones[b].valid = YES;
                     snap.bones[b].screenPos = bpt;
-                    snap.bones[b].occluded = it->boneOccluded[b];
+                    snap.bones[b].occluded = NO;
                 }
             }
         }

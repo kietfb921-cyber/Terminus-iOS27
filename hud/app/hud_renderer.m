@@ -7,6 +7,11 @@ static inline BOOL HUDIsPointPlausible(CGPoint pt) {
     return isfinite(pt.x) && isfinite(pt.y) && fabs(pt.x) < 6000.0 && fabs(pt.y) < 6000.0;
 }
 
+static inline BOOL HUDRectContainsPoint(CGRect r, CGPoint p) {
+    return p.x >= CGRectGetMinX(r) && p.x <= CGRectGetMaxX(r) &&
+           p.y >= CGRectGetMinY(r) && p.y <= CGRectGetMaxY(r);
+}
+
 static inline CGFloat HUDSnapPx(CGFloat v, CGFloat scale) {
     return (scale > 0.5) ? (round(v * scale) / scale) : round(v);
 }
@@ -132,7 +137,7 @@ void HUDBuildVectorFrame(const FFSceneSnapshot *scene,
 
     CGPoint topCenter = CGPointMake(logicalW * 0.5, 0.0);
     CGRect screenRect = CGRectMake(0.0, 0.0, logicalW, logicalH);
-    CGRect boxCullRect = CGRectInset(screenRect, -32.0, -32.0);
+    CGRect boxCenterSafe = CGRectInset(screenRect, -4.0, -4.0);
 
     HUDCandEnemy cands[FF_MAX_PLAYERS];
     int candCount = 0;
@@ -146,7 +151,7 @@ void HUDBuildVectorFrame(const FFSceneSnapshot *scene,
                       isfinite(box.origin.x) && isfinite(box.origin.y) &&
                       isfinite(box.size.width) && isfinite(box.size.height) &&
                       box.size.width >= 2.0 && box.size.height >= 4.0 &&
-                      box.size.width < 3000.0 && box.size.height < 3000.0;
+                      box.size.width < 1200.0 && box.size.height < 1400.0;
         if (!hasBox && (p->hasHead || p->hasRoot)) {
             CGPoint anchor = p->hasHead ? p->headScreen : p->rootScreen;
             if (!HUDIsPointPlausible(anchor)) continue;
@@ -160,14 +165,16 @@ void HUDBuildVectorFrame(const FFSceneSnapshot *scene,
         }
         if (!hasBox) continue;
 
-        BOOL boxInView = CGRectIntersectsRect(box, boxCullRect);
+        CGPoint boxCenter = CGPointMake(CGRectGetMidX(box), CGRectGetMidY(box));
+        BOOL boxInView = CGRectIntersectsRect(box, screenRect) &&
+                         HUDRectContainsPoint(boxCenterSafe, boxCenter);
         if (!boxInView) continue;
 
         BOOL hasTracer = NO;
         CGPoint tp0 = CGPointZero, tp1 = CGPointZero;
-        if (settings->showLine && CGRectIntersectsRect(box, screenRect)) {
+        if (settings->showLine) {
             CGPoint targetTop = CGPointMake(CGRectGetMidX(box), CGRectGetMinY(box));
-            if (HUDIsPointPlausible(targetTop)) {
+            if (HUDIsPointPlausible(targetTop) && HUDRectContainsPoint(screenRect, targetTop)) {
                 tp0 = topCenter;
                 tp1 = targetTop;
                 if (HUDClipSegmentToRect(&tp0, &tp1, screenRect)) {
@@ -228,8 +235,10 @@ void HUDBuildVectorFrame(const FFSceneSnapshot *scene,
 
         if (c->boxInView) {
             CGRect snappedBox = HUDSnapRectPx(c->box, screenScale);
+            CGFloat boxW = CGRectGetWidth(snappedBox);
+            CGFloat boxH = CGRectGetHeight(snappedBox);
             dst->boxInnerFrame = snappedBox;
-            dst->boxOuterFrame = CGRectInset(snappedBox, -0.7, -0.7);
+            dst->boxOuterFrame = HUDSnapRectPx(CGRectInset(snappedBox, -1.0, -1.0), screenScale);
 
             int32_t maxHp = p->maxHp > 0 ? p->maxHp : 200;
             float pct = (float)p->hp / (float)maxHp;
@@ -237,20 +246,20 @@ void HUDBuildVectorFrame(const FFSceneSnapshot *scene,
             if (pct > 1.0f) pct = 1.0f;
 
             CGFloat barW = 3.0;
-            CGFloat barGap = 3.6;
-            CGFloat barH = fmax(10.0, CGRectGetHeight(snappedBox));
+            CGFloat barGap = 4.0;
+            CGFloat barH = fmax(10.0, boxH);
             CGFloat barX = HUDSnapPx(CGRectGetMinX(snappedBox) - barGap - barW, screenScale);
             CGFloat barY = CGRectGetMinY(snappedBox);
-            dst->hpTrackFrame = CGRectMake(barX, barY, barW, barH);
-            CGFloat fillH = fmax(0.0, (barH - 1.2) * pct);
+            dst->hpTrackFrame = HUDSnapRectPx(CGRectMake(barX, barY, barW, barH), screenScale);
+            CGFloat fillH = fmax(0.0, (barH - 1.0) * pct);
             dst->hpFillFrame = (fillH >= 0.5)
-                ? CGRectMake(barX + 0.6, barY + barH - 0.6 - fillH, barW - 1.2, fillH)
+                ? HUDSnapRectPx(CGRectMake(barX + 0.5, barY + barH - 0.5 - fillH, barW - 1.0, fillH), screenScale)
                 : CGRectZero;
             dst->hpBand = HUDSelectHealthBand(pct);
 
             CGFloat midX = HUDSnapPx(CGRectGetMidX(snappedBox), screenScale);
-            dst->namePos = CGPointMake(midX, HUDSnapPx(CGRectGetMinY(snappedBox) - 9.0, screenScale));
-            dst->distPos = CGPointMake(midX, HUDSnapPx(CGRectGetMaxY(snappedBox) + 8.5, screenScale));
+            dst->namePos = CGPointMake(midX, HUDSnapPx(CGRectGetMinY(snappedBox) - 9.5, screenScale));
+            dst->distPos = CGPointMake(midX, HUDSnapPx(CGRectGetMaxY(snappedBox) + 9.0, screenScale));
 
             const char *nm = (p->name[0] != '\0') ? p->name : "Player";
             strlcpy(dst->name, nm, sizeof(dst->name));
@@ -258,21 +267,27 @@ void HUDBuildVectorFrame(const FFSceneSnapshot *scene,
             snprintf(dst->distStr, sizeof(dst->distStr), "%dm", (int)dst->distMetersRounded);
 
             if (settings->showSkeleton && outFrame->skelSegCount < HUD_MAX_SKEL_SEGS) {
+                CGRect skelFence = CGRectInset(snappedBox, -(boxW * 0.70 + 10.0), -(boxH * 0.28 + 10.0));
+                double maxSegLen = fmax(42.0, boxH * 1.15);
                 for (size_t ch = 0; ch < kBoneChainCount && outFrame->skelSegCount < HUD_MAX_SKEL_SEGS; ++ch) {
                     const HUDBoneChain *chain = &kBoneChains[ch];
                     const FFBonePoint *prevPt = NULL;
                     for (size_t k = 0; k < chain->count && outFrame->skelSegCount < HUD_MAX_SKEL_SEGS; ++k) {
                         FFBoneSlot slotIdx = chain->slots[k];
                         const FFBonePoint *curPt = &p->bones[slotIdx];
-                        if (!curPt->valid || !HUDIsPointPlausible(curPt->screenPos)) {
+                        if (!curPt->valid || !HUDIsPointPlausible(curPt->screenPos) ||
+                            !HUDRectContainsPoint(skelFence, curPt->screenPos)) {
                             // Fallback shoulder bridge if UpperArm is absent
                             if (slotIdx == FFBoneLeftUpperArm && p->bones[FFBoneLeftShoulder].valid &&
-                                HUDIsPointPlausible(p->bones[FFBoneLeftShoulder].screenPos)) {
+                                HUDIsPointPlausible(p->bones[FFBoneLeftShoulder].screenPos) &&
+                                HUDRectContainsPoint(skelFence, p->bones[FFBoneLeftShoulder].screenPos)) {
                                 curPt = &p->bones[FFBoneLeftShoulder];
                             } else if (slotIdx == FFBoneRightUpperArm && p->bones[FFBoneRightShoulder].valid &&
-                                       HUDIsPointPlausible(p->bones[FFBoneRightShoulder].screenPos)) {
+                                       HUDIsPointPlausible(p->bones[FFBoneRightShoulder].screenPos) &&
+                                       HUDRectContainsPoint(skelFence, p->bones[FFBoneRightShoulder].screenPos)) {
                                 curPt = &p->bones[FFBoneRightShoulder];
                             } else {
+                                prevPt = NULL;
                                 continue;
                             }
                         }
@@ -280,14 +295,14 @@ void HUDBuildVectorFrame(const FFSceneSnapshot *scene,
                             double dx = curPt->screenPos.x - prevPt->screenPos.x;
                             double dy = curPt->screenPos.y - prevPt->screenPos.y;
                             double len = hypot(dx, dy);
-                            if (len >= 1.5 && len < 2200.0) {
+                            if (len >= 1.5 && len <= maxSegLen) {
                                 HUDVectorSkelSeg *seg = &outFrame->skelSegs[outFrame->skelSegCount++];
-                                seg->len = len + 1.0;
+                                seg->len = len;
                                 seg->cosA = dx / len;
                                 seg->sinA = dy / len;
                                 seg->mid = CGPointMake((prevPt->screenPos.x + curPt->screenPos.x) * 0.5,
                                                        (prevPt->screenPos.y + curPt->screenPos.y) * 0.5);
-                                seg->occluded = (prevPt->occluded && curPt->occluded);
+                                seg->occluded = NO;
                             }
                         }
                         prevPt = curPt;

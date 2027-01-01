@@ -752,10 +752,15 @@ static BOOL SBRunSetupInSpringBoard(const RCSpringBoardSessionOps *ops,
 
     uint64_t sigShadowOffset = 0;
     ops->sendMsg(ops->ctx, protoLayer, "methodSignatureForSelector:", 1, selShOff, 0, 0, 0, &sigShadowOffset, error);
-    uint64_t invZeroShadow = sigShadowOffset ? SBCreateInvSig(ops, sigShadowOffset, protoTextLayer, "setShadowOffset:", error) : 0;
-    if (invZeroShadow) {
-        SB_CHECK(SBKeep(ops, keepAlive, invZeroShadow, error));
-        SB_CHECK(ops->sendMsg(ops->ctx, invZeroShadow, "setArgument:atIndex:", 2, gSB.ctrlVA + kSBCtrlZero16B, 2, 0, 0, NULL, error));
+    uint64_t crispShadowOffVA = SBBumpAlloc(16);
+    if (crispShadowOffVA) {
+        CGSize sharpOff = CGSizeMake(0.75, 0.75);
+        FFProcMemWriteForTarget(&gSB.target, crispShadowOffVA, &sharpOff, sizeof(sharpOff));
+    }
+    uint64_t invSharpShadow = sigShadowOffset ? SBCreateInvSig(ops, sigShadowOffset, protoTextLayer, "setShadowOffset:", error) : 0;
+    if (invSharpShadow) {
+        SB_CHECK(SBKeep(ops, keepAlive, invSharpShadow, error));
+        SB_CHECK(ops->sendMsg(ops->ctx, invSharpShadow, "setArgument:atIndex:", 2, crispShadowOffVA ?: (gSB.ctrlVA + kSBCtrlZero16B), 2, 0, 0, NULL, error));
     }
 
     // 2. Active SpringBoard UIWindowScene
@@ -834,9 +839,9 @@ static BOOL SBRunSetupInSpringBoard(const RCSpringBoardSessionOps *ops,
     if (!caAlignCenter) caAlignCenter = SBMakeStr(ops, strCls, keepAlive, "center", error);
     if (!caTruncEnd)    caTruncEnd    = SBMakeStr(ops, strCls, keepAlive, "end", error);
 
-    uint64_t fontHeader = SBMakeCTFont(ops, strCls, ctFontCreateFn, difftimeFn, keepAlive, "HelveticaNeue-Bold", 21, error);
-    uint64_t fontName   = SBMakeCTFont(ops, strCls, ctFontCreateFn, difftimeFn, keepAlive, "HelveticaNeue-Bold", 11, error);
-    uint64_t fontDist   = SBMakeCTFont(ops, strCls, ctFontCreateFn, difftimeFn, keepAlive, "HelveticaNeue-Medium", 10, error);
+    uint64_t fontHeader = SBMakeCTFont(ops, strCls, ctFontCreateFn, difftimeFn, keepAlive, "HelveticaNeue-Bold", 20, error);
+    uint64_t fontName   = SBMakeCTFont(ops, strCls, ctFontCreateFn, difftimeFn, keepAlive, "HelveticaNeue-Bold", 12, error);
+    uint64_t fontDist   = SBMakeCTFont(ops, strCls, ctFontCreateFn, difftimeFn, keepAlive, "HelveticaNeue-Bold", 11, error);
     uint64_t fontTest   = SBMakeCTFont(ops, strCls, ctFontCreateFn, difftimeFn, keepAlive, "HelveticaNeue-Medium", 12, error);
 
     CGFloat portW = gSB.portraitBounds.width;
@@ -919,6 +924,7 @@ static BOOL SBRunSetupInSpringBoard(const RCSpringBoardSessionOps *ops,
 
     uint64_t secLayer = 0;
     SB_CHECK(ops->sendMsg(ops->ctx, secContainer, "layer", 0, 0, 0, 0, 0, &secLayer, error) && secLayer);
+    SBSetLayerKVCNum(ops, secLayer, cfNumberCreateFn, keepAlive, numCache, gSB.kContentsScale, scale, NULL);
 
     if (allowsHitSel) {
         uint64_t vlist[4] = {overlayWin, secField, secCanvas, testBanner};
@@ -963,6 +969,7 @@ static BOOL SBRunSetupInSpringBoard(const RCSpringBoardSessionOps *ops,
         SB_CHECK(SBKeep(ops, keepAlive, g, error));
         ops->sendMsg(ops->ctx, g, "setMasksToBounds:", 1, 0, 0, 0, 0, NULL, error);
         if (allowsHitSel) ops->sendMsg(ops->ctx, g, "setAllowsHitTesting:", 1, 0, 0, 0, 0, NULL, error);
+        SBSetLayerKVCNum(ops, g, cfNumberCreateFn, keepAlive, numCache, gSB.kContentsScale, scale, NULL);
         SB_CHECK(ops->sendMsg(ops->ctx, espRootLayer, "addSublayer:", 1, g, 0, 0, 0, NULL, error));
         *grpTargets[gi] = g;
     }
@@ -974,8 +981,8 @@ static BOOL SBRunSetupInSpringBoard(const RCSpringBoardSessionOps *ops,
     SB_CHECK(SBKeep(ops, keepAlive, fovOuter, error) && SBKeep(ops, keepAlive, fovInner, error));
     ops->sendMsg(ops->ctx, fovOuter, "setBorderColor:", 1, cgBlack, 0, 0, 0, NULL, error);
     ops->sendMsg(ops->ctx, fovInner, "setBorderColor:", 1, cgWhite, 0, 0, 0, NULL, error);
-    SBSetLayerKVCNum(ops, fovOuter, cfNumberCreateFn, keepAlive, numCache, gSB.kBorderWidth, 2.1, NULL);
-    SBSetLayerKVCNum(ops, fovInner, cfNumberCreateFn, keepAlive, numCache, gSB.kBorderWidth, 1.1, NULL);
+    SBSetLayerKVCNum(ops, fovOuter, cfNumberCreateFn, keepAlive, numCache, gSB.kBorderWidth, 2.0, NULL);
+    SBSetLayerKVCNum(ops, fovInner, cfNumberCreateFn, keepAlive, numCache, gSB.kBorderWidth, 1.0, NULL);
     SBSetLayerKVCNum(ops, fovOuter, cfNumberCreateFn, keepAlive, numCache, gSB.kContentsScale, scale, NULL);
     SBSetLayerKVCNum(ops, fovInner, cfNumberCreateFn, keepAlive, numCache, gSB.kContentsScale, scale, NULL);
     ops->sendMsg(ops->ctx, fovOuter, "setAllowsEdgeAntialiasing:", 1, 1, 0, 0, 0, NULL, error);
@@ -988,18 +995,18 @@ static BOOL SBRunSetupInSpringBoard(const RCSpringBoardSessionOps *ops,
     SB_CHECK(ops->sendMsg(ops->ctx, textLayerCls, "new", 0, 0, 0, 0, 0, &headerLayer, error) && headerLayer);
     SB_CHECK(SBKeep(ops, keepAlive, headerLayer, error));
     if (fontHeader) ops->sendMsg(ops->ctx, headerLayer, "setFont:", 1, fontHeader, 0, 0, 0, NULL, error);
-    SBSetLayerKVCNum(ops, headerLayer, cfNumberCreateFn, keepAlive, numCache, gSB.kFontSize, 21.0, NULL);
+    SBSetLayerKVCNum(ops, headerLayer, cfNumberCreateFn, keepAlive, numCache, gSB.kFontSize, 20.0, NULL);
     SBSetLayerKVCNum(ops, headerLayer, cfNumberCreateFn, keepAlive, numCache, gSB.kContentsScale, scale, NULL);
     ops->sendMsg(ops->ctx, headerLayer, "setForegroundColor:", 1, cgCrimson, 0, 0, 0, NULL, error);
     if (caAlignCenter) ops->sendMsg(ops->ctx, headerLayer, "setAlignmentMode:", 1, caAlignCenter, 0, 0, 0, NULL, error);
     ops->sendMsg(ops->ctx, headerLayer, "setWrapped:", 1, 0, 0, 0, 0, NULL, error);
     ops->sendMsg(ops->ctx, headerLayer, "setMasksToBounds:", 1, 0, 0, 0, 0, NULL, error);
     ops->sendMsg(ops->ctx, headerLayer, "setShadowColor:", 1, cgBlack, 0, 0, 0, NULL, error);
-    SBSetLayerKVCNum(ops, headerLayer, cfNumberCreateFn, keepAlive, numCache, gSB.kShadowOpacity, 1.0, NULL);
-    SBSetLayerKVCNum(ops, headerLayer, cfNumberCreateFn, keepAlive, numCache, gSB.kShadowRadius, 0.55, NULL);
-    if (invZeroShadow) {
-        ops->sendMsg(ops->ctx, invZeroShadow, "setTarget:", 1, headerLayer, 0, 0, 0, NULL, error);
-        ops->sendMsg(ops->ctx, invZeroShadow, "invoke", 0, 0, 0, 0, 0, NULL, error);
+    SBSetLayerKVCNum(ops, headerLayer, cfNumberCreateFn, keepAlive, numCache, gSB.kShadowOpacity, 0.95, NULL);
+    SBSetLayerKVCNum(ops, headerLayer, cfNumberCreateFn, keepAlive, numCache, gSB.kShadowRadius, 0.0, NULL);
+    if (invSharpShadow) {
+        ops->sendMsg(ops->ctx, invSharpShadow, "setTarget:", 1, headerLayer, 0, 0, 0, NULL, error);
+        ops->sendMsg(ops->ctx, invSharpShadow, "invoke", 0, 0, 0, 0, 0, NULL, error);
     }
     SBSetLayerBoundsAndPos(ops, headerLayer, NO, cfNumberCreateFn, keepAlive, numCache, kBW, kBH, kPX, kPY,
                            portH * 0.5, 44.0, 240.0, 28.0, NULL);
@@ -1045,13 +1052,13 @@ static BOOL SBRunSetupInSpringBoard(const RCSpringBoardSessionOps *ops,
         gVecShadow.enemies[i].nameDirtyIdx = 1;
         gVecShadow.enemies[i].distDirtyIdx = 1;
         gVecShadow.enemies[i].hpFillCGCol = cgHpGreen;
-        gVecShadow.enemies[i].tracerBounds = CGRectMake(0.0, 0.0, 1.0, 2.3);
+        gVecShadow.enemies[i].tracerBounds = CGRectMake(0.0, 0.0, 1.0, 1.4);
         gVecShadow.enemies[i].tracerTx = CGAffineTransformIdentity;
     }
     for (int k = 0; k < HUD_MAX_SKEL_SEGS; ++k) {
         gVecShadow.skel[k].hidden = 1;
         gVecShadow.skel[k].bgCGCol = cgWhite;
-        gVecShadow.skel[k].bounds = CGRectMake(0.0, 0.0, 1.0, 2.4);
+        gVecShadow.skel[k].bounds = CGRectMake(0.0, 0.0, 1.0, 1.4);
         gVecShadow.skel[k].tx = CGAffineTransformIdentity;
     }
     SB_CHECK(FFProcMemWriteForTarget(&gSB.target, gSB.vecVA, &gVecShadow, sizeof(gVecShadow)));
@@ -1080,13 +1087,15 @@ static BOOL SBRunSetupInSpringBoard(const RCSpringBoardSessionOps *ops,
                  SBKeep(ops, keepAlive, tracerL[i],   error) && SBKeep(ops, keepAlive, nameL[i], error) &&
                  SBKeep(ops, keepAlive, distL[i], error));
 
-        // Box outer (black) + inner (white)
+        // Box outer (black) + inner (white) - pixel crisp without edge blur
         ops->sendMsg(ops->ctx, boxOuterL[i], "setBorderColor:", 1, cgBlack, 0, 0, 0, NULL, error);
         ops->sendMsg(ops->ctx, boxInnerL[i], "setBorderColor:", 1, cgWhite, 0, 0, 0, NULL, error);
-        SBSetLayerKVCNum(ops, boxOuterL[i], cfNumberCreateFn, keepAlive, numCache, gSB.kBorderWidth, 1.85, NULL);
-        SBSetLayerKVCNum(ops, boxInnerL[i], cfNumberCreateFn, keepAlive, numCache, gSB.kBorderWidth, 0.95, NULL);
+        SBSetLayerKVCNum(ops, boxOuterL[i], cfNumberCreateFn, keepAlive, numCache, gSB.kBorderWidth, 2.0, NULL);
+        SBSetLayerKVCNum(ops, boxInnerL[i], cfNumberCreateFn, keepAlive, numCache, gSB.kBorderWidth, 1.0, NULL);
         SBSetLayerKVCNum(ops, boxOuterL[i], cfNumberCreateFn, keepAlive, numCache, gSB.kContentsScale, scale, NULL);
         SBSetLayerKVCNum(ops, boxInnerL[i], cfNumberCreateFn, keepAlive, numCache, gSB.kContentsScale, scale, NULL);
+        ops->sendMsg(ops->ctx, boxOuterL[i], "setAllowsEdgeAntialiasing:", 1, 0, 0, 0, 0, NULL, error);
+        ops->sendMsg(ops->ctx, boxInnerL[i], "setAllowsEdgeAntialiasing:", 1, 0, 0, 0, 0, NULL, error);
         ops->sendMsg(ops->ctx, boxOuterL[i], "setHidden:", 1, 1, 0, 0, 0, NULL, error);
         ops->sendMsg(ops->ctx, boxInnerL[i], "setHidden:", 1, 1, 0, 0, 0, NULL, error);
         ops->sendMsg(ops->ctx, boxesGroup, "addSublayer:", 1, boxOuterL[i], 0, 0, 0, NULL, error);
@@ -1095,19 +1104,23 @@ static BOOL SBRunSetupInSpringBoard(const RCSpringBoardSessionOps *ops,
         // HP Track + Fill
         ops->sendMsg(ops->ctx, hpTrackL[i], "setBackgroundColor:", 1, cgHpTrack, 0, 0, 0, NULL, error);
         ops->sendMsg(ops->ctx, hpTrackL[i], "setBorderColor:", 1, cgBlack, 0, 0, 0, NULL, error);
-        SBSetLayerKVCNum(ops, hpTrackL[i], cfNumberCreateFn, keepAlive, numCache, gSB.kBorderWidth, 0.65, NULL);
+        SBSetLayerKVCNum(ops, hpTrackL[i], cfNumberCreateFn, keepAlive, numCache, gSB.kBorderWidth, 0.5, NULL);
+        SBSetLayerKVCNum(ops, hpTrackL[i], cfNumberCreateFn, keepAlive, numCache, gSB.kContentsScale, scale, NULL);
+        SBSetLayerKVCNum(ops, hpFillL[i],  cfNumberCreateFn, keepAlive, numCache, gSB.kContentsScale, scale, NULL);
+        ops->sendMsg(ops->ctx, hpTrackL[i], "setAllowsEdgeAntialiasing:", 1, 0, 0, 0, 0, NULL, error);
+        ops->sendMsg(ops->ctx, hpFillL[i],  "setAllowsEdgeAntialiasing:", 1, 0, 0, 0, 0, NULL, error);
         ops->sendMsg(ops->ctx, hpFillL[i],  "setBackgroundColor:", 1, cgHpGreen, 0, 0, 0, NULL, error);
         ops->sendMsg(ops->ctx, hpTrackL[i], "setHidden:", 1, 1, 0, 0, 0, NULL, error);
         ops->sendMsg(ops->ctx, hpFillL[i],  "setHidden:", 1, 1, 0, 0, 0, NULL, error);
         ops->sendMsg(ops->ctx, hpGroup, "addSublayer:", 1, hpTrackL[i], 0, 0, 0, NULL, error);
         ops->sendMsg(ops->ctx, hpGroup, "addSublayer:", 1, hpFillL[i], 0, 0, 0, NULL, error);
 
-        // Name & Distance 3x Retina CATextLayer
+        // Name & Distance 3x Retina CATextLayer (sharp 1px drop shadow, 0 blur radius)
         for (int ti = 0; ti < 2; ++ti) {
             uint64_t tly = (ti == 0) ? nameL[i] : distL[i];
             if (ti == 0 && fontName) ops->sendMsg(ops->ctx, tly, "setFont:", 1, fontName, 0, 0, 0, NULL, error);
             if (ti == 1 && fontDist) ops->sendMsg(ops->ctx, tly, "setFont:", 1, fontDist, 0, 0, 0, NULL, error);
-            SBSetLayerKVCNum(ops, tly, cfNumberCreateFn, keepAlive, numCache, gSB.kFontSize, (ti == 0) ? 11.0 : 10.0, NULL);
+            SBSetLayerKVCNum(ops, tly, cfNumberCreateFn, keepAlive, numCache, gSB.kFontSize, (ti == 0) ? 12.0 : 11.0, NULL);
             SBSetLayerKVCNum(ops, tly, cfNumberCreateFn, keepAlive, numCache, gSB.kContentsScale, scale, NULL);
             ops->sendMsg(ops->ctx, tly, "setForegroundColor:", 1, (ti == 0) ? cgWhite : cgIceCyan, 0, 0, 0, NULL, error);
             if (caAlignCenter) ops->sendMsg(ops->ctx, tly, "setAlignmentMode:", 1, caAlignCenter, 0, 0, 0, NULL, error);
@@ -1115,24 +1128,24 @@ static BOOL SBRunSetupInSpringBoard(const RCSpringBoardSessionOps *ops,
             ops->sendMsg(ops->ctx, tly, "setWrapped:", 1, 0, 0, 0, 0, NULL, error);
             ops->sendMsg(ops->ctx, tly, "setMasksToBounds:", 1, 0, 0, 0, 0, NULL, error);
             ops->sendMsg(ops->ctx, tly, "setShadowColor:", 1, cgBlack, 0, 0, 0, NULL, error);
-            SBSetLayerKVCNum(ops, tly, cfNumberCreateFn, keepAlive, numCache, gSB.kShadowOpacity, 1.0, NULL);
-            SBSetLayerKVCNum(ops, tly, cfNumberCreateFn, keepAlive, numCache, gSB.kShadowRadius, 0.45, NULL);
-            if (invZeroShadow) {
-                ops->sendMsg(ops->ctx, invZeroShadow, "setTarget:", 1, tly, 0, 0, 0, NULL, error);
-                ops->sendMsg(ops->ctx, invZeroShadow, "invoke", 0, 0, 0, 0, 0, NULL, error);
+            SBSetLayerKVCNum(ops, tly, cfNumberCreateFn, keepAlive, numCache, gSB.kShadowOpacity, 0.95, NULL);
+            SBSetLayerKVCNum(ops, tly, cfNumberCreateFn, keepAlive, numCache, gSB.kShadowRadius, 0.0, NULL);
+            if (invSharpShadow) {
+                ops->sendMsg(ops->ctx, invSharpShadow, "setTarget:", 1, tly, 0, 0, 0, NULL, error);
+                ops->sendMsg(ops->ctx, invSharpShadow, "invoke", 0, 0, 0, 0, 0, NULL, error);
             }
             SBSetLayerBoundsAndPos(ops, tly, NO, cfNumberCreateFn, keepAlive, numCache, kBW, kBH, kPX, kPY,
-                                   0.0, 0.0, (ti == 0) ? 156.0 : 88.0, (ti == 0) ? 16.0 : 14.0, NULL);
+                                   0.0, 0.0, (ti == 0) ? 164.0 : 96.0, (ti == 0) ? 16.0 : 14.0, NULL);
             ops->sendMsg(ops->ctx, tly, "setHidden:", 1, 1, 0, 0, 0, NULL, error);
         }
         ops->sendMsg(ops->ctx, namesGroup, "addSublayer:", 1, nameL[i], 0, 0, 0, NULL, error);
         ops->sendMsg(ops->ctx, distsGroup, "addSublayer:", 1, distL[i], 0, 0, 0, NULL, error);
 
-        // Tracer line CALayer
+        // Tracer line CALayer (crisp 1.4pt line)
         ops->sendMsg(ops->ctx, tracerL[i], "setBackgroundColor:", 1, cgWhite, 0, 0, 0, NULL, error);
         ops->sendMsg(ops->ctx, tracerL[i], "setBorderColor:", 1, cgBlack, 0, 0, 0, NULL, error);
-        SBSetLayerKVCNum(ops, tracerL[i], cfNumberCreateFn, keepAlive, numCache, gSB.kBorderWidth, 0.65, NULL);
-        SBSetLayerKVCNum(ops, tracerL[i], cfNumberCreateFn, keepAlive, numCache, gSB.kCornerRadius, 1.15, NULL);
+        SBSetLayerKVCNum(ops, tracerL[i], cfNumberCreateFn, keepAlive, numCache, gSB.kBorderWidth, 0.35, NULL);
+        SBSetLayerKVCNum(ops, tracerL[i], cfNumberCreateFn, keepAlive, numCache, gSB.kCornerRadius, 0.5, NULL);
         SBSetLayerKVCNum(ops, tracerL[i], cfNumberCreateFn, keepAlive, numCache, gSB.kContentsScale, scale, NULL);
         ops->sendMsg(ops->ctx, tracerL[i], "setAllowsEdgeAntialiasing:", 1, 1, 0, 0, 0, NULL, error);
         ops->sendMsg(ops->ctx, tracerL[i], "setHidden:", 1, 1, 0, 0, 0, NULL, error);
@@ -1143,7 +1156,7 @@ static BOOL SBRunSetupInSpringBoard(const RCSpringBoardSessionOps *ops,
         }
     }
 
-    // Allocate skeleton segment pool (60 segments)
+    // Allocate skeleton segment pool (60 crisp thin segments)
     SB_PROG(0.78f, @"Đang tạo GPU Skeleton Pool 60 đoạn xương...");
     uint64_t skelL[HUD_MAX_SKEL_SEGS] = {0};
     for (int k = 0; k < HUD_MAX_SKEL_SEGS; ++k) {
@@ -1151,8 +1164,8 @@ static BOOL SBRunSetupInSpringBoard(const RCSpringBoardSessionOps *ops,
         SB_CHECK(SBKeep(ops, keepAlive, skelL[k], error));
         ops->sendMsg(ops->ctx, skelL[k], "setBackgroundColor:", 1, cgWhite, 0, 0, 0, NULL, error);
         ops->sendMsg(ops->ctx, skelL[k], "setBorderColor:", 1, cgBlack, 0, 0, 0, NULL, error);
-        SBSetLayerKVCNum(ops, skelL[k], cfNumberCreateFn, keepAlive, numCache, gSB.kBorderWidth, 0.65, NULL);
-        SBSetLayerKVCNum(ops, skelL[k], cfNumberCreateFn, keepAlive, numCache, gSB.kCornerRadius, 1.20, NULL);
+        SBSetLayerKVCNum(ops, skelL[k], cfNumberCreateFn, keepAlive, numCache, gSB.kBorderWidth, 0.35, NULL);
+        SBSetLayerKVCNum(ops, skelL[k], cfNumberCreateFn, keepAlive, numCache, gSB.kCornerRadius, 0.5, NULL);
         SBSetLayerKVCNum(ops, skelL[k], cfNumberCreateFn, keepAlive, numCache, gSB.kContentsScale, scale, NULL);
         ops->sendMsg(ops->ctx, skelL[k], "setAllowsEdgeAntialiasing:", 1, 1, 0, 0, 0, NULL, error);
         ops->sendMsg(ops->ctx, skelL[k], "setHidden:", 1, 1, 0, 0, 0, NULL, error);
@@ -1544,8 +1557,8 @@ static void _SBOverlayPushVectorLocked(const HUDVectorFrame *f) {
     // FOV Circle contiguous block [fovOuterFrame .. fovBorderCGCol] (1 KRW write instead of 5)
     if (f->showFov) {
         double fovR = (double)f->fovRadius;
-        next.fovOuterFrame = CGRectInset(f->fovFrame, -0.55, -0.55);
-        next.fovOuterCornerRadius = fovR + 0.55;
+        next.fovOuterFrame = CGRectInset(f->fovFrame, -1.0, -1.0);
+        next.fovOuterCornerRadius = fovR + 1.0;
         next.fovFrame = f->fovFrame;
         next.fovCornerRadius = fovR;
         next.fovBorderCGCol = f->fovLocked ? gSB.cgColRedBright : gSB.cgColWhite;
@@ -1628,7 +1641,7 @@ static void _SBOverlayPushVectorLocked(const HUDVectorFrame *f) {
 
         next.enemies[i].tracerHidden = e->showTracer ? 0 : 1;
         if (e->showTracer) {
-            next.enemies[i].tracerBounds = CGRectMake(0.0, 0.0, e->tracerLen, 2.3);
+            next.enemies[i].tracerBounds = CGRectMake(0.0, 0.0, e->tracerLen, 1.4);
             next.enemies[i].tracerTx = (CGAffineTransform){e->tracerCos, e->tracerSin, -e->tracerSin, e->tracerCos, e->tracerMid.x, e->tracerMid.y};
         }
         changed |= SBWriteDelta(es + eGeoStart,
@@ -1654,8 +1667,8 @@ static void _SBOverlayPushVectorLocked(const HUDVectorFrame *f) {
             } else {
                 const HUDVectorSkelSeg *s = &f->skelSegs[k];
                 next.skel[k].hidden = 0;
-                next.skel[k].bgCGCol = s->occluded ? gSB.cgColRedBright : gSB.cgColWhite;
-                next.skel[k].bounds = CGRectMake(0.0, 0.0, s->len, 2.4);
+                next.skel[k].bgCGCol = gSB.cgColWhite;
+                next.skel[k].bounds = CGRectMake(0.0, 0.0, s->len, 1.4);
                 next.skel[k].tx = (CGAffineTransform){s->cosA, s->sinA, -s->sinA, s->cosA, s->mid.x, s->mid.y};
             }
             if (!SBEqBytes(&next.skel[k], &gVecShadow.skel[k], sizeof(next.skel[0]))) {

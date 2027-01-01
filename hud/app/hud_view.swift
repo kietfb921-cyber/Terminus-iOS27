@@ -21,9 +21,7 @@ struct AstraSettingsSignature: Equatable {
     var wideCamFOV: Double
     var aimEnabled: Bool
     var silentAimEnabled: Bool
-    var speedFireEnabled: Bool
-    var noRecoilEnabled: Bool
-    var noSpreadEnabled: Bool
+    var fastReloadEnabled: Bool
     var noReloadEnabled: Bool
     var hideFromCapture: Bool
     var showAimFov: Bool
@@ -64,9 +62,7 @@ final class AstraHUDModel: ObservableObject {
     @Published var wideCamFOV: Double = 60.0
     @Published var aimEnabled: Bool = false
     @Published var silentAimEnabled: Bool = false
-    @Published var speedFireEnabled: Bool = false
-    @Published var noRecoilEnabled: Bool = false
-    @Published var noSpreadEnabled: Bool = false
+    @Published var fastReloadEnabled: Bool = false
     @Published var noReloadEnabled: Bool = false
     @Published var hideFromCapture: Bool = true
     @Published var showAimFov: Bool = true
@@ -91,13 +87,11 @@ final class AstraHUDModel: ObservableObject {
         static let espMaxDistance  = "AstraHUD.espMaxDistance"
         static let wideCamEnabled  = "AstraHUD.wideCamEnabled"
         static let wideCamFOV      = "AstraHUD.wideCamFOV"
-        static let aimEnabled       = "AstraHUD.aimEnabled"
-        static let silentAimEnabled = "AstraHUD.silentAimEnabled"
-        static let speedFireEnabled = "AstraHUD.speedFireEnabled"
-        static let noRecoilEnabled  = "AstraHUD.noRecoilEnabled"
-        static let noSpreadEnabled  = "AstraHUD.noSpreadEnabled"
-        static let noReloadEnabled  = "AstraHUD.noReloadEnabled"
-        static let hideFromCapture  = "AstraHUD.hideFromCapture"
+        static let aimEnabled        = "AstraHUD.aimEnabled"
+        static let silentAimEnabled  = "AstraHUD.silentAimEnabled"
+        static let fastReloadEnabled = "AstraHUD.fastReloadEnabled"
+        static let noReloadEnabled   = "AstraHUD.noReloadEnabled"
+        static let hideFromCapture   = "AstraHUD.hideFromCapture"
         static let showAimFov      = "AstraHUD.showAimFov"
         static let aimIgnoreBots   = "AstraHUD.aimIgnoreBots"
         static let aimFovRadius    = "AstraHUD.aimFovRadius"
@@ -149,10 +143,8 @@ final class AstraHUDModel: ObservableObject {
         if aimEnabled && silentAimEnabled {
             silentAimEnabled = false
         }
-        speedFireEnabled = Self.loadBool(DefaultsKey.speedFireEnabled, defaultVal: false)
-        noRecoilEnabled  = Self.loadBool(DefaultsKey.noRecoilEnabled, defaultVal: false)
-        noSpreadEnabled  = Self.loadBool(DefaultsKey.noSpreadEnabled, defaultVal: false)
-        noReloadEnabled  = Self.loadBool(DefaultsKey.noReloadEnabled, defaultVal: false)
+        fastReloadEnabled = Self.loadBool(DefaultsKey.fastReloadEnabled, defaultVal: false)
+        noReloadEnabled   = Self.loadBool(DefaultsKey.noReloadEnabled, defaultVal: false)
         hideFromCapture  = Self.loadBool(DefaultsKey.hideFromCapture, defaultVal: true)
         showAimFov      = Self.loadBool(DefaultsKey.showAimFov, defaultVal: true)
         aimIgnoreBots   = Self.loadBool(DefaultsKey.aimIgnoreBots, defaultVal: false)
@@ -178,9 +170,7 @@ final class AstraHUDModel: ObservableObject {
         ud.set(wideCamFOV, forKey: DefaultsKey.wideCamFOV)
         ud.set(aimEnabled, forKey: DefaultsKey.aimEnabled)
         ud.set(silentAimEnabled, forKey: DefaultsKey.silentAimEnabled)
-        ud.set(speedFireEnabled, forKey: DefaultsKey.speedFireEnabled)
-        ud.set(noRecoilEnabled, forKey: DefaultsKey.noRecoilEnabled)
-        ud.set(noSpreadEnabled, forKey: DefaultsKey.noSpreadEnabled)
+        ud.set(fastReloadEnabled, forKey: DefaultsKey.fastReloadEnabled)
         ud.set(noReloadEnabled, forKey: DefaultsKey.noReloadEnabled)
         ud.set(hideFromCapture, forKey: DefaultsKey.hideFromCapture)
         ud.set(showAimFov, forKey: DefaultsKey.showAimFov)
@@ -207,9 +197,7 @@ final class AstraHUDModel: ObservableObject {
             wideCamFOV: wideCamFOV,
             aimEnabled: aimEnabled,
             silentAimEnabled: silentAimEnabled && !aimEnabled,
-            speedFireEnabled: speedFireEnabled,
-            noRecoilEnabled: noRecoilEnabled,
-            noSpreadEnabled: noSpreadEnabled,
+            fastReloadEnabled: fastReloadEnabled,
             noReloadEnabled: noReloadEnabled,
             hideFromCapture: hideFromCapture,
             showAimFov: showAimFov,
@@ -275,9 +263,7 @@ final class AstraHUDModel: ObservableObject {
             wideCamFOV: Float(wideCamFOV),
             aimEnabled: aimEnabled,
             silentAimEnabled: silentAimEnabled && !aimEnabled,
-            speedFireEnabled: speedFireEnabled,
-            noRecoilEnabled: noRecoilEnabled,
-            noSpreadEnabled: noSpreadEnabled,
+            fastReloadEnabled: fastReloadEnabled,
             noReloadEnabled: noReloadEnabled,
             hideFromCapture: hideFromCapture,
             showAimFov: showAimFov,
@@ -324,9 +310,7 @@ final class AstraHUDModel: ObservableObject {
                 self.wideCamFOV = Double(updated.wideCamFOV)
                 self.aimEnabled = updated.aimEnabled
                 self.silentAimEnabled = updated.silentAimEnabled && !updated.aimEnabled
-                self.speedFireEnabled = updated.speedFireEnabled
-                self.noRecoilEnabled = updated.noRecoilEnabled
-                self.noSpreadEnabled = updated.noSpreadEnabled
+                self.fastReloadEnabled = updated.fastReloadEnabled
                 self.noReloadEnabled = updated.noReloadEnabled
                 self.hideFromCapture = updated.hideFromCapture
                 self.showAimFov = updated.showAimFov
@@ -910,10 +894,8 @@ struct AstraSettingsSheet: View {
                 }
                 .pickerStyle(.segmented)
             }
-            toggleRow("Tốc Độ Bắn (Speed Fire X2)", isOn: $model.speedFireEnabled)
-            toggleRow("Không Giật (No Recoil)", isOn: $model.noRecoilEnabled)
-            toggleRow("Đạn Thẳng (No Spread)", isOn: $model.noSpreadEnabled)
-            toggleRow("Vô Hạn Đạn / No Reload", isOn: $model.noReloadEnabled)
+            toggleRow("Không Thay Đạn (No Reload)", isOn: $model.noReloadEnabled)
+            toggleRow("Thay Đạn Nhanh (Fast Reload)", isOn: $model.fastReloadEnabled)
             toggleRow("Hiện Vòng FOV", isOn: $model.showAimFov)
             toggleRow("Bỏ Qua Bot", isOn: $model.aimIgnoreBots)
             toggleRow("Ngẫu Nhiên Xương (Random Bone)", isOn: $model.randomBoneEnabled)

@@ -600,9 +600,7 @@ static FFHUDSettings AstraToFFSettings(AstraHUDConfig c) {
         .wideCamFOV = c.wideCamFOV,
         .aimEnabled = aimOn,
         .silentAimEnabled = silentOn,
-        .speedFireEnabled = (BOOL)c.speedFireEnabled,
-        .noRecoilEnabled = (BOOL)c.noRecoilEnabled,
-        .noSpreadEnabled = (BOOL)c.noSpreadEnabled,
+        .fastReloadEnabled = (BOOL)c.fastReloadEnabled,
         .noReloadEnabled = (BOOL)c.noReloadEnabled,
         .hideFromCapture = (BOOL)c.hideFromCapture,
         .showAimFov = (BOOL)c.showAimFov,
@@ -632,9 +630,7 @@ static AstraHUDConfig AstraFromFFSettings(FFHUDSettings s) {
         .wideCamFOV = s.wideCamFOV,
         .aimEnabled = aimOn,
         .silentAimEnabled = silentOn,
-        .speedFireEnabled = s.speedFireEnabled != NO,
-        .noRecoilEnabled = s.noRecoilEnabled != NO,
-        .noSpreadEnabled = s.noSpreadEnabled != NO,
+        .fastReloadEnabled = s.fastReloadEnabled != NO,
         .noReloadEnabled = s.noReloadEnabled != NO,
         .hideFromCapture = s.hideFromCapture != NO,
         .showAimFov = s.showAimFov != NO,
@@ -1023,8 +1019,7 @@ static void AstraRunGameTickAsync(void) {
 
     BOOL wantFrameWork = (settingsSnap.espEnabled || settingsSnap.wideCamEnabled ||
                           settingsSnap.aimEnabled || settingsSnap.silentAimEnabled ||
-                          settingsSnap.speedFireEnabled || settingsSnap.noRecoilEnabled ||
-                          settingsSnap.noSpreadEnabled || settingsSnap.noReloadEnabled);
+                          settingsSnap.fastReloadEnabled || settingsSnap.noReloadEnabled);
     if (!wantFrameWork && sHadFrameWork && procSnap.pid > 1 && atomic_load(&gHasValidOffsets)) {
         FFSceneSnapshot cleanupScene = {0};
         FFSceneReadFrame(&procSnap, &offSnap, &settingsSnap, logicalSz, &cleanupScene);
@@ -1077,15 +1072,12 @@ static void AstraRunGameTickAsync(void) {
                                        gInMatchMetaAttempts < 6 &&
                                        gInMatchStagnantAttempts < 2 &&
                                        (nowMs - gLastInMatchMetaMs) >= 3000);
-            BOOL needEssentialCombat = (offSnap.zeroFloatGadgetFn == 0 || offSnap.voidRetGadgetFn == 0 ||
-                                        offSnap.weaponOrigAimFn == 0 || offSnap.gameVarDefTiRVA == 0);
             uint64_t retryIntervalMs = (sCombatProbeAttempts < 3) ? 3000ULL : 7000ULL;
-            BOOL wantCombatProbe = ((!offSnap.hasFullCombatTunings || offSnap.gunFeelRecoilCount == 0 ||
-                                     offSnap.attrIsAmmoFreeOffset == 0 || offSnap.weaponCurAmmoOffset == 0 ||
+            BOOL wantCombatProbe = ((!offSnap.hasFullCombatTunings ||
+                                     offSnap.attrShootNoReloadOffset == 0 ||
                                      offSnap.attrReloadScaleOffset == 0 ||
-                                     (offSnap.reloadScaleIsFdiv == 0 && sCombatProbeAttempts < 2) ||
-                                     needEssentialCombat) &&
-                                    (sCombatProbeAttempts < 3 || (needEssentialCombat && sCombatProbeAttempts < 6)) &&
+                                     (offSnap.reloadScaleIsFdiv == 0 && sCombatProbeAttempts < 2)) &&
+                                    (sCombatProbeAttempts < 3) &&
                                     (nowMs - sLastCombatProbeMs >= retryIntervalMs));
 
             if ((wantInMatchUpgrade || wantCombatProbe) && !scene.localFiring && !atomic_load(&gLocalFiringNow) && gMetaQueue) {
@@ -1217,8 +1209,7 @@ static void AstraRunGameTickAsync(void) {
                 }
             }
             if (scene.featureLog[0] &&
-                (settingsSnap.speedFireEnabled || settingsSnap.noRecoilEnabled ||
-                 settingsSnap.noSpreadEnabled || settingsSnap.noReloadEnabled)) {
+                (settingsSnap.fastReloadEnabled || settingsSnap.noReloadEnabled)) {
                 static char sLastFeatLog[192] = {0};
                 if (strcmp(sLastFeatLog, scene.featureLog) != 0) {
                     strlcpy(sLastFeatLog, scene.featureLog, sizeof(sLastFeatLog));
@@ -1375,8 +1366,8 @@ static void AstraProcessOneTick(void) {
     int32_t enemies = atomic_load(&gLastEnemies);
     BOOL interacting = SBOverlayIsInteracting();
 
-    // Poll SpringBoard orientation at ~10 Hz (or immediately on interaction / first ticks) to avoid hot-path IPC readback stalls
-    if (interacting || gLoopCounter <= 2 || (gLoopCounter % 6) == 0) {
+    // Poll SpringBoard orientation at ~10 Hz (every 12 ticks at 120Hz) or immediately on interaction to avoid IPC stalls
+    if (interacting || gLoopCounter <= 2 || (gLoopCounter % 12) == 0) {
         SBLiveHUDState sbState = {0};
         NSString *sbStatusLine = nil;
         if (attached) {
@@ -1428,8 +1419,8 @@ static void AstraProcessOneTick(void) {
         return;
     }
 
-    // Match native 60Hz VSync (QBL cadence): keeps ESP smooth without starving KRW socket carrier
-    uint64_t gameDiv = inMatch ? 1 : (attached ? 6 : 60);
+    // Match 120Hz VSync CADisplayLink cadence for minimal ESP camera-pan latency
+    uint64_t gameDiv = inMatch ? 1 : (attached ? 12 : 120);
     if ((gLoopCounter % gameDiv) == 0 || !gGameQueue) {
         AstraEnsureQueues();
         if (!atomic_exchange(&gGameTickBusy, true)) {
@@ -1555,8 +1546,8 @@ void AstraHUDLaunch(AstraHUDConfig initialConfig,
             gTickTimer = nil;
         }
         gTickTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, gWorkQueue);
-        uint64_t intervalNs = 16666667ULL; // Exact 60Hz (16.67ms) cadence matching display VSync & avoiding KRW saturation
-        dispatch_source_set_timer(gTickTimer, dispatch_time(DISPATCH_TIME_NOW, intervalNs), intervalNs, 1000 * NSEC_PER_USEC);
+        uint64_t intervalNs = 8333333ULL; // 120Hz (8.33ms) sampling synchronized with SpringBoard VSync CADisplayLink
+        dispatch_source_set_timer(gTickTimer, dispatch_time(DISPATCH_TIME_NOW, intervalNs), intervalNs, 500 * NSEC_PER_USEC);
         dispatch_source_set_event_handler(gTickTimer, ^{
             AstraProcessOneTick();
         });
