@@ -1049,11 +1049,13 @@ static void AstraRunGameTickAsync(void) {
                     AstraEmitLog(line);
                 });
             }
-            if (settingsSnap.silentAimEnabled && !settingsSnap.aimEnabled && offSnap.silentGadgetFn == 0) {
+            if (settingsSnap.silentAimEnabled && !settingsSnap.aimEnabled &&
+                offSnap.silentGadgetFn == 0 &&
+                (offSnap.playerLastAimInfoOffset == 0 || offSnap.aimInfoPointOffset == 0)) {
                 static pid_t sLoggedSilentMissPID = -1;
                 if (sLoggedSilentMissPID != procSnap.pid) {
                     sLoggedSilentMissPID = procSnap.pid;
-                    AstraEmitLog(@"[Silent] Chưa tìm được gadget đạn đuổi — đang tiếp tục dò nền...");
+                    AstraEmitLog(@"[Silent] Chưa tìm được offset AimInfo đạn đuổi — đang tiếp tục dò nền...");
                 }
             }
 
@@ -1077,10 +1079,7 @@ static void AstraRunGameTickAsync(void) {
                                        gInMatchMetaAttempts < 6 &&
                                        gInMatchStagnantAttempts < 2 &&
                                        (nowMs - gLastInMatchMetaMs) >= 3000);
-            BOOL needEssentialCombat = (offSnap.silentGadgetFn == 0 ||
-                                        offSnap.zeroFloatGadgetFn == 0 ||
-                                        offSnap.voidRetGadgetFn == 0 ||
-                                        offSnap.weaponOrigAimFn == 0);
+            BOOL needEssentialCombat = (offSnap.zeroFloatGadgetFn == 0 || offSnap.weaponOrigAimFn == 0);
             uint64_t retryIntervalMs = (sCombatProbeAttempts < 6) ? 2500ULL : 6000ULL;
             BOOL wantCombatProbe = ((!offSnap.hasFullCombatTunings || offSnap.gunFeelRecoilCount == 0 ||
                                      offSnap.odcgFloatOffset == 0 || offSnap.weaponScatterCount == 0 ||
@@ -1193,6 +1192,9 @@ static void AstraRunGameTickAsync(void) {
                     }
                 }
             }
+            if (settingsSnap.silentAimEnabled && !settingsSnap.aimEnabled && scene.silentAimLocked) {
+                FFSilentAimPostRenderPulse(&offSnap, settingsSnap.silentAimEnabled, settingsSnap.aimEnabled);
+            }
             if (!needOverlayDraw) {
                 atomic_store(&gInMatchEmptyDrawCount, 1000);
             } else if (!didDraw) {
@@ -1210,8 +1212,9 @@ static void AstraRunGameTickAsync(void) {
                 static BOOL sLoggedSilentLock = NO;
                 if (!sLoggedSilentLock) {
                     sLoggedSilentLock = YES;
-                    AstraEmitLog([NSString stringWithFormat:@"[Silent] Bẻ đạn không rung tâm đã kích hoạt (bone=%d, mode=%d)",
-                                  (int)settingsSnap.aimBone, (int)offSnap.silentGadgetMode]);
+                    AstraEmitLog([NSString stringWithFormat:@"[Silent] Bẻ đạn không rung tâm đã kích hoạt (bone=%d, mode=%d, bt=%d)",
+                                  (int)settingsSnap.aimBone, (int)offSnap.silentGadgetMode,
+                                  (offSnap.playerLastAimInfoOffset && offSnap.aimInfoPointOffset) ? 1 : 0]);
                 }
             }
             if (scene.featureLog[0] &&
@@ -1374,7 +1377,7 @@ static void AstraProcessOneTick(void) {
     BOOL interacting = SBOverlayIsInteracting();
 
     // Poll SpringBoard orientation at ~10 Hz (or immediately on interaction / first ticks) to avoid hot-path IPC readback stalls
-    if (interacting || gLoopCounter <= 2 || (gLoopCounter % 6) == 0) {
+    if (interacting || gLoopCounter <= 2 || (gLoopCounter % 12) == 0) {
         SBLiveHUDState sbState = {0};
         NSString *sbStatusLine = nil;
         if (attached) {
@@ -1426,8 +1429,8 @@ static void AstraProcessOneTick(void) {
         return;
     }
 
-    // Full 60Hz (every 16.67ms tick) in-match for ultra-smooth ESP tracking & tight Aimbot!
-    uint64_t gameDiv = inMatch ? 1 : (attached ? 6 : 60);
+    // Full 120Hz (every 8.33ms tick) in-match for ultra-low-latency ESP & high-rate Bullet Track pulse!
+    uint64_t gameDiv = inMatch ? 1 : (attached ? 12 : 120);
     if ((gLoopCounter % gameDiv) == 0 || !gGameQueue) {
         AstraEnsureQueues();
         if (!atomic_exchange(&gGameTickBusy, true)) {
@@ -1553,7 +1556,7 @@ void AstraHUDLaunch(AstraHUDConfig initialConfig,
             gTickTimer = nil;
         }
         gTickTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, gWorkQueue);
-        uint64_t intervalNs = 16666667ULL; // Exact 60Hz (16.67ms) cadence
+        uint64_t intervalNs = 8333333ULL; // Exact 120Hz (8.33ms) ProMotion cadence
         dispatch_source_set_timer(gTickTimer, dispatch_time(DISPATCH_TIME_NOW, intervalNs), intervalNs, 500 * NSEC_PER_USEC);
         dispatch_source_set_event_handler(gTickTimer, ^{
             AstraProcessOneTick();

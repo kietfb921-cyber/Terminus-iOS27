@@ -2763,6 +2763,8 @@ static BOOL FFTryDecodeVec4GetterGadget(uint64_t fnAddr,
             (ins & 0x3fe00c00U) == 0x38000000U || (ins & 0x3fe00c00U) == 0x3c000000U) {
             return NO;
         }
+        // Strict whitelist: reject any unhandled opcode so control-flow / arithmetic / calls never leak false positives
+        return NO;
     }
     return NO;
 }
@@ -3218,73 +3220,6 @@ static void FFResolveSilentAimAndAmmoOffsets(const FFIL2CPPContext *ctx,
         }
     }
 
-    // 3b. Fast-path Silent Aim gadget: UnityEngine.Vector4::get_negativeInfinity / positiveInfinity or Color::get_magenta / cyan / gray
-    uint32_t fastTids[2] = {vec4Tid, colorTid};
-    static const char *const kFastVec4Getters[2] = {"get_negativeInfinity", "get_positiveInfinity"};
-    static const char *const kFastColorGetters[3] = {"get_magenta", "get_cyan", "get_gray"};
-    for (int fti = 0; fti < 2 && ioOffsets->silentGadgetFn == 0; ++fti) {
-        uint32_t ftid = fastTids[fti];
-        if (ftid == UINT32_MAX) continue;
-        for (int imIdx = 0; imIdx < imgCnt && ioOffsets->silentGadgetFn == 0; ++imIdx) {
-            const FFCodeGenImg *img = &imgs[imIdx];
-            if (ftid < img->typeStart || ftid >= img->typeEnd) continue;
-            uint32_t vu[24] = {0};
-            if (!FFReadTypeDef(ctx, ftid, vu)) continue;
-            uint32_t mStart = vu[9], mCnt = vu[16] & 0xffffU;
-            if (mStart == 0xffffffffU || mCnt == 0) continue;
-            int nGetters = (fti == 0) ? 2 : 3;
-            const char *const *getters = (fti == 0) ? kFastVec4Getters : kFastColorGetters;
-            for (int si = 0; si < nGetters && ioOffsets->silentGadgetFn == 0; ++si) {
-                char mnBuf[64] = {0};
-                for (uint32_t k = 0; k < mCnt; ++k) {
-                    uint32_t m[10] = {0};
-                    if (!FFReadMethodDef(ctx, mStart + k, m)) break;
-                    if (((m[9] >> 16) & 0xffU) != 0 || (m[8] & 0x0010U) == 0) continue;
-                    if (strcmp(FFMetaCStr(ctx, m[0], mnBuf, sizeof(mnBuf)), getters[si]) != 0) continue;
-                    uint32_t rid = m[7] & 0xffffffU;
-                    if (rid < 1 || rid > img->methodCount) continue;
-                    uint64_t fn = 0;
-                    if (!FFProcReadU64Retry(img->methodPtrs + (uint64_t)(rid - 1) * 8ULL, &fn)) continue;
-                    if (fn > 0 && fn < 0x10000000ULL) fn += mr->ufBase;
-                    if (fn < mr->textStart || fn >= mr->textEnd) continue;
-                    FFVec4GadgetInfo gi = {0};
-                    if (FFTryDecodeVec4GetterGadget(fn, mr, isPatchedFn, &gi) &&
-                        gi.mode == 3 && gi.staticTiRVA != 0 && gi.vecOff <= 0x2000U) {
-                        uint64_t clsPtr = 0, sf = 0;
-                        uint32_t cctor = 0;
-                        uint64_t words[2] = {0, 0};
-                        if (FFProcReadU64Retry(mr->ufBase + gi.staticTiRVA, &clsPtr)) {
-                            clsPtr &= 0x0000ffffffffffffULL;
-                            if (clsPtr >= 0x100000000ULL && clsPtr < 0x0000800000000000ULL &&
-                                FFProcReadU32Retry(clsPtr + 0xe0U, &cctor) && cctor != 0 &&
-                                FFProcReadU64Retry(clsPtr + 0xb8U, &sf)) {
-                                sf &= 0x0000ffffffffffffULL;
-                                if (sf >= 0x100000000ULL && sf < 0x0000800000000000ULL &&
-                                    FFProcMemReadRetry(sf + gi.vecOff, words, sizeof(words))) {
-                                    uint64_t w0 = words[0] & 0x0000ffffffffffffULL;
-                                    uint64_t w1 = words[1] & 0x0000ffffffffffffULL;
-                                    BOOL anyPtr = (w0 >= 0x100000000ULL && w0 < 0x0000800000000000ULL) ||
-                                                  (w1 >= 0x100000000ULL && w1 < 0x0000800000000000ULL);
-                                    if (!anyPtr) {
-                                        ioOffsets->silentGadgetFn = fn;
-                                        ioOffsets->silentGadgetMode = gi.mode;
-                                        ioOffsets->silentGadgetPtrOff = gi.ptrOff;
-                                        ioOffsets->silentGadgetVecOff = gi.vecOff;
-                                        ioOffsets->silentGadgetStaticTiRVA = gi.staticTiRVA;
-                                        FFLog(logger, @"[SilentProbe] FAST %s voff=%#x orig=%#llx -> gadget=%#llx mode=3 vec=%#x tiRVA=%#llx",
-                                              getters[si], ioOffsets->weaponAimVtableOffset,
-                                              ioOffsets->weaponOrigAimFn, fn, gi.vecOff, gi.staticTiRVA);
-                                        return;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
     uint8_t *retCache = calloc(1, typeCap); // 0=unknown, 1=non-4F, 2=4F HFA
     if (!retCache) return;
 
@@ -3379,8 +3314,9 @@ static void FFResolveSilentAimAndAmmoOffsets(const FFIL2CPPContext *ctx,
                 FFVec4GadgetInfo gi = {0};
                 if (!FFTryDecodeVec4GetterGadget(fn, mr, isPatchedFn, &gi)) continue;
                 dbgDecCnt++;
-                // Static methods cannot read `this` (mode 1/2), whereas instance methods CAN safely return static vectors (mode 3)
-                if (isStatic && gi.mode != 3) continue;
+                // Strictly reject IFix-wrapped gadgets and mode=3 StaticFields mutations;
+                // QBL Bullet Track handles Silent Aim cleanly with zero static-field or IFix risk.
+                if (gi.usedIFix || (gi.mode != 1 && gi.mode != 2) || isStatic) continue;
 
                 if (gi.mode == 1) {
                     BOOL isWeaponTid = NO;
@@ -3476,88 +3412,12 @@ static void FFResolveSilentAimAndAmmoOffsets(const FFIL2CPPContext *ctx,
                         }
                     }
                     if (!accepted2) dbgRej2++;
-                } else if (gi.mode == 3 && (bestNoIFix[2] == 0 || bestIFix[2] == 0)) {
-                    char nsBuf[96] = {0}, clBuf[96] = {0}, mnBuf[96] = {0};
-                    const char *tns = FFMetaCStr(ctx, u[1], nsBuf, sizeof(nsBuf));
-                    const char *tnm = FFMetaCStr(ctx, u[0], clBuf, sizeof(clBuf));
-                    const char *mnm = FFMetaCStr(ctx, m[0], mnBuf, sizeof(mnBuf));
-                    BOOL safeUnityInfColor = (strcmp(tns, "UnityEngine") == 0 &&
-                        ((strcmp(tnm, "Vector4") == 0 && (strcmp(mnm, "get_negativeInfinity") == 0 || strcmp(mnm, "get_positiveInfinity") == 0)) ||
-                         (strcmp(tnm, "Color") == 0 && (strcmp(mnm, "get_magenta") == 0 || strcmp(mnm, "get_cyan") == 0 || strcmp(mnm, "get_gray") == 0 || strcmp(mnm, "get_grey") == 0))));
-                    BOOL nameOk = safeUnityInfColor ||
-                        (strncmp(tns, "UnityEngine", 11) != 0 && strncmp(tns, "TMPro", 5) != 0 &&
-                         strcmp(tnm, "GameVarDef") != 0 && strcmp(tnm, "Color") != 0 &&
-                         strcmp(tnm, "Color32") != 0 && strcmp(tnm, "Quaternion") != 0 &&
-                         strcmp(tnm, "Vector4") != 0 && strcmp(tnm, "Rect") != 0 &&
-                         strcmp(tnm, "Bounds") != 0 && strcmp(tnm, "Matrix4x4") != 0);
-                    BOOL liveOk = NO;
-                    if (nameOk && gi.staticTiRVA) {
-                        uint64_t clsPtr = 0;
-                        uint32_t cctor = 0;
-                        uint64_t sf = 0;
-                        uint64_t words[2] = {0, 0};
-                        if (FFProcReadU64Retry(mr->ufBase + gi.staticTiRVA, &clsPtr)) {
-                            clsPtr &= 0x0000ffffffffffffULL;
-                            if (clsPtr >= 0x100000000ULL && clsPtr < 0x0000800000000000ULL &&
-                                FFProcReadU32Retry(clsPtr + 0xe0U, &cctor) && cctor != 0 &&
-                                FFProcReadU64Retry(clsPtr + 0xb8U, &sf)) {
-                                sf &= 0x0000ffffffffffffULL;
-                                if (sf >= 0x100000000ULL && sf < 0x0000800000000000ULL &&
-                                    FFProcMemReadRetry(sf + gi.vecOff, words, sizeof(words))) {
-                                    uint64_t w0 = words[0] & 0x0000ffffffffffffULL;
-                                    uint64_t w1 = words[1] & 0x0000ffffffffffffULL;
-                                    BOOL anyPtr = (w0 >= 0x100000000ULL && w0 < 0x0000800000000000ULL) ||
-                                                  (w1 >= 0x100000000ULL && w1 < 0x0000800000000000ULL);
-                                    BOOL metaOk = !anyPtr;
-                                    if (metaOk) {
-                                        uint32_t sfStart = u[8], sfCnt = u[17] & 0xffffU;
-                                        uint64_t sfoArr = 0;
-                                        if (sfStart != 0xffffffffU && sfCnt > 0 &&
-                                            FFProcReadU64Retry(ctx->fieldOffsetsTable + (uint64_t)tid * 8ULL, &sfoArr) && sfoArr) {
-                                            for (uint32_t sfk = 0; sfk < sfCnt; ++sfk) {
-                                                uint32_t sfd[3] = {0};
-                                                if (!FFReadFieldDef(ctx, sfStart + sfk, sfd)) break;
-                                                if (sfd[1] >= typeCap || !ctx->typesTable) continue;
-                                                uint64_t stp = 0;
-                                                struct __attribute__((packed)) { uint64_t dv; uint32_t attrs; } stData = {0, 0};
-                                                if (!FFProcReadU64Retry(ctx->typesTable + (uint64_t)sfd[1] * 8ULL, &stp)) continue;
-                                                stp &= 0x0000ffffffffffffULL;
-                                                if (stp < 0x100000000ULL || stp >= 0x0000800000000000ULL ||
-                                                    !FFProcMemReadRetry(stp, &stData, sizeof(stData))) continue;
-                                                uint32_t stt = 0, sSubTid = UINT32_MAX;
-                                                if (!FFReadIl2CppTypePtrInfo(ctx, stp, &stt, &sSubTid)) continue;
-                                                // Only non-literal static fields live in static_fields (FIELD_ATTRIBUTE_STATIC=0x10, LITERAL=0x40)
-                                                if ((stData.attrs & 0x50U) != 0x10U) continue;
-                                                uint32_t sfoff = 0;
-                                                if (!FFProcReadU32Retry(sfoArr + (uint64_t)sfk * 4ULL, &sfoff)) continue;
-                                                if (sfoff < gi.vecOff + 16U && sfoff + 8U > gi.vecOff) {
-                                                    BOOL scalarField = (stt == 2 || stt == 4 || stt == 5 || stt == 6 || stt == 7 || stt == 8 || stt == 9 || stt == 12);
-                                                    BOOL vec4Struct = (stt == 0x11U && sSubTid != UINT32_MAX &&
-                                                                       (sSubTid == quatTid || sSubTid == vec4Tid || sSubTid == colorTid || sSubTid == rectTid));
-                                                    if (!scalarField && !vec4Struct) {
-                                                        metaOk = NO;
-                                                        break;
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                    liveOk = metaOk;
-                                }
-                            }
-                        }
-                    }
-                    if (liveOk) {
-                        if (!gi.usedIFix && bestNoIFix[2] == 0) {
-                            bestNoIFix[2] = fn;
-                            bestInfoNoIFix[2] = gi;
-                        } else if (gi.usedIFix && bestIFix[2] == 0) {
-                            bestIFix[2] = fn;
-                            bestInfoIFix[2] = gi;
-                        }
-                    } else {
-                        dbgRej3++;
-                    }
+                } else if (gi.mode == 3) {
+                    (void)bestNoIFix[2];
+                    (void)bestIFix[2];
+                    (void)bestInfoNoIFix[2];
+                    (void)bestInfoIFix[2];
+                    dbgRej3++;
                 }
             }
             if (bestScoreNoIFix1 >= 110) break;
@@ -3567,15 +3427,15 @@ static void FFResolveSilentAimAndAmmoOffsets(const FFIL2CPPContext *ctx,
 
     free(retCache);
 
+    (void)bestNoIFix[2];
+    (void)bestIFix;
+    (void)bestInfoIFix;
+    (void)bestScoreIFix1;
+
     uint64_t pickedFn = 0;
     FFVec4GadgetInfo pickedInfo = {0};
-    for (int p = 0; p < 3; ++p) {
+    for (int p = 0; p < 2; ++p) {
         if (bestNoIFix[p] != 0) { pickedFn = bestNoIFix[p]; pickedInfo = bestInfoNoIFix[p]; break; }
-    }
-    if (!pickedFn) {
-        for (int p = 0; p < 3; ++p) {
-            if (bestIFix[p] != 0) { pickedFn = bestIFix[p]; pickedInfo = bestInfoIFix[p]; break; }
-        }
     }
     if (pickedFn) {
         ioOffsets->silentGadgetFn = pickedFn;
@@ -4518,6 +4378,9 @@ static void FFResolveReloadAndGameVar(const FFIL2CPPContext *ctx,
             if (sawCallerOp) {
                 // mode 1 = speed (>1 faster); mode 2 = duration (<1 faster)
                 ioOffsets->reloadScaleIsFdiv = (invertedInGetter ^ invertedAtCaller) ? 1 : 2;
+            } else if (ioOffsets->attrReloadScaleOffset != 0) {
+                // BuffWeaponReloadScale (+0x17c, default 1.0) empirical duration factor (< 1.0 = faster reload)
+                ioOffsets->reloadScaleIsFdiv = 2;
             }
 
             static uint64_t sLoggedRelFn = 0;
@@ -4612,6 +4475,8 @@ static void FFResolveReloadAndGameVar(const FFIL2CPPContext *ctx,
                         }
                         if (chkAllOff != UINT32_MAX) FFProcMemReadRetry(sf + chkAllOff, &chkAll, 1);
                         if (chkSnpOff != UINT32_MAX) FFProcMemReadRetry(sf + chkSnpOff, &chkSnp, 1);
+                        ioOffsets->gameVarCheckAll = chkAll;
+                        ioOffsets->gameVarCheckSniper = chkSnp;
                         static float sLoggedLB = -1.0f, sLoggedTD = -1.0f;
                         if (logger && (fabsf(sLoggedLB - ioOffsets->gameVarFireIntervalLowerBound) > 0.001f ||
                                        fabsf(sLoggedTD - ioOffsets->gameVarTakeDmgFireIntervalCheck) > 0.001f)) {
@@ -4664,7 +4529,7 @@ static NSString *FFCachePathForUUID(const uint8_t uuid[16]) {
     NSMutableString *hex = [NSMutableString stringWithCapacity:32];
     for (int i = 0; i < 16; ++i) [hex appendFormat:@"%02x", uuid[i]];
     NSString *docs = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents"];
-    return [docs stringByAppendingPathComponent:[NSString stringWithFormat:@"ff_offsets_v25_%@.plist", hex]];
+    return [docs stringByAppendingPathComponent:[NSString stringWithFormat:@"ff_offsets_v26_%@.plist", hex]];
 }
 
 static BOOL FFLoadCachedOffsets(const uint8_t uuid[16], uint64_t ufBase, FFGameOffsets *outOffsets) {
@@ -4698,10 +4563,11 @@ static BOOL FFLoadCachedOffsets(const uint8_t uuid[16], uint64_t ufBase, FFGameO
         !tmp.weaponTssFireIntervalOffset || !tmp.weaponTssScatterOffset ||
         !tmp.weaponGunFeelOffset ||
         !tmp.attrIsAmmoFreeOffset || !tmp.weaponCurAmmoOffset ||
-        !tmp.weaponAimVtableOffset || !tmp.weaponOrigAimFn || !tmp.silentGadgetFn ||
+        !tmp.weaponAimVtableOffset || !tmp.weaponOrigAimFn ||
+        tmp.silentGadgetMode == 3 ||
         (tmp.silentGadgetMode == 1 && tmp.silentGadgetVecOff >= 0x568U && tmp.silentGadgetVecOff < 0x5a8U) ||
         !tmp.weaponScatterVtableOffset || !tmp.weaponOrigScatterFn || !tmp.zeroFloatGadgetFn ||
-        !tmp.voidRetGadgetFn || !tmp.attrReloadScaleOffset ||
+        !tmp.attrReloadScaleOffset ||
         !tmp.gameVarDefTiRVA) return NO;
     tmp.weaponIsSightingOffset = 0; // guard against any stale tracer byte
     tmp.resolvedSourceSummary = @"Động (Cache)";
@@ -4712,8 +4578,9 @@ static BOOL FFLoadCachedOffsets(const uint8_t uuid[16], uint64_t ufBase, FFGameO
 static void FFSaveCachedOffsets(const uint8_t uuid[16], uint64_t ufBase, const FFGameOffsets *o) {
     if (!o || !ufBase || !o->valid || !o->completeDynamic || !o->hasCoreTypeDefs ||
         !o->hasMatchCollections || !o->hasVerifiedTypeInfos || !o->hasGunFeelTunings ||
-        !o->silentGadgetFn || !o->zeroFloatGadgetFn || !o->voidRetGadgetFn ||
+        !o->zeroFloatGadgetFn ||
         !o->attrIsAmmoFreeOffset || !o->weaponCurAmmoOffset || !o->gameVarDefTiRVA ||
+        o->silentGadgetMode == 3 ||
         (o->silentGadgetMode == 1 && o->silentGadgetVecOff >= 0x568U && o->silentGadgetVecOff < 0x5a8U)) {
         return;
     }

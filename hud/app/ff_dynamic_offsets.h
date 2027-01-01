@@ -301,6 +301,8 @@ typedef struct {
     uint8_t  reloadScaleIsFdiv;                 // 1=speed(>1 faster; caller fdiv), 2=duration(<1 faster; caller fmul), 0=unprobed
     float    gameVarFireIntervalLowerBound;     // GameVarDef::FireIntervalScaleBuffECA_AccumulateLowerBound
     float    gameVarTakeDmgFireIntervalCheck;   // GameVarDef::TakeDamageStartFireIntervalCheck
+    uint8_t  gameVarCheckAll;                   // GameVarDef::IsCheckFireIntervalAll (or equivalent bool)
+    uint8_t  gameVarCheckSniper;                // GameVarDef::IsCheckFireIntervalSniper
     uint64_t gameVarDefTiRVA;
 
     // Vtable-redirect No Spread (LLKBKJNHFAO::IAAJBIOHJBG +0xfa8, KGLCPMPEILO, LOEJLCIIFJO & MMEKAHLMNPB +0x1e8/+0x278)

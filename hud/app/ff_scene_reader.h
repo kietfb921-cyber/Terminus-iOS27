@@ -91,6 +91,9 @@ BOOL FFSceneReadFrame(const FFTargetProcessInfo *procInfo,
 /// Resets cross-match cached FOV/aim target/type caches when stopping or detaching.
 void FFSceneResetState(void);
 
+/// High-frequency Bullet Track micro-pulse after frame render/push while firing.
+void FFSilentAimPostRenderPulse(const FFGameOffsets * _Nullable off, BOOL silentEnabled, BOOL aimEnabled);
+
 /// Dumps live Free Fire classes (CurrentGame, CurrentMatchGame, m_Match, nativeCam)
 /// and counts/first elements of all collections on m_Match + m_ReplicationEntitis to log.
 void FFSceneDumpRAM(const FFTargetProcessInfo *procInfo,

@@ -76,6 +76,10 @@ typedef struct {
     uint8_t distsGroupHidden;       // 0 or 1
     uint8_t tracersGroupHidden;     // 0 or 1
     uint8_t skelGroupHidden;        // 0 or 1
+    uint64_t skelGroupSkipIdx;      // 0ULL = active skeleton, 1ULL = skip all skeleton ops
+    uint64_t skelGroupChosenOps;
+    uint64_t skelChunkSkipIdx[5];   // 5 chunks x 12 segments = 60
+    uint64_t skelChunkChosenOps[5];
 
     CGRect fovOuterFrame;
     double fovOuterCornerRadius;
@@ -1030,6 +1034,10 @@ static BOOL SBRunSetupInSpringBoard(const RCSpringBoardSessionOps *ops,
     gVecShadow.headerHidden = 1;
     gVecShadow.headerDirtyIdx = 1;
     gVecShadow.headerPos = CGPointMake(portH * 0.5, 44.0);
+    gVecShadow.skelGroupSkipIdx = 1;
+    for (int c = 0; c < 5; ++c) {
+        gVecShadow.skelChunkSkipIdx[c] = 1;
+    }
     for (int i = 0; i < HUD_MAX_ESP_ENEMIES; ++i) {
         gVecShadow.enemies[i].skipSlotIdx = 1;
         gVecShadow.enemies[i].boxHidden = 1;
@@ -1287,13 +1295,46 @@ static BOOL SBRunSetupInSpringBoard(const RCSpringBoardSessionOps *ops,
                                         selBoxVA, error));
     }
 
-    // Skeleton segment slots 0..HUD_MAX_SKEL_SEGS-1
-    for (int k = 0; k < HUD_MAX_SKEL_SEGS; ++k) {
-        uint64_t ss = v + offsetof(SBVectorArenaLayout, skel) + (uint64_t)k * sizeof(gVecShadow.skel[0]);
-        SB_CHECK(SBAppendSlotArgSetter(ops, gSB.sigSetBounds, frameOps, skelL[k], "setBounds:", ss + offsetof(__typeof__(gVecShadow.skel[0]), bounds), idx2, error));
-        SB_CHECK(SBAppendSlotArgSetter(ops, gSB.sigSetTx, frameOps, skelL[k], "setAffineTransform:", ss + offsetof(__typeof__(gVecShadow.skel[0]), tx), idx2, error));
-        SB_CHECK(SBAppendSlotArgSetter(ops, gSB.sigSetBgCol, frameOps, skelL[k], "setBackgroundColor:", ss + offsetof(__typeof__(gVecShadow.skel[0]), bgCGCol), idx2, error));
-        SB_CHECK(SBAppendSlotArgSetter(ops, gSB.sigSetHidden, frameOps, skelL[k], "setHidden:", ss + offsetof(__typeof__(gVecShadow.skel[0]), hidden), idx2, error));
+    // Skeleton segment slots 0..HUD_MAX_SKEL_SEGS-1 (group-gated + 5x12 chunk-branched to skip hidden/unused invocations)
+    {
+        uint64_t skelAllOps = 0, skelGrpTbl = 0;
+        SB_CHECK(ops->sendMsg(ops->ctx, marrCls, "new", 0, 0, 0, 0, 0, &skelAllOps, error) && skelAllOps);
+        SB_CHECK(ops->sendMsg(ops->ctx, marrCls, "new", 0, 0, 0, 0, 0, &skelGrpTbl, error) && skelGrpTbl);
+        SB_CHECK(SBKeep(ops, keepAlive, skelAllOps, error) && SBKeep(ops, keepAlive, skelGrpTbl, error));
+        SB_CHECK(ops->sendMsg(ops->ctx, skelGrpTbl, "addObject:", 1, skelAllOps, 0, 0, 0, NULL, error));
+        SB_CHECK(ops->sendMsg(ops->ctx, skelGrpTbl, "addObject:", 1, noopOps, 0, 0, 0, NULL, error));
+
+        uint64_t cTrue = gSB.ctrlVA + kSBCtrlConstTrue8;
+        for (int c = 0; c < 5; ++c) {
+            uint64_t chShow = 0, chHide = 0, chTbl = 0;
+            SB_CHECK(ops->sendMsg(ops->ctx, marrCls, "new", 0, 0, 0, 0, 0, &chShow, error) && chShow);
+            SB_CHECK(ops->sendMsg(ops->ctx, marrCls, "new", 0, 0, 0, 0, 0, &chHide, error) && chHide);
+            SB_CHECK(ops->sendMsg(ops->ctx, marrCls, "new", 0, 0, 0, 0, 0, &chTbl, error) && chTbl);
+            SB_CHECK(SBKeep(ops, keepAlive, chShow, error) && SBKeep(ops, keepAlive, chHide, error) && SBKeep(ops, keepAlive, chTbl, error));
+            SB_CHECK(ops->sendMsg(ops->ctx, chTbl, "addObject:", 1, chShow, 0, 0, 0, NULL, error));
+            SB_CHECK(ops->sendMsg(ops->ctx, chTbl, "addObject:", 1, chHide, 0, 0, 0, NULL, error));
+
+            int kStart = c * 12;
+            int kEnd = kStart + 12;
+            if (kEnd > HUD_MAX_SKEL_SEGS) kEnd = HUD_MAX_SKEL_SEGS;
+            for (int k = kStart; k < kEnd; ++k) {
+                uint64_t ss = v + offsetof(SBVectorArenaLayout, skel) + (uint64_t)k * sizeof(gVecShadow.skel[0]);
+                SB_CHECK(SBAppendConstArgSetter(ops, gSB.sigSetHidden, chHide, skelL[k], "setHidden:", cTrue, error));
+                SB_CHECK(SBAppendSlotArgSetter(ops, gSB.sigSetBounds, chShow, skelL[k], "setBounds:", ss + offsetof(__typeof__(gVecShadow.skel[0]), bounds), idx2, error));
+                SB_CHECK(SBAppendSlotArgSetter(ops, gSB.sigSetTx, chShow, skelL[k], "setAffineTransform:", ss + offsetof(__typeof__(gVecShadow.skel[0]), tx), idx2, error));
+                SB_CHECK(SBAppendSlotArgSetter(ops, gSB.sigSetBgCol, chShow, skelL[k], "setBackgroundColor:", ss + offsetof(__typeof__(gVecShadow.skel[0]), bgCGCol), idx2, error));
+                SB_CHECK(SBAppendSlotArgSetter(ops, gSB.sigSetHidden, chShow, skelL[k], "setHidden:", ss + offsetof(__typeof__(gVecShadow.skel[0]), hidden), idx2, error));
+            }
+            SB_CHECK(SBAppendBranchDispatch(ops, skelAllOps, chTbl,
+                                            v + offsetof(SBVectorArenaLayout, skelChunkSkipIdx[c]),
+                                            v + offsetof(SBVectorArenaLayout, skelChunkChosenOps[c]),
+                                            selBoxVA, error));
+        }
+
+        SB_CHECK(SBAppendBranchDispatch(ops, frameOps, skelGrpTbl,
+                                        v + offsetof(SBVectorArenaLayout, skelGroupSkipIdx),
+                                        v + offsetof(SBVectorArenaLayout, skelGroupChosenOps),
+                                        selBoxVA, error));
     }
 
     if (caTxCls) {
@@ -1350,41 +1391,68 @@ static BOOL SBRunSetupInSpringBoard(const RCSpringBoardSessionOps *ops,
         }
     }
 
-    // 8. 60Hz NSTimer on CFRunLoopGetMain (kCFRunLoopCommonModes)
+    // 8. VSync-locked CADisplayLink (preferredFramesPerSecond=120) on CFRunLoopGetMain (fallback 120Hz NSTimer)
     uint64_t masterInv = SBCreateInv(ops, invCls, tickOps, "makeObjectsPerformSelector:", keepAlive, error);
     SB_CHECK(masterInv);
     SB_CHECK(ops->sendMsg(ops->ctx, masterInv, "setArgument:atIndex:", 2, selBoxVA, 2, 0, 0, NULL, error));
 
-    SB_PROG(0.95f, @"Đang gắn timer ESP GPU 60Hz trên SpringBoard...");
+    SB_PROG(0.95f, @"Đang gắn VSync CADisplayLink GPU trên SpringBoard...");
     SB_CHECK(ops->sendMsg(ops->ctx, masterInv, "invoke", 0, 0, 0, 0, 0, NULL, error));
 
-    SB_CHECK(atofFn != 0);
-    char timerRateBuf[16] = "0.016";
-    SB_CHECK(FFProcMemWriteForTarget(&gSB.target, gSB.ctrlVA + kSBCtrlTempCStr, timerRateBuf, sizeof("0.016")));
-    uint64_t rateArg = gSB.ctrlVA + kSBCtrlTempCStr;
-    SB_CHECK(ops->callFn(ops->ctx, atofFn, 1, &rateArg, NULL, error));
-
-    uint64_t timerObj = 0;
-    SB_CHECK(ops->sendMsg(ops->ctx, timerCls, "scheduledTimerWithTimeInterval:invocation:repeats:",
-                          2, masterInv, 1, 0, 0, &timerObj, error) && timerObj);
-    SB_CHECK(SBKeep(ops, keepAlive, timerObj, error));
-    if (cfRunLoopGetMainFn && cfRunLoopAddTimerFn && rlCommonModes) {
-        uint64_t mainRL = 0;
-        if (ops->callFn(ops->ctx, cfRunLoopGetMainFn, 0, NULL, &mainRL, error) && mainRL) {
-            uint64_t addArgs[3] = {mainRL, timerObj, rlCommonModes};
-            ops->callFn(ops->ctx, cfRunLoopAddTimerFn, 3, addArgs, NULL, error);
+    uint64_t cadlCls = ops->nsClass(ops->ctx, "CADisplayLink", error);
+    uint64_t dlObj = 0;
+    if (cadlCls && tickInvokeSel) {
+        ops->sendMsg(ops->ctx, cadlCls, "displayLinkWithTarget:selector:", 2, masterInv, tickInvokeSel, 0, 0, &dlObj, error);
+    }
+    BOOL usedDisplayLink = NO;
+    if (dlObj) {
+        SB_CHECK(SBKeep(ops, keepAlive, dlObj, error));
+        uint64_t prefFpsSel = ops->sel(ops->ctx, "setPreferredFramesPerSecond:");
+        uint64_t canPrefFps = 0;
+        if (prefFpsSel &&
+            ops->sendMsg(ops->ctx, dlObj, "respondsToSelector:", 1, prefFpsSel, 0, 0, 0, &canPrefFps, error) &&
+            (canPrefFps & 0xff)) {
+            ops->sendMsg(ops->ctx, dlObj, "setPreferredFramesPerSecond:", 1, 120, 0, 0, 0, NULL, error);
         }
-    } else {
         uint64_t mainNSRL = 0;
         if (ops->sendMsg(ops->ctx, rlCls, "mainRunLoop", 0, 0, 0, 0, 0, &mainNSRL, error) && mainNSRL) {
             uint64_t modeObj = rlCommonModes ?: SBMakeStr(ops, strCls, keepAlive, "kCFRunLoopCommonModes", error);
-            if (modeObj) ops->sendMsg(ops->ctx, mainNSRL, "addTimer:forMode:", 2, timerObj, modeObj, 0, 0, NULL, error);
+            if (modeObj) {
+                ops->sendMsg(ops->ctx, dlObj, "addToRunLoop:forMode:", 2, mainNSRL, modeObj, 0, 0, NULL, error);
+                usedDisplayLink = YES;
+            }
+        }
+    }
+    if (!usedDisplayLink) {
+        SB_CHECK(atofFn != 0);
+        char timerRateBuf[16] = "0.0083";
+        SB_CHECK(FFProcMemWriteForTarget(&gSB.target, gSB.ctrlVA + kSBCtrlTempCStr, timerRateBuf, sizeof("0.0083")));
+        uint64_t rateArg = gSB.ctrlVA + kSBCtrlTempCStr;
+        SB_CHECK(ops->callFn(ops->ctx, atofFn, 1, &rateArg, NULL, error));
+
+        uint64_t timerObj = 0;
+        SB_CHECK(ops->sendMsg(ops->ctx, timerCls, "scheduledTimerWithTimeInterval:invocation:repeats:",
+                              2, masterInv, 1, 0, 0, &timerObj, error) && timerObj);
+        SB_CHECK(SBKeep(ops, keepAlive, timerObj, error));
+        if (cfRunLoopGetMainFn && cfRunLoopAddTimerFn && rlCommonModes) {
+            uint64_t mainRL = 0;
+            if (ops->callFn(ops->ctx, cfRunLoopGetMainFn, 0, NULL, &mainRL, error) && mainRL) {
+                uint64_t addArgs[3] = {mainRL, timerObj, rlCommonModes};
+                ops->callFn(ops->ctx, cfRunLoopAddTimerFn, 3, addArgs, NULL, error);
+            }
+        } else {
+            uint64_t mainNSRL = 0;
+            if (ops->sendMsg(ops->ctx, rlCls, "mainRunLoop", 0, 0, 0, 0, 0, &mainNSRL, error) && mainNSRL) {
+                uint64_t modeObj = rlCommonModes ?: SBMakeStr(ops, strCls, keepAlive, "kCFRunLoopCommonModes", error);
+                if (modeObj) ops->sendMsg(ops->ctx, mainNSRL, "addTimer:forMode:", 2, timerObj, modeObj, 0, 0, NULL, error);
+            }
         }
     }
 
     SB_CHECK(ops->sendMsg(ops->ctx, overlayWin, "setHidden:", 1, 0, 0, 0, 0, NULL, error));
-    SB_PROG(1.00f, @"Hoàn tất! Vector GPU ESP 3x đã sẵn sàng.");
-    SB_LOG(@"[SB] 3/3 Hoàn tất! Vector GPU ESP %.0fx (0-PNG/0-Blur, %u RPCs) sẵn sàng.", scale, gSB.rpcCount);
+    SB_PROG(1.00f, @"Hoàn tất! Vector GPU ESP 3x VSync đã sẵn sàng.");
+    SB_LOG(@"[SB] 3/3 Hoàn tất! Vector GPU ESP %.0fx (%s, %u RPCs) sẵn sàng.",
+           scale, usedDisplayLink ? "VSync CADisplayLink" : "120Hz Timer", gSB.rpcCount);
     return YES;
 }
 
@@ -1422,6 +1490,11 @@ static void _SBOverlayClearVectorLocked(void) {
         uint64_t es = offsetof(SBVectorArenaLayout, enemies) + (uint64_t)i * sizeof(gVecShadow.enemies[0]);
         uint64_t skip = 1ULL;
         changed |= SBWriteDelta(es + offsetof(__typeof__(gVecShadow.enemies[0]), skipSlotIdx), &skip, &gVecShadow.enemies[i].skipSlotIdx, 8);
+    }
+    uint64_t skSkip = 1ULL;
+    changed |= SBWriteDelta(offsetof(SBVectorArenaLayout, skelGroupSkipIdx), &skSkip, &gVecShadow.skelGroupSkipIdx, 8);
+    for (int c = 0; c < 5; ++c) {
+        changed |= SBWriteDelta(offsetof(SBVectorArenaLayout, skelChunkSkipIdx[c]), &skSkip, &gVecShadow.skelChunkSkipIdx[c], 8);
     }
     for (int k = 0; k < HUD_MAX_SKEL_SEGS; ++k) {
         uint64_t ss = offsetof(SBVectorArenaLayout, skel) + (uint64_t)k * sizeof(gVecShadow.skel[0]);
@@ -1565,26 +1638,34 @@ static void _SBOverlayPushVectorLocked(const HUDVectorFrame *f) {
         }
     }
 
-    // Skeleton segments 0..HUD_MAX_SKEL_SEGS-1
+    // Skeleton segments 0..HUD_MAX_SKEL_SEGS-1 (skip all 240 invocations when group hidden / 0 segs)
     int scnt = (f->showSkelGroup && f->skelSegCount > 0)
         ? ((f->skelSegCount < HUD_MAX_SKEL_SEGS) ? f->skelSegCount : HUD_MAX_SKEL_SEGS)
         : 0;
-    for (int k = 0; k < HUD_MAX_SKEL_SEGS; ++k) {
-        uint64_t ss = offsetof(SBVectorArenaLayout, skel) + (uint64_t)k * sizeof(gVecShadow.skel[0]);
-        if (k >= scnt) {
-            uint8_t h = 1;
+    uint64_t skGrpSkip = (scnt > 0) ? 0ULL : 1ULL;
+    changed |= SBWriteDelta(offsetof(SBVectorArenaLayout, skelGroupSkipIdx), &skGrpSkip, &gVecShadow.skelGroupSkipIdx, 8);
+    for (int c = 0; c < 5; ++c) {
+        uint64_t chSkip = (c * 12 < scnt) ? 0ULL : 1ULL;
+        changed |= SBWriteDelta(offsetof(SBVectorArenaLayout, skelChunkSkipIdx[c]), &chSkip, &gVecShadow.skelChunkSkipIdx[c], 8);
+    }
+    if (scnt > 0) {
+        for (int k = 0; k < HUD_MAX_SKEL_SEGS; ++k) {
+            uint64_t ss = offsetof(SBVectorArenaLayout, skel) + (uint64_t)k * sizeof(gVecShadow.skel[0]);
+            if (k >= scnt) {
+                uint8_t h = 1;
+                changed |= SBWriteDelta(ss + offsetof(__typeof__(gVecShadow.skel[0]), hidden), &h, &gVecShadow.skel[k].hidden, 1);
+                continue;
+            }
+            const HUDVectorSkelSeg *s = &f->skelSegs[k];
+            uint8_t h = 0;
+            uint64_t col = s->occluded ? gSB.cgColRedBright : gSB.cgColWhite;
+            CGRect sb = CGRectMake(0.0, 0.0, s->len, 2.4);
+            CGAffineTransform stx = {s->cosA, s->sinA, -s->sinA, s->cosA, s->mid.x, s->mid.y};
+            changed |= SBWriteDelta(ss + offsetof(__typeof__(gVecShadow.skel[0]), bounds), &sb, &gVecShadow.skel[k].bounds, sizeof(CGRect));
+            changed |= SBWriteDelta(ss + offsetof(__typeof__(gVecShadow.skel[0]), tx), &stx, &gVecShadow.skel[k].tx, sizeof(CGAffineTransform));
+            changed |= SBWriteDelta(ss + offsetof(__typeof__(gVecShadow.skel[0]), bgCGCol), &col, &gVecShadow.skel[k].bgCGCol, 8);
             changed |= SBWriteDelta(ss + offsetof(__typeof__(gVecShadow.skel[0]), hidden), &h, &gVecShadow.skel[k].hidden, 1);
-            continue;
         }
-        const HUDVectorSkelSeg *s = &f->skelSegs[k];
-        uint8_t h = 0;
-        uint64_t col = s->occluded ? gSB.cgColRedBright : gSB.cgColWhite;
-        CGRect sb = CGRectMake(0.0, 0.0, s->len, 2.4);
-        CGAffineTransform stx = {s->cosA, s->sinA, -s->sinA, s->cosA, s->mid.x, s->mid.y};
-        changed |= SBWriteDelta(ss + offsetof(__typeof__(gVecShadow.skel[0]), bounds), &sb, &gVecShadow.skel[k].bounds, sizeof(CGRect));
-        changed |= SBWriteDelta(ss + offsetof(__typeof__(gVecShadow.skel[0]), tx), &stx, &gVecShadow.skel[k].tx, sizeof(CGAffineTransform));
-        changed |= SBWriteDelta(ss + offsetof(__typeof__(gVecShadow.skel[0]), bgCGCol), &col, &gVecShadow.skel[k].bgCGCol, 8);
-        changed |= SBWriteDelta(ss + offsetof(__typeof__(gVecShadow.skel[0]), hidden), &h, &gVecShadow.skel[k].hidden, 1);
     }
 
     if (changed) {
