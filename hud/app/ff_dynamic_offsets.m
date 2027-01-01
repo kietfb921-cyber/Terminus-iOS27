@@ -3203,6 +3203,16 @@ static void FFResolveSilentAimAndAmmoOffsets(const FFIL2CPPContext *ctx,
     if (quatTid == UINT32_MAX && vec4Tid == UINT32_MAX && colorTid == UINT32_MAX && rectTid == UINT32_MAX) {
         return;
     }
+    static uint64_t sVec4LastUFBase = 0;
+    static uint32_t sVec4AttemptsForUF = 0;
+    if (sVec4LastUFBase != mr->ufBase) {
+        sVec4LastUFBase = mr->ufBase;
+        sVec4AttemptsForUF = 0;
+    }
+    if (sVec4AttemptsForUF >= 2U) {
+        return;
+    }
+    sVec4AttemptsForUF++;
 
     uint64_t isPatchedFn = (sCachedIsPatchedUFBase == mr->ufBase) ? sCachedIsPatchedFn : 0;
     if (!isPatchedFn) {
@@ -6838,9 +6848,14 @@ BOOL FFProbeResidentCombatMethods(const FFTargetProcessInfo *procInfo,
             FFScanMatchingTuningFieldsAndMethods(&ctx, mr.ufBase, gunFeelTid, kGfScNeedles, 5, kGfExNeedles, 9, NO,
                                                  ioOffsets->gunFeelScatterOffsets, &ioOffsets->gunFeelScatterCount);
         }
-        if (ioOffsets->silentGadgetFn == 0 || ioOffsets->zeroFloatGadgetFn == 0 ||
+        static pid_t sSilentOncePID = -1;
+        static uint64_t sSilentOnceUF = 0;
+        BOOL needSilentScanOnce = (sSilentOncePID != procInfo->pid || sSilentOnceUF != mr.ufBase);
+        if (needSilentScanOnce || ioOffsets->zeroFloatGadgetFn == 0 ||
             ioOffsets->voidRetGadgetFn == 0 || ioOffsets->weaponOrigAimFn == 0 ||
             ioOffsets->attrIsAmmoFreeOffset == 0 || ioOffsets->weaponCurAmmoOffset == 0) {
+            sSilentOncePID = procInfo->pid;
+            sSilentOnceUF = mr.ufBase;
             FFResolveSilentAimAndAmmoOffsets(&ctx, &mr, attrTid, weaponTid, bmpiTid, jkcdTid, cbepTid, ioOffsets, logger);
         }
         uint32_t nlhfTid = FFFindTypeDefAnyNS(&ctx, "COW.GamePlay", "", "NLHFMKODIGB");

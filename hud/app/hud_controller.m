@@ -1044,10 +1044,8 @@ static void AstraRunGameTickAsync(void) {
             AstraUpdateSceneDebug(scene.debugReason, scene.rawPlayerCount, YES);
             if (!atomic_exchange(&gDidAutoDumpMatch, true)) {
                 sMatchEnterMs = nowMs;
-                AstraEmitLog(@"[RAM-DUMP] AUTO #2 (Vào trận):");
-                FFSceneDumpRAM(&procSnap, &offSnap, ^(NSString *line) {
-                    AstraEmitLog(line);
-                });
+                AstraEmitLog([NSString stringWithFormat:@"[Match] Đã vào trận (PID %d, UF=%#llx, raw=%d)",
+                              (int)procSnap.pid, (unsigned long long)procSnap.unityFrameworkBase, (int)scene.rawPlayerCount]);
             }
             if (settingsSnap.silentAimEnabled && !settingsSnap.aimEnabled &&
                 offSnap.silentGadgetFn == 0 &&
@@ -1079,15 +1077,15 @@ static void AstraRunGameTickAsync(void) {
                                        gInMatchMetaAttempts < 6 &&
                                        gInMatchStagnantAttempts < 2 &&
                                        (nowMs - gLastInMatchMetaMs) >= 3000);
-            BOOL needEssentialCombat = (offSnap.zeroFloatGadgetFn == 0 || offSnap.weaponOrigAimFn == 0);
-            uint64_t retryIntervalMs = (sCombatProbeAttempts < 6) ? 2500ULL : 6000ULL;
+            BOOL needEssentialCombat = (offSnap.zeroFloatGadgetFn == 0 || offSnap.voidRetGadgetFn == 0 ||
+                                        offSnap.weaponOrigAimFn == 0 || offSnap.gameVarDefTiRVA == 0);
+            uint64_t retryIntervalMs = (sCombatProbeAttempts < 3) ? 3000ULL : 7000ULL;
             BOOL wantCombatProbe = ((!offSnap.hasFullCombatTunings || offSnap.gunFeelRecoilCount == 0 ||
-                                     offSnap.odcgFloatOffset == 0 || offSnap.weaponScatterCount == 0 ||
                                      offSnap.attrIsAmmoFreeOffset == 0 || offSnap.weaponCurAmmoOffset == 0 ||
-                                     offSnap.attrReloadScaleOffset == 0 || offSnap.gameVarDefTiRVA == 0 ||
+                                     offSnap.attrReloadScaleOffset == 0 ||
                                      (offSnap.reloadScaleIsFdiv == 0 && sCombatProbeAttempts < 2) ||
                                      needEssentialCombat) &&
-                                    (sCombatProbeAttempts < 8 || (needEssentialCombat && sCombatProbeAttempts < 16)) &&
+                                    (sCombatProbeAttempts < 3 || (needEssentialCombat && sCombatProbeAttempts < 6)) &&
                                     (nowMs - sLastCombatProbeMs >= retryIntervalMs));
 
             if ((wantInMatchUpgrade || wantCombatProbe) && !scene.localFiring && !atomic_load(&gLocalFiringNow) && gMetaQueue) {
@@ -1162,11 +1160,12 @@ static void AstraRunGameTickAsync(void) {
             }
             if ((sMatchEnterMs > 0 && (nowMs - sMatchEnterMs) >= 3500) ||
                 strcmp(scene.debugReason, "nocam") == 0) {
+                BOOL diagnosticNeeded = (scene.rawPlayerCount == 0 || strcmp(scene.debugReason, "nocam") == 0);
                 if (strcmp(scene.debugReason, "nocam") == 0) {
                     FFProcMemFlushTLB();
                 }
-                if (!atomic_exchange(&gDidAutoDumpZeroEnemies, true)) {
-                    AstraEmitLog(@"[RAM-DUMP] AUTO #3 (Sau 3.5s trong trận):");
+                if (!atomic_exchange(&gDidAutoDumpZeroEnemies, true) && diagnosticNeeded) {
+                    AstraEmitLog(@"[RAM-DUMP] AUTO #3 (Chẩn đoán trong trận):");
                     FFSceneDumpRAM(&procSnap, &offSnap, ^(NSString *line) {
                         AstraEmitLog(line);
                     });
@@ -1237,7 +1236,7 @@ static void AstraRunGameTickAsync(void) {
                 misses++;
                 atomic_store(&gMatchMissCount, misses);
             }
-            if (misses >= 8) {
+            if (misses >= 6) {
                 atomic_store(&gLastInMatch, false);
                 atomic_store(&gLastEnemies, 0);
             }
@@ -1329,9 +1328,9 @@ static void AstraRunGameTickAsync(void) {
     BOOL needOverlayDrawNow = (settingsSnap.espEnabled ||
                                ((settingsSnap.aimEnabled || settingsSnap.silentAimEnabled) && settingsSnap.showAimFov));
     BOOL holdInMatchFrame = (atomic_load(&gLastInMatch) &&
-                             atomic_load(&gMatchMissCount) < 8 &&
+                             atomic_load(&gMatchMissCount) < 6 &&
                              needOverlayDrawNow &&
-                             atomic_load(&gInMatchEmptyDrawCount) < 8);
+                             atomic_load(&gInMatchEmptyDrawCount) < 6);
     BOOL shouldBlank = (!didDraw) && !atomic_load(&gTestOverlayActive) && !holdInMatchFrame;
     if (shouldBlank && !atomic_exchange(&gLastFrameBlank, true)) {
         SBOverlayClearVectorFrame();
@@ -1377,7 +1376,7 @@ static void AstraProcessOneTick(void) {
     BOOL interacting = SBOverlayIsInteracting();
 
     // Poll SpringBoard orientation at ~10 Hz (or immediately on interaction / first ticks) to avoid hot-path IPC readback stalls
-    if (interacting || gLoopCounter <= 2 || (gLoopCounter % 12) == 0) {
+    if (interacting || gLoopCounter <= 2 || (gLoopCounter % 6) == 0) {
         SBLiveHUDState sbState = {0};
         NSString *sbStatusLine = nil;
         if (attached) {
@@ -1429,8 +1428,8 @@ static void AstraProcessOneTick(void) {
         return;
     }
 
-    // Full 120Hz (every 8.33ms tick) in-match for ultra-low-latency ESP & high-rate Bullet Track pulse!
-    uint64_t gameDiv = inMatch ? 1 : (attached ? 12 : 120);
+    // Match native 60Hz VSync (QBL cadence): keeps ESP smooth without starving KRW socket carrier
+    uint64_t gameDiv = inMatch ? 1 : (attached ? 6 : 60);
     if ((gLoopCounter % gameDiv) == 0 || !gGameQueue) {
         AstraEnsureQueues();
         if (!atomic_exchange(&gGameTickBusy, true)) {
@@ -1556,8 +1555,8 @@ void AstraHUDLaunch(AstraHUDConfig initialConfig,
             gTickTimer = nil;
         }
         gTickTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, gWorkQueue);
-        uint64_t intervalNs = 8333333ULL; // Exact 120Hz (8.33ms) ProMotion cadence
-        dispatch_source_set_timer(gTickTimer, dispatch_time(DISPATCH_TIME_NOW, intervalNs), intervalNs, 500 * NSEC_PER_USEC);
+        uint64_t intervalNs = 16666667ULL; // Exact 60Hz (16.67ms) cadence matching display VSync & avoiding KRW saturation
+        dispatch_source_set_timer(gTickTimer, dispatch_time(DISPATCH_TIME_NOW, intervalNs), intervalNs, 1000 * NSEC_PER_USEC);
         dispatch_source_set_event_handler(gTickTimer, ^{
             AstraProcessOneTick();
         });

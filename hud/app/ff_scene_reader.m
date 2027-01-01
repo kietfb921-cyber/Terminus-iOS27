@@ -1,6 +1,8 @@
 #import "ff_scene_reader.h"
 #import "ff_proc_mem.h"
 #import <math.h>
+#import <pthread.h>
+#import <stdatomic.h>
 #import <stdio.h>
 #import <string.h>
 #import <time.h>
@@ -51,10 +53,6 @@ static inline float FFV3LenSq(FFVec3 v) {
 
 static inline float FFV3Len(FFVec3 v) {
     return sqrtf(FFV3LenSq(v));
-}
-
-static inline float FFV3Dot(FFVec3 a, FFVec3 b) {
-    return a.x * b.x + a.y * b.y + a.z * b.z;
 }
 
 static inline double FFNowSeconds(void) {
@@ -1035,28 +1033,45 @@ static int FFCollectIceWalls(uint64_t matchGame,
 
     static uint32_t sIceResetGen = 0;
     static pid_t sIcePID = -1;
+    static uint64_t sIceMatchGame = 0;
     static uint64_t sIceWallKlass = 0;
     static uint64_t sNonIceKlasses[256] = {0};
     static int sNonIceNext = 0;
-    if (sIceResetGen != gSceneResetGen || sIcePID != gSceneActivePID) {
+    static uint64_t sCachedEntries = 0;
+    static int32_t sCachedCount = -1;
+    static uint64_t sCachedWalls[FF_MAX_ICEWALLS] = {0};
+    static int sCachedWallCount = 0;
+    static uint32_t sIceScanTicks = 0;
+
+    if (sIceResetGen != gSceneResetGen || sIcePID != gSceneActivePID || sIceMatchGame != matchGame) {
         sIceResetGen = gSceneResetGen;
         sIcePID = gSceneActivePID;
+        sIceMatchGame = matchGame;
         sIceWallKlass = 0;
         memset(sNonIceKlasses, 0, sizeof(sNonIceKlasses));
         sNonIceNext = 0;
+        sCachedEntries = 0;
+        sCachedCount = -1;
+        memset(sCachedWalls, 0, sizeof(sCachedWalls));
+        sCachedWallCount = 0;
+        sIceScanTicks = 0;
     }
 
-    int found = 0;
-    {
+    sIceScanTicks++;
+    BOOL needRescan = (sCachedEntries != entries || sCachedCount != count || (sIceScanTicks % 30U) == 0U);
+    if (needRescan) {
+        sCachedEntries = entries;
+        sCachedCount = count;
+        sCachedWallCount = 0;
         const uint32_t stride = 40U; // repEnts uses 40B (+0x20 value) in FF v1.135.1
         const uint32_t voff = 0x20U;
         uint8_t iceChunk[4080];
         const uint32_t perChunk = (uint32_t)(sizeof(iceChunk) / stride);
-        for (int32_t baseIdx = 0; baseIdx < count && found < maxWalls; baseIdx += (int32_t)perChunk) {
+        for (int32_t baseIdx = 0; baseIdx < count && sCachedWallCount < FF_MAX_ICEWALLS; baseIdx += (int32_t)perChunk) {
             uint32_t batchCnt = (uint32_t)(count - baseIdx);
             if (batchCnt > perChunk) batchCnt = perChunk;
             BOOL chunkOK = FFProcMemRead(entries + 0x20 + (uint64_t)baseIdx * (uint64_t)stride, iceChunk, (size_t)batchCnt * (size_t)stride);
-            for (uint32_t bi = 0; bi < batchCnt && found < maxWalls; ++bi) {
+            for (uint32_t bi = 0; bi < batchCnt && sCachedWallCount < FF_MAX_ICEWALLS; ++bi) {
                 uint8_t singleIce[40];
                 const uint8_t *ep = NULL;
                 if (chunkOK) {
@@ -1096,23 +1111,35 @@ static int FFCollectIceWalls(uint64_t matchGame,
                         sNonIceNext++;
                     }
                 }
-                if (!isIce) continue;
-
-                uint64_t lvlWall = FFProcReadU64(entity + off->iceWallLevelIceWallOffset);
-                if (!FFIsUserPtr(lvlWall)) continue;
-
-                FFVec3 pos = {0};
-                FFVec4 rot = {0, 0, 0, 1};
-                if (FFProcMemRead(lvlWall + off->levelIceWallPosOffset, &pos, sizeof(pos)) &&
-                    FFProcMemRead(lvlWall + off->levelIceWallRotOffset, &rot, sizeof(rot)) &&
-                    isfinite(pos.x) && isfinite(pos.y) && isfinite(pos.z)) {
-                    // Standard Free Fire gloo wall collider bounds (~3.4m wide x 2.2m tall x 0.45m thick)
-                    outWalls[found].center = (FFVec3){pos.x, pos.y + 1.0f, pos.z};
-                    outWalls[found].rot = rot;
-                    outWalls[found].halfExtents = (FFVec3){1.75f, 1.15f, 0.30f};
-                    found++;
+                if (isIce) {
+                    sCachedWalls[sCachedWallCount++] = entity;
                 }
             }
+        }
+    }
+
+    int found = 0;
+    for (int i = 0; i < sCachedWallCount && found < maxWalls; ++i) {
+        uint64_t entity = sCachedWalls[i];
+        if (!FFIsUserPtr(entity) || !FFReadValidObjectKlass(entity)) continue;
+        if (off->attackableIsDeadOffset && FFProcReadU8(entity + off->attackableIsDeadOffset) != 0) continue;
+
+        uint64_t lvlWall = FFProcReadU64(entity + off->iceWallLevelIceWallOffset);
+        if (!FFIsUserPtr(lvlWall)) continue;
+
+        FFVec3 pos = {0};
+        FFVec4 rot = {0, 0, 0, 1};
+        if (FFProcMemRead(lvlWall + off->levelIceWallPosOffset, &pos, sizeof(pos)) &&
+            FFProcMemRead(lvlWall + off->levelIceWallRotOffset, &rot, sizeof(rot)) &&
+            isfinite(pos.x) && isfinite(pos.y) && isfinite(pos.z) &&
+            (fabsf(pos.x) + fabsf(pos.z)) > 0.5f) {
+            float rLenSq = rot.x * rot.x + rot.y * rot.y + rot.z * rot.z + rot.w * rot.w;
+            if (!isfinite(rLenSq) || rLenSq < 0.5f) rot = (FFVec4){0, 0, 0, 1};
+            // Standard Free Fire gloo wall collider bounds (~3.4m wide x 2.2m tall x 0.45m thick)
+            outWalls[found].center = (FFVec3){pos.x, pos.y + 1.0f, pos.z};
+            outWalls[found].rot = rot;
+            outWalls[found].halfExtents = (FFVec3){1.75f, 1.15f, 0.30f};
+            found++;
         }
     }
     return found;
@@ -1935,10 +1962,13 @@ static BOOL FFPatchSingleVtableSlot(uint64_t klass,
                                     uint64_t ufBase,
                                     FFVtablePatchSlot *outSlot) {
     if (!FFIsKlassPtr(klass) || voff < 0x138U || !gadgetFn) return NO;
-    uint64_t slotPair[2] = {0, 0};
-    if (!FFProcMemRead(klass + voff, slotPair, sizeof(slotPair))) return NO;
-    uint64_t curSlotFn = FFStripTBI(slotPair[0]);
-    uint64_t curMethodInfo = FFStripTBI(slotPair[1]);
+    uint64_t slotFnRaw = 0, methodInfoRaw = 0;
+    if (!FFProcReadU64Resilient(klass + voff, &slotFnRaw) ||
+        !FFProcReadU64Resilient(klass + voff + 8U, &methodInfoRaw)) {
+        return NO;
+    }
+    uint64_t curSlotFn = FFStripTBI(slotFnRaw);
+    uint64_t curMethodInfo = FFStripTBI(methodInfoRaw);
 
     uint64_t recoveredOrig = 0;
     if (expectedOrigFn != 0 && curSlotFn == expectedOrigFn) {
@@ -1961,8 +1991,11 @@ static BOOL FFPatchSingleVtableSlot(uint64_t klass,
     } else if (ufBase != 0 && curSlotFn >= ufBase && curSlotFn < ufBase + 0x20000000ULL &&
                FFIsUserPtr(curMethodInfo)) {
         uint64_t miFn = 0;
-        if (FFProcReadU64Resilient(curMethodInfo, &miFn) && FFStripTBI(miFn) == curSlotFn) {
-            recoveredOrig = curSlotFn;
+        if (FFProcReadU64Resilient(curMethodInfo, &miFn)) {
+            uint64_t miTarget = FFStripTBI(miFn);
+            if (miTarget == curSlotFn || (miTarget >= ufBase && miTarget < ufBase + 0x20000000ULL)) {
+                recoveredOrig = curSlotFn;
+            }
         }
     }
     if (!recoveredOrig) return NO;
@@ -2414,33 +2447,86 @@ static struct {
 
 typedef struct {
     BOOL active;
+    BOOL workerEngaged;
     pid_t activePID;
     uint32_t resetGen;
     uint64_t localPlayer;
     uint64_t targetPlayer;
     uint64_t targetBoneNode;
+    uint64_t targetBoneTfAccess;
+    int32_t targetBoneTfIdx;
     uint64_t weaponPtr;
+    uint64_t aimObj0;
+    uint64_t aimObj1;
     uint32_t lastAimOff;
     uint32_t auxAimOff;
     uint32_t pointOff;
     uint32_t stateObjOff;
     uint32_t stateFiringOff;
-    BOOL isFiringNow;
     float boneYBias;
     FFVec3 camPos;
     FFVec3 targetWorld;
     double expiresAt;
 } FFSilentBulletTrackState;
+
 static FFSilentBulletTrackState gSilentBT;
+static pthread_mutex_t gSilentBTLock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t gSilentBTCond = PTHREAD_COND_INITIALIZER;
+static BOOL gSilentBTWorkerStarted = NO;
+static atomic_bool gSilentBTActiveAtomic = false;
+
+static BOOL FFReadTransformHierarchyUncached(uint64_t tfAccess, int32_t index, FFVec3 *outPos) {
+    if (!FFIsUserPtr(tfAccess) || index < 0 || index > 65536 || !outPos) return NO;
+    struct {
+        uint64_t matrixArray;
+        uint64_t parentArray;
+    } pair = {0, 0};
+    if (!FFProcMemRead(tfAccess + 0x18, &pair, sizeof(pair))) return NO;
+    if (!FFIsUserPtr(pair.matrixArray) || !FFIsUserPtr(pair.parentArray)) return NO;
+
+    FFTransformNode node = {0};
+    int32_t parentIdx = -1;
+    if (!FFProcMemRead(pair.matrixArray + (uint64_t)index * sizeof(FFTransformNode), &node, sizeof(node)) ||
+        !FFProcMemRead(pair.parentArray + (uint64_t)index * 4ULL, &parentIdx, sizeof(parentIdx))) {
+        return NO;
+    }
+    if (!isfinite(node.pos.x) || !isfinite(node.pos.y) || !isfinite(node.pos.z)) return NO;
+    FFVec3 pos = {node.pos.x, node.pos.y, node.pos.z};
+
+    for (int depth = 0; depth < 24 && parentIdx >= 0 && parentIdx < 65536; ++depth) {
+        FFTransformNode pnode = {0};
+        int32_t nextParent = -1;
+        if (!FFProcMemRead(pair.matrixArray + (uint64_t)parentIdx * sizeof(FFTransformNode), &pnode, sizeof(pnode)) ||
+            !FFProcMemRead(pair.parentArray + (uint64_t)parentIdx * 4ULL, &nextParent, sizeof(nextParent))) {
+            return NO;
+        }
+        FFVec3 scaled = {pos.x * pnode.scale.x, pos.y * pnode.scale.y, pos.z * pnode.scale.z};
+        FFVec3 rotated = FFRotateByQuat(pnode.rot, scaled);
+        pos.x = rotated.x + pnode.pos.x;
+        pos.y = rotated.y + pnode.pos.y;
+        pos.z = rotated.z + pnode.pos.z;
+        parentIdx = nextParent;
+    }
+    if (!isfinite(pos.x) || !isfinite(pos.y) || !isfinite(pos.z)) return NO;
+    *outPos = pos;
+    return YES;
+}
 
 static BOOL FFApplyBulletTrackPoint(uint64_t localPlayer,
                                     uint32_t lastAimOff,
                                     uint32_t auxAimOff,
                                     uint32_t pointOff,
                                     FFVec3 camPos,
-                                    FFVec3 targetWorld) {
+                                    FFVec3 targetWorld,
+                                    uint64_t *outPtr0,
+                                    uint64_t *outPtr1) {
+    if (outPtr0) *outPtr0 = 0;
+    if (outPtr1) *outPtr1 = 0;
     if (!FFIsUserPtr(localPlayer) || !pointOff || (!lastAimOff && !auxAimOff)) return NO;
     if (!isfinite(targetWorld.x) || !isfinite(targetWorld.y) || !isfinite(targetWorld.z)) return NO;
+    if (FFV3LenSq(targetWorld) <= 0.25f) return NO; // QBL guard: never write degenerate origin
+    float targetDist = FFV3Dist(camPos, targetWorld);
+    if (!isfinite(targetDist) || targetDist < 0.05f || targetDist > 350.0f) return NO;
 
     uint64_t ptrs[2] = {0, 0};
     if (lastAimOff) {
@@ -2451,26 +2537,102 @@ static BOOL FFApplyBulletTrackPoint(uint64_t localPlayer,
         uint64_t p1 = FFStripTBI(FFProcReadU64(localPlayer + auxAimOff));
         if (FFIsUserPtr(p1) && p1 != ptrs[0]) ptrs[1] = p1;
     }
+    if (outPtr0) *outPtr0 = ptrs[0];
+    if (outPtr1) *outPtr1 = ptrs[1];
 
     BOOL syncedAny = NO;
-    FFVec3 toTarget = FFV3Sub(targetWorld, camPos);
     for (int i = 0; i < 2; ++i) {
         uint64_t obj = ptrs[i];
         if (!obj || !FFReadValidObjectKlass(obj)) continue;
         FFVec3 curPt = {0};
         if (!FFProcMemRead(obj + pointOff, &curPt, sizeof(curPt))) continue;
         if (!isfinite(curPt.x) || !isfinite(curPt.y) || !isfinite(curPt.z)) continue;
-        if (FFV3LenSq(curPt) <= 0.25f) continue; // QBL guard: never overwrite uninitialized (0,0,0) struct
         if (FFV3Dist(curPt, targetWorld) < 0.015f) {
             syncedAny = YES;
             continue;
         }
-        if (FFV3Dot(FFV3Sub(curPt, camPos), toTarget) <= 0.0f) continue;
         if (FFProcMemWriteNoReadback(obj + pointOff, &targetWorld, sizeof(targetWorld))) {
             syncedAny = YES;
         }
     }
     return syncedAny;
+}
+
+static void *FFSilentBTWorkerMain(void *unused) {
+    (void)unused;
+    for (;;) {
+        FFSilentBulletTrackState snap;
+        pthread_mutex_lock(&gSilentBTLock);
+        while (!gSilentBT.active || !gSilentBT.workerEngaged || !FFIsUserPtr(gSilentBT.localPlayer)) {
+            pthread_cond_wait(&gSilentBTCond, &gSilentBTLock);
+        }
+        snap = gSilentBT;
+        pthread_mutex_unlock(&gSilentBTLock);
+
+        double lastBoneRefreshSec = 0.0;
+        uint64_t ptr0 = snap.aimObj0;
+        uint64_t ptr1 = snap.aimObj1;
+
+        for (uint32_t iter = 0; ; ++iter) {
+            if ((iter & 7U) == 0U && iter > 0U) {
+                pthread_mutex_lock(&gSilentBTLock);
+                BOOL keepRunning = (gSilentBT.active && gSilentBT.workerEngaged &&
+                                    gSilentBT.resetGen == snap.resetGen &&
+                                    FFIsUserPtr(gSilentBT.localPlayer));
+                if (keepRunning) {
+                    snap = gSilentBT;
+                    if (snap.aimObj0) ptr0 = snap.aimObj0;
+                    if (snap.aimObj1) ptr1 = snap.aimObj1;
+                }
+                pthread_mutex_unlock(&gSilentBTLock);
+                if (!keepRunning) break;
+            }
+
+            double now = FFNowSeconds();
+            if (now > snap.expiresAt || FFProcMemCurrentPID() != snap.activePID) {
+                pthread_mutex_lock(&gSilentBTLock);
+                if (gSilentBT.resetGen == snap.resetGen && now > gSilentBT.expiresAt) {
+                    gSilentBT.active = NO;
+                    gSilentBT.workerEngaged = NO;
+                    atomic_store(&gSilentBTActiveAtomic, false);
+                }
+                pthread_mutex_unlock(&gSilentBTLock);
+                break;
+            }
+
+            if ((now - lastBoneRefreshSec) >= 0.004 &&
+                snap.targetBoneTfAccess && snap.targetBoneTfIdx >= 0) {
+                FFVec3 liveBone = {0};
+                if (FFReadTransformHierarchyUncached(snap.targetBoneTfAccess, snap.targetBoneTfIdx, &liveBone) &&
+                    isfinite(liveBone.x) && FFV3LenSq(liveBone) > 0.25f &&
+                    FFV3Dist(liveBone, snap.targetWorld) < 2.0f) {
+                    snap.targetWorld = (FFVec3){liveBone.x, liveBone.y + snap.boneYBias, liveBone.z};
+                }
+                lastBoneRefreshSec = now;
+            }
+
+            if ((iter & 15U) == 0U || (!ptr0 && !ptr1)) {
+                uint64_t p0 = snap.lastAimOff ? FFStripTBI(FFProcReadU64(snap.localPlayer + snap.lastAimOff)) : 0;
+                uint64_t p1 = snap.auxAimOff ? FFStripTBI(FFProcReadU64(snap.localPlayer + snap.auxAimOff)) : 0;
+                if (FFIsUserPtr(p0)) ptr0 = p0;
+                if (FFIsUserPtr(p1) && p1 != ptr0) ptr1 = p1; else ptr1 = 0;
+            }
+
+            uint64_t objs[2] = {ptr0, ptr1};
+            for (int k = 0; k < 2; ++k) {
+                uint64_t obj = objs[k];
+                if (!FFIsUserPtr(obj)) continue;
+                FFVec3 curPt = {0};
+                if (!FFProcMemRead(obj + snap.pointOff, &curPt, sizeof(curPt))) continue;
+                if (!isfinite(curPt.x) || !isfinite(curPt.y) || !isfinite(curPt.z)) continue;
+                if (FFV3Dist(curPt, snap.targetWorld) < 0.015f) continue;
+                if (!FFReadValidObjectKlass(obj)) continue;
+                FFProcMemWriteNoReadback(obj + snap.pointOff, &snap.targetWorld, sizeof(snap.targetWorld));
+            }
+            usleep(180);
+        }
+    }
+    return NULL;
 }
 
 static void FFClearSilentVtablePatchOnly(pid_t pid) {
@@ -2500,14 +2662,17 @@ static void FFClearSilentAimTarget(pid_t pid, uint64_t localPlayer, uint64_t fol
     (void)followCam;
     (void)off;
     FFClearSilentVtablePatchOnly(pid);
+    pthread_mutex_lock(&gSilentBTLock);
     memset(&gSilentBT, 0, sizeof(gSilentBT));
+    atomic_store(&gSilentBTActiveAtomic, false);
+    pthread_mutex_unlock(&gSilentBTLock);
     gSilentHoldUntilSec = 0.0;
     gSilentTargetActive = NO;
 }
 
 /// True Camera-Decoupled Silent Aim (QBL-FF-DS Bullet Track + optional clean vtable getter assist):
 /// 1) Writes 12-byte target bone point to `JNHPMNJDKEN.point` (+0x28) on `LastAimingInfoFromWeapon` (+0xf18)
-///    and `BDIDJEBPDHD` (+0xf20) whenever firing/triggered, reinforced in high-frequency post-render pulses.
+///    and `BDIDJEBPDHD` (+0xf20) continuously in `FFSilentBTWorkerMain` whenever triggered/firing.
 /// 2) Optionally redirects `LLKBKJNHFAO::AMLKJPOJPCL` ONLY when a clean non-IFix mode 1/2 gadget is verified
 ///    (never mode=3 StaticFields, never IFix, and never touches +0x18/+0x20/+0x58/+0xf30 or FollowCamera).
 static BOOL FFWriteSilentAimTarget(pid_t pid,
@@ -2542,6 +2707,7 @@ static BOOL FFWriteSilentAimTarget(pid_t pid,
     }
 
     double nowSec = FFNowSeconds();
+    BOOL btCurrentlyActive = atomic_load(&gSilentBTActiveAtomic);
     BOOL triggerActive = NO;
     switch (aimTrigger) {
         case 0: triggerActive = YES; break;
@@ -2549,14 +2715,11 @@ static BOOL FFWriteSilentAimTarget(pid_t pid,
         case 2: triggerActive = isSighting; break;
         default: triggerActive = (isFiring || isSighting); break;
     }
-    BOOL holdingAfterFire = NO;
     if ((aimTrigger == 1 || aimTrigger >= 3) && isFiring) {
-        gSilentHoldUntilSec = nowSec + 0.22;
+        gSilentHoldUntilSec = nowSec + 0.25;
     } else if ((aimTrigger == 1 || aimTrigger >= 3) && !triggerActive && nowSec < gSilentHoldUntilSec &&
-               ((gSilentBT.active && gSilentBT.activePID == pid) ||
-                (gSilentPatch.active && gSilentPatch.activePID == pid))) {
+               (btCurrentlyActive || (gSilentPatch.active && gSilentPatch.activePID == pid))) {
         triggerActive = YES;
-        holdingAfterFire = YES;
     }
     if (!triggerActive) {
         FFClearSilentAimTarget(pid, localPlayer, followCam, off);
@@ -2570,30 +2733,54 @@ static BOOL FFWriteSilentAimTarget(pid_t pid,
         return NO;
     }
 
-    // 1. Primary QBL Bullet Track (+0xf18 & +0xf20 -> +0x28 hitPoint, 12 bytes)
+    // 1. Primary QBL Bullet Track (+0xf18 & +0xf20 -> +0x28 hitPoint, 12 bytes) + wake continuous worker
     BOOL btOK = NO;
     if (canBulletTrack) {
+        uint64_t obj0 = 0, obj1 = 0;
         btOK = FFApplyBulletTrackPoint(localPlayer, off->playerLastAimInfoOffset, off->playerAuxAimInfoOffset,
-                                       off->aimInfoPointOffset, rayOrigin, targetWorld);
+                                       off->aimInfoPointOffset, rayOrigin, targetWorld, &obj0, &obj1);
+        uint64_t boneTfAccess = 0;
+        int32_t boneTfIdx = -1;
+        if (targetBoneNode) {
+            FFReadTransformHierarchyRef(targetBoneNode, off, &boneTfAccess, &boneTfIdx);
+        }
+        pthread_mutex_lock(&gSilentBTLock);
+        if (!gSilentBTWorkerStarted) {
+            pthread_t th;
+            if (pthread_create(&th, NULL, FFSilentBTWorkerMain, NULL) == 0) {
+                pthread_detach(th);
+                gSilentBTWorkerStarted = YES;
+            }
+        }
         gSilentBT.active = YES;
+        gSilentBT.workerEngaged = triggerActive;
         gSilentBT.activePID = pid;
         gSilentBT.resetGen = gSceneResetGen;
         gSilentBT.localPlayer = localPlayer;
         gSilentBT.targetPlayer = targetPlayer;
         gSilentBT.targetBoneNode = targetBoneNode;
+        gSilentBT.targetBoneTfAccess = boneTfAccess;
+        gSilentBT.targetBoneTfIdx = boneTfIdx;
         gSilentBT.weaponPtr = FFIsUserPtr(localWeapon) ? localWeapon : 0;
+        gSilentBT.aimObj0 = obj0;
+        gSilentBT.aimObj1 = obj1;
         gSilentBT.lastAimOff = off->playerLastAimInfoOffset;
         gSilentBT.auxAimOff = off->playerAuxAimInfoOffset;
         gSilentBT.pointOff = off->aimInfoPointOffset;
         gSilentBT.stateObjOff = off->weaponStateObjOffset;
         gSilentBT.stateFiringOff = off->weaponStateIsFiringOffset;
-        gSilentBT.isFiringNow = (isFiring || holdingAfterFire);
         gSilentBT.boneYBias = boneYBias;
         gSilentBT.camPos = rayOrigin;
         gSilentBT.targetWorld = targetWorld;
-        gSilentBT.expiresAt = nowSec + 0.16;
+        gSilentBT.expiresAt = nowSec + 0.25;
+        atomic_store(&gSilentBTActiveAtomic, true);
+        pthread_cond_signal(&gSilentBTCond);
+        pthread_mutex_unlock(&gSilentBTLock);
     } else {
+        pthread_mutex_lock(&gSilentBTLock);
         memset(&gSilentBT, 0, sizeof(gSilentBT));
+        atomic_store(&gSilentBTActiveAtomic, false);
+        pthread_mutex_unlock(&gSilentBTLock);
     }
 
     // 2. Optional clean non-IFix mode 1/2 AMLKJPOJPCL vtable steer
@@ -2708,42 +2895,39 @@ static BOOL FFWriteSilentAimTarget(pid_t pid,
 }
 
 void FFSilentAimPostRenderPulse(const FFGameOffsets *off, BOOL silentEnabled, BOOL aimEnabled) {
-    if (!silentEnabled || aimEnabled || !off || !gSilentBT.active ||
+    if (!silentEnabled || aimEnabled || !off) return;
+    pthread_mutex_lock(&gSilentBTLock);
+    if (!gSilentBT.active || !gSilentBT.workerEngaged ||
         gSilentBT.resetGen != gSceneResetGen || !FFIsUserPtr(gSilentBT.localPlayer)) {
         gSilentBT.active = NO;
+        gSilentBT.workerEngaged = NO;
+        atomic_store(&gSilentBTActiveAtomic, false);
+        pthread_mutex_unlock(&gSilentBTLock);
         return;
     }
-    if (!gSilentBT.isFiringNow) {
-        return;
-    }
+    FFSilentBulletTrackState snap = gSilentBT;
+    pthread_mutex_unlock(&gSilentBTLock);
+
     double now = FFNowSeconds();
-    if (now > gSilentBT.expiresAt) {
+    if (now > snap.expiresAt) {
+        pthread_mutex_lock(&gSilentBTLock);
         gSilentBT.active = NO;
+        gSilentBT.workerEngaged = NO;
+        atomic_store(&gSilentBTActiveAtomic, false);
+        pthread_mutex_unlock(&gSilentBTLock);
         return;
     }
-
-    FFVec3 targetPos = gSilentBT.targetWorld;
-    if (gSilentBT.targetBoneNode) {
+    // Single instant post-render re-arm without sleeping on gGameQueue; continuous worker handles inter-frame pins
+    FFVec3 targetPos = snap.targetWorld;
+    if (snap.targetBoneNode) {
         FFVec3 liveBone = {0};
-        if (FFReadTransformWorldPos(gSilentBT.targetBoneNode, off, &liveBone) &&
+        if (FFReadTransformWorldPos(snap.targetBoneNode, off, &liveBone) &&
             isfinite(liveBone.x) && FFV3Dist(liveBone, targetPos) < 1.5f) {
-            targetPos = (FFVec3){liveBone.x, liveBone.y + gSilentBT.boneYBias, liveBone.z};
-            gSilentBT.targetWorld = targetPos;
+            targetPos = (FFVec3){liveBone.x, liveBone.y + snap.boneYBias, liveBone.z};
         }
     }
-
-    // QBL micro-pulse loop: re-arms [LocalPlayer + 0xf18/+0xf20] + 0x28 whenever Unity's Update overwrote it mid-frame
-    for (int iter = 0; iter < 5; ++iter) {
-        if (gSilentBT.weaponPtr && gSilentBT.stateObjOff && gSilentBT.stateFiringOff) {
-            uint64_t stateObj = FFProcReadU64(gSilentBT.weaponPtr + gSilentBT.stateObjOff);
-            if (FFIsUserPtr(stateObj) && (FFProcReadU8(stateObj + gSilentBT.stateFiringOff) & 1U) == 0 && iter > 0) {
-                break;
-            }
-        }
-        FFApplyBulletTrackPoint(gSilentBT.localPlayer, gSilentBT.lastAimOff, gSilentBT.auxAimOff,
-                                gSilentBT.pointOff, gSilentBT.camPos, targetPos);
-        if (iter < 4) usleep(750);
-    }
+    FFApplyBulletTrackPoint(snap.localPlayer, snap.lastAimOff, snap.auxAimOff,
+                            snap.pointOff, snap.camPos, targetPos, NULL, NULL);
 }
 
 static BOOL FFIsBotPlayerKlass(uint64_t klass, pid_t gamePID, const FFGameOffsets *off) {
@@ -3247,303 +3431,9 @@ static void FFRecoverSkeletonFromHierarchy(const FFGameOffsets *off,
 
 #pragma mark - Live PhysX Crosshair Wall/Container Occlusion
 
-#define FF_MAX_WALL_BLOCKED_TARGETS 24
-#define FF_MAX_WALL_PATCHES 96
-
-typedef struct {
-    BOOL hasWorldObstacle;
-    uint64_t hitTargetPtr;
-    uint64_t colliderPtr;
-    FFVec3 hitPos;
-    FFVec3 hitNormal;
-    FFVec3 hitDir;
-    float hitDist;
-} FFCrosshairPhysXHit;
-
-typedef struct {
-    uint64_t playerPtr;
-    FFVec3 aimAnchor;
-    FFVec3 camAnchor;
-    FFVec3 hitPos;
-    FFVec3 hitNormal;
-    double expiresAt;
-} FFWallBlockedTarget;
-
-typedef struct {
-    uint64_t colliderPtr;
-    FFVec3 hitPos;
-    FFVec3 hitNormal;
-    double expiresAt;
-} FFWallSurfacePatch;
-
-static uint32_t gWallCacheResetGen = 0;
-static pid_t gWallCachePID = -1;
-static uint64_t gWallCacheLocalPlayer = 0;
-static FFWallBlockedTarget gWallBlockedTargets[FF_MAX_WALL_BLOCKED_TARGETS];
-static int gWallBlockedNext = 0;
-static FFWallSurfacePatch gWallPatches[FF_MAX_WALL_PATCHES];
-static int gWallPatchNext = 0;
-
-static void FFResetWallOcclusionCachesIfNeeded(pid_t pid, uint64_t localPlayer) {
-    if (gWallCacheResetGen != gSceneResetGen ||
-        gWallCachePID != pid ||
-        gWallCacheLocalPlayer != localPlayer) {
-        gWallCacheResetGen = gSceneResetGen;
-        gWallCachePID = pid;
-        gWallCacheLocalPlayer = localPlayer;
-        memset(gWallBlockedTargets, 0, sizeof(gWallBlockedTargets));
-        gWallBlockedNext = 0;
-        memset(gWallPatches, 0, sizeof(gWallPatches));
-        gWallPatchNext = 0;
-    }
-}
-
-static void FFUpdatePhysXWallCaches(uint64_t localPlayer,
-                                    FFVec3 rayOrigin,
-                                    FFVec3 camForward,
-                                    const FFGameOffsets *off,
-                                    double nowSec,
-                                    FFCrosshairPhysXHit *outHit) {
-    memset(outHit, 0, sizeof(*outHit));
-    if (!FFIsUserPtr(localPlayer) || !off ||
-        !off->playerLastAimInfoOffset || !off->aimInfoColliderOffset || !off->aimInfoPointOffset) {
-        return;
-    }
-
-    uint64_t aimInfoPtr = FFProcReadU64(localPlayer + off->playerLastAimInfoOffset);
-    uint64_t aimTargetPtr = off->playerLastAimTargetOffset
-        ? FFProcReadU64(localPlayer + off->playerLastAimTargetOffset) : 0;
-    if (!FFIsUserPtr(aimTargetPtr)) aimTargetPtr = 0;
-    outHit->hitTargetPtr = aimTargetPtr;
-    if (!FFIsUserPtr(aimInfoPtr)) return;
-
-    uint64_t hitCol = FFProcReadU64(aimInfoPtr + off->aimInfoColliderOffset);
-    if (!FFIsUserPtr(hitCol)) return;
-
-    FFVec3 hitPos = {0}, hitNormal = {0};
-    if (!FFProcMemRead(aimInfoPtr + off->aimInfoPointOffset, &hitPos, sizeof(hitPos))) return;
-    if (!isfinite(hitPos.x) || !isfinite(hitPos.y) || !isfinite(hitPos.z)) return;
-    if (off->aimInfoNormalOffset) {
-        FFProcMemRead(aimInfoPtr + off->aimInfoNormalOffset, &hitNormal, sizeof(hitNormal));
-    }
-
-    FFVec3 toHit = FFV3Sub(hitPos, rayOrigin);
-    float hitDist = FFV3Len(toHit);
-    if (!isfinite(hitDist) || hitDist < 0.80f || hitDist > 320.0f) return;
-
-    if (off->aimInfoDistanceOffset) {
-        float recordedDist = FFProcReadF32(aimInfoPtr + off->aimInfoDistanceOffset);
-        if (isfinite(recordedDist) && recordedDist > 0.2f && fabsf(recordedDist - hitDist) > 4.0f) {
-            return;
-        }
-    }
-
-    FFVec3 hitDir = {toHit.x / hitDist, toHit.y / hitDist, toHit.z / hitDist};
-    float fwdCos = FFV3Dot(hitDir, camForward);
-    if (fwdCos < 0.992f) return;
-
-    float nLen = (isfinite(hitNormal.x) && isfinite(hitNormal.y) && isfinite(hitNormal.z))
-        ? FFV3Len(hitNormal) : 0.0f;
-    if (nLen > 0.5f && nLen < 1.5f) {
-        hitNormal.x /= nLen;
-        hitNormal.y /= nLen;
-        hitNormal.z /= nLen;
-    } else {
-        hitNormal = (FFVec3){0, 0, 0};
-    }
-
-    // Evict stale wall patches lying strictly in front of the current PhysX ray intersection
-    float segLenSq = hitDist * hitDist;
-    for (int i = 0; i < FF_MAX_WALL_PATCHES; ++i) {
-        FFWallSurfacePatch *wp = &gWallPatches[i];
-        if (wp->expiresAt <= nowSec) continue;
-        FFVec3 toPatch = FFV3Sub(wp->hitPos, rayOrigin);
-        float proj = FFV3Dot(toPatch, hitDir);
-        if (proj > 0.35f && proj < hitDist - 0.25f && proj * proj < segLenSq) {
-            FFVec3 closest = {rayOrigin.x + hitDir.x * proj,
-                              rayOrigin.y + hitDir.y * proj,
-                              rayOrigin.z + hitDir.z * proj};
-            if (FFV3Dist(closest, wp->hitPos) < 0.85f) {
-                wp->expiresAt = 0.0;
-            }
-        }
-    }
-
-    if (aimTargetPtr != 0) {
-        // FreeFire's own PhysX ray hit an enemy directly -> clear stale wall blocks for this target
-        for (int i = 0; i < FF_MAX_WALL_BLOCKED_TARGETS; ++i) {
-            if (gWallBlockedTargets[i].playerPtr == aimTargetPtr) {
-                gWallBlockedTargets[i].playerPtr = 0;
-            }
-        }
-        return;
-    }
-
-    // PhysX hit a non-target solid world collider (container, wall, crate, rock, vehicle)
-    outHit->hasWorldObstacle = YES;
-    outHit->colliderPtr = hitCol;
-    outHit->hitPos = hitPos;
-    outHit->hitNormal = hitNormal;
-    outHit->hitDir = hitDir;
-    outHit->hitDist = hitDist;
-
-    // Cache strictly vertical obstacle faces with tight lifetime so low cover never hides exposed upper bodies
-    if (FFV3LenSq(hitNormal) > 0.5f && fabsf(hitNormal.y) < 0.45f) {
-        int reuse = -1;
-        int expired = -1;
-        for (int i = 0; i < FF_MAX_WALL_PATCHES; ++i) {
-            FFWallSurfacePatch *wp = &gWallPatches[i];
-            if (wp->expiresAt <= nowSec) {
-                if (expired < 0) expired = i;
-                continue;
-            }
-            if (FFV3Dot(wp->hitNormal, hitNormal) > 0.92f && FFV3Dist(wp->hitPos, hitPos) < 0.45f) {
-                reuse = i;
-                break;
-            }
-        }
-        int dstIdx = (reuse >= 0) ? reuse : ((expired >= 0) ? expired : ((gWallPatchNext++) % FF_MAX_WALL_PATCHES));
-        gWallPatches[dstIdx].colliderPtr = hitCol;
-        gWallPatches[dstIdx].hitPos = hitPos;
-        gWallPatches[dstIdx].hitNormal = hitNormal;
-        gWallPatches[dstIdx].expiresAt = nowSec + 0.35;
-    }
-}
-
-static void FFRecordBlockedTarget(uint64_t playerPtr,
-                                  FFVec3 aimPos,
-                                  FFVec3 rayOrigin,
-                                  const FFCrosshairPhysXHit *curHit,
-                                  double nowSec) {
-    int reuse = -1;
-    int expired = -1;
-    for (int i = 0; i < FF_MAX_WALL_BLOCKED_TARGETS; ++i) {
-        if (gWallBlockedTargets[i].playerPtr == playerPtr) {
-            reuse = i;
-            break;
-        }
-        if ((gWallBlockedTargets[i].playerPtr == 0 || gWallBlockedTargets[i].expiresAt <= nowSec) && expired < 0) {
-            expired = i;
-        }
-    }
-    int dst = (reuse >= 0) ? reuse : ((expired >= 0) ? expired : ((gWallBlockedNext++) % FF_MAX_WALL_BLOCKED_TARGETS));
-    gWallBlockedTargets[dst].playerPtr = playerPtr;
-    gWallBlockedTargets[dst].aimAnchor = aimPos;
-    gWallBlockedTargets[dst].camAnchor = rayOrigin;
-    gWallBlockedTargets[dst].hitPos = curHit->hitPos;
-    gWallBlockedTargets[dst].hitNormal = curHit->hitNormal;
-    gWallBlockedTargets[dst].expiresAt = nowSec + 0.20;
-}
-
-static void FFClearBlockedTarget(uint64_t playerPtr) {
-    for (int i = 0; i < FF_MAX_WALL_BLOCKED_TARGETS; ++i) {
-        if (gWallBlockedTargets[i].playerPtr == playerPtr) {
-            gWallBlockedTargets[i].playerPtr = 0;
-        }
-    }
-}
-
-static BOOL FFIsTargetInWallMemory(uint64_t playerPtr,
-                                   FFVec3 checkPos,
-                                   FFVec3 rayOrigin,
-                                   double nowSec,
-                                   BOOL isPrimaryAimPoint) {
-    for (int i = 0; i < FF_MAX_WALL_BLOCKED_TARGETS; ++i) {
-        FFWallBlockedTarget *e = &gWallBlockedTargets[i];
-        if (e->playerPtr != playerPtr) continue;
-        if (e->expiresAt <= nowSec || FFV3Dist(rayOrigin, e->camAnchor) > 1.0f) {
-            if (isPrimaryAimPoint) e->playerPtr = 0;
-            return NO;
-        }
-        float moveTol = isPrimaryAimPoint ? 0.45f : 0.70f;
-        if (FFV3Dist(checkPos, e->aimAnchor) > moveTol ||
-            checkPos.y > e->hitPos.y + 0.14f) {
-            if (isPrimaryAimPoint) e->playerPtr = 0;
-            return NO;
-        }
-        if (FFV3LenSq(e->hitNormal) > 0.5f &&
-            FFV3Dot(FFV3Sub(rayOrigin, e->hitPos), e->hitNormal) < -0.10f) {
-            if (isPrimaryAimPoint) e->playerPtr = 0;
-            return NO;
-        }
-        return YES;
-    }
-    return NO;
-}
-
-static BOOL FFCrosshairHitBlocksSegment(uint64_t playerPtr,
-                                        FFVec3 rayOrigin,
-                                        FFVec3 targetPt,
-                                        const FFCrosshairPhysXHit *curHit,
-                                        double nowSec,
-                                        BOOL recordOnBlock) {
-    if (!curHit || curHit->hitTargetPtr == playerPtr) return NO;
-    FFVec3 toPt = FFV3Sub(targetPt, rayOrigin);
-    float targetDist = FFV3Len(toPt);
-    if (!curHit->hasWorldObstacle) return NO;
-    if (isfinite(targetDist) && curHit->hitDist > targetDist + 0.35f) {
-        if (recordOnBlock) FFClearBlockedTarget(playerPtr);
-        return NO;
-    }
-    if (!isfinite(targetDist) || targetDist <= curHit->hitDist + 0.55f) return NO;
-    FFVec3 dir = {toPt.x / targetDist, toPt.y / targetDist, toPt.z / targetDist};
-    float cosAng = FFV3Dot(dir, curHit->hitDir);
-    if (cosAng < 0.995f) return NO;
-
-    FFVec3 ptAtWall = {
-        rayOrigin.x + dir.x * curHit->hitDist,
-        rayOrigin.y + dir.y * curHit->hitDist,
-        rayOrigin.z + dir.z * curHit->hitDist,
-    };
-    // Sightline passes clearly OVER the waist-high cover hit point -> visibly exposed (accurate uphill & downhill!)
-    if (fabsf(curHit->hitNormal.y) < 0.45f && ptAtWall.y > curHit->hitPos.y + 0.14f) return NO;
-    float perpDist = FFV3Dist(ptAtWall, curHit->hitPos);
-    if (perpDist > (recordOnBlock ? 0.25f : 0.30f)) return NO;
-
-    if (recordOnBlock) {
-        FFRecordBlockedTarget(playerPtr, targetPt, rayOrigin, curHit, nowSec);
-    }
-    return YES;
-}
-
-static BOOL FFSegmentBlockedByWallPatches(FFVec3 rayOrigin, FFVec3 targetPt, double nowSec) {
-    FFVec3 seg = FFV3Sub(targetPt, rayOrigin);
-    float segLen = FFV3Len(seg);
-    if (!isfinite(segLen) || segLen < 0.8f) return NO;
-    FFVec3 segDir = {seg.x / segLen, seg.y / segLen, seg.z / segLen};
-
-    for (int i = 0; i < FF_MAX_WALL_PATCHES; ++i) {
-        const FFWallSurfacePatch *wp = &gWallPatches[i];
-        if (wp->expiresAt <= nowSec) continue;
-        if (targetPt.y > wp->hitPos.y + 0.14f) continue;
-        // Must stay on the front side of the cached obstacle face
-        if (FFV3Dot(FFV3Sub(rayOrigin, wp->hitPos), wp->hitNormal) < 0.08f) continue;
-
-        float cosNorm = FFV3Dot(segDir, wp->hitNormal);
-        if (cosNorm >= -0.25f) continue;
-
-        float distAlong = FFV3Dot(FFV3Sub(wp->hitPos, rayOrigin), wp->hitNormal) / cosNorm;
-        if (distAlong <= 0.35f || distAlong >= segLen - 0.35f) continue;
-
-        FFVec3 hitOnPlane = {
-            rayOrigin.x + segDir.x * distAlong,
-            rayOrigin.y + segDir.y * distAlong,
-            rayOrigin.z + segDir.z * distAlong,
-        };
-        FFVec3 delta = FFV3Sub(hitOnPlane, wp->hitPos);
-        float normalComp = FFV3Dot(delta, wp->hitNormal);
-        FFVec3 inPlane = {
-            delta.x - wp->hitNormal.x * normalComp,
-            delta.y - wp->hitNormal.y * normalComp,
-            delta.z - wp->hitNormal.z * normalComp,
-        };
-        float horizSq = inPlane.x * inPlane.x + inPlane.z * inPlane.z;
-        if (inPlane.y <= 0.14f && inPlane.y >= -0.40f && horizSq <= (0.35f * 0.35f)) {
-            return YES;
-        }
-    }
-    return NO;
-}
+// Wall-patch PhysX heuristics removed: QBL-style ESP keeps open-sight skeletons white
+// and relies exclusively on verified active IceWalls (`FFCollectIceWalls`) so bots/players
+// near waist-high cover or crosshairs never falsely turn red or get skipped by Silent Aim.
 
 #pragma mark - Main Frame Reader
 
@@ -3758,28 +3648,32 @@ BOOL FFSceneReadFrame(const FFTargetProcessInfo *procInfo,
     static uint32_t sSlowScanTick = 0;
     static uint32_t sSlowScanGen = 0;
     static uint64_t sSlowScanMatchGame = 0;
+    static uint64_t sLastRepEntries = 0;
+    static int32_t sLastRepCount = -1;
+    static uint64_t sLastAllEntries = 0;
+    static int32_t sLastAllCount = -1;
     static uint64_t sExtraSlowPlayers[FF_MAX_PLAYERS] = {0};
     static int sExtraSlowCount = 0;
     if (sSlowScanGen != gSceneResetGen || sSlowScanMatchGame != matchGame) {
         sSlowScanGen = gSceneResetGen;
         sSlowScanMatchGame = matchGame;
         sSlowScanTick = 0;
+        sLastRepEntries = 0;
+        sLastRepCount = -1;
+        sLastAllEntries = 0;
+        sLastAllCount = -1;
         sExtraSlowCount = 0;
     }
-    BOOL doSlowEntityScan = (rawCount == 0) || ((sSlowScanTick % 10U) == 0U);
+    BOOL doSlowEntityScan = (rawCount == 0) || ((sSlowScanTick % 30U) == 0U);
     sSlowScanTick++;
 
     if (doSlowEntityScan) {
-        uint64_t slowBuf[FF_MAX_PLAYERS] = {0};
-        int slowCount = 0;
-        for (int ri = 0; ri < rawCount && ri < FF_MAX_PLAYERS; ++ri) {
-            slowBuf[slowCount++] = rawPlayers[ri];
-        }
-        int baseRaw = rawCount;
         uint64_t repEntDict = 0;
-        if (FFProcReadU64Resilient(matchGame + off->matchGameReplicationEntitiesOffset, &repEntDict)) {
-            FFCollectPlayersFromDict(repEntDict, 0x28, 0x20, 4096, playerRootCls, procInfo->pid, off, slowBuf, &slowCount, FF_MAX_PLAYERS);
-        }
+        FFProcReadU64Resilient(matchGame + off->matchGameReplicationEntitiesOffset, &repEntDict);
+        uint64_t repEntries = FFIsUserPtr(repEntDict) ? FFProcReadU64(repEntDict + 0x18) : 0;
+        int32_t repCount = FFIsUserPtr(repEntDict) ? FFProcReadS32(repEntDict + 0x20) : 0;
+
+        uint64_t sAllEnts = 0;
         if (off->baseGameTypeInfoRVA) {
             uint64_t bgCls = 0;
             if (FFProcReadU64Resilient(procInfo->unityFrameworkBase + off->baseGameTypeInfoRVA, &bgCls) && FFIsUserPtr(bgCls)) {
@@ -3795,7 +3689,6 @@ BOOL FFSceneReadFrame(const FFTargetProcessInfo *procInfo,
                     bgSF = sCachedBaseGameSF;
                 }
             }
-            uint64_t sAllEnts = 0;
             if (FFIsUserPtr(bgSF)) {
                 if (FFProcReadU64Resilient(bgSF + 8, &sAllEnts) && FFIsUserPtr(sAllEnts)) {
                     sCachedBaseGameAllEnts = sAllEnts;
@@ -3803,14 +3696,48 @@ BOOL FFSceneReadFrame(const FFTargetProcessInfo *procInfo,
                     sAllEnts = sCachedBaseGameAllEnts;
                 }
             }
-            FFCollectPlayersFromDict(sAllEnts, 0x18, 0x10, 4096, playerRootCls, procInfo->pid, off, slowBuf, &slowCount, FF_MAX_PLAYERS);
         }
-        sExtraSlowCount = 0;
-        for (int si = baseRaw; si < slowCount && rawCount < FF_MAX_PLAYERS; ++si) {
-            uint64_t ep = slowBuf[si];
-            rawPlayers[rawCount++] = ep;
-            if (sExtraSlowCount < FF_MAX_PLAYERS) {
-                sExtraSlowPlayers[sExtraSlowCount++] = ep;
+        uint64_t allEntries = FFIsUserPtr(sAllEnts) ? FFProcReadU64(sAllEnts + 0x18) : 0;
+        int32_t allCount = FFIsUserPtr(sAllEnts) ? FFProcReadS32(sAllEnts + 0x20) : 0;
+
+        BOOL dictsUnchanged = (rawCount > 0 && sLastRepCount >= 0 &&
+                               repEntries == sLastRepEntries && repCount == sLastRepCount &&
+                               allEntries == sLastAllEntries && allCount == sLastAllCount);
+        if (dictsUnchanged) {
+            for (int ei = 0; ei < sExtraSlowCount && rawCount < FF_MAX_PLAYERS; ++ei) {
+                uint64_t ep = sExtraSlowPlayers[ei];
+                if (!FFIsUserPtr(ep) || !FFReadValidObjectKlass(ep)) continue;
+                BOOL dup = NO;
+                for (int ri = 0; ri < rawCount; ++ri) {
+                    if (rawPlayers[ri] == ep) { dup = YES; break; }
+                }
+                if (!dup) rawPlayers[rawCount++] = ep;
+            }
+        } else {
+            sLastRepEntries = repEntries;
+            sLastRepCount = repCount;
+            sLastAllEntries = allEntries;
+            sLastAllCount = allCount;
+
+            uint64_t slowBuf[FF_MAX_PLAYERS] = {0};
+            int slowCount = 0;
+            for (int ri = 0; ri < rawCount && ri < FF_MAX_PLAYERS; ++ri) {
+                slowBuf[slowCount++] = rawPlayers[ri];
+            }
+            int baseRaw = rawCount;
+            if (FFIsUserPtr(repEntDict)) {
+                FFCollectPlayersFromDict(repEntDict, 0x28, 0x20, 4096, playerRootCls, procInfo->pid, off, slowBuf, &slowCount, FF_MAX_PLAYERS);
+            }
+            if (FFIsUserPtr(sAllEnts)) {
+                FFCollectPlayersFromDict(sAllEnts, 0x18, 0x10, 4096, playerRootCls, procInfo->pid, off, slowBuf, &slowCount, FF_MAX_PLAYERS);
+            }
+            sExtraSlowCount = 0;
+            for (int si = baseRaw; si < slowCount && rawCount < FF_MAX_PLAYERS; ++si) {
+                uint64_t ep = slowBuf[si];
+                rawPlayers[rawCount++] = ep;
+                if (sExtraSlowCount < FF_MAX_PLAYERS) {
+                    sExtraSlowPlayers[sExtraSlowCount++] = ep;
+                }
             }
         }
     } else if (sExtraSlowCount > 0) {
@@ -3934,26 +3861,17 @@ BOOL FFSceneReadFrame(const FFTargetProcessInfo *procInfo,
         sLastGoodNativeCam = nativeCam;
         sLastGoodW2C = worldToCam;
         sLastGoodProj = projMat;
-        sLastGoodUntilSec = frameNowSec + 0.65;
+        sLastGoodUntilSec = frameNowSec + 1.50;
     }
     FFMat4 viewProj = FFMat4Mul(&projMat, &worldToCam);
 
-    // Derive camera world position & forward vector from WorldToCamera
+    // Derive camera world position from WorldToCamera
     FFVec3 camPos = {
         -(worldToCam.m[0] * worldToCam.m[12] + worldToCam.m[1] * worldToCam.m[13] + worldToCam.m[2] * worldToCam.m[14]),
         -(worldToCam.m[4] * worldToCam.m[12] + worldToCam.m[5] * worldToCam.m[13] + worldToCam.m[6] * worldToCam.m[14]),
         -(worldToCam.m[8] * worldToCam.m[12] + worldToCam.m[9] * worldToCam.m[13] + worldToCam.m[10] * worldToCam.m[14]),
     };
     outScene->cameraPos = camPos;
-    float fwLenSq = worldToCam.m[2] * worldToCam.m[2] +
-                    worldToCam.m[6] * worldToCam.m[6] +
-                    worldToCam.m[10] * worldToCam.m[10];
-    float fwInv = (fwLenSq > 1e-8f) ? (1.0f / sqrtf(fwLenSq)) : 0.0f;
-    FFVec3 camForward = {
-        -worldToCam.m[2] * fwInv,
-        -worldToCam.m[6] * fwInv,
-        -worldToCam.m[10] * fwInv,
-    };
 
     int32_t localTeam = FFIsUserPtr(localPlayer) ? FFProcReadS32(localPlayer + off->playerTeamIndexOffset) : -1;
     uint8_t localTeamByte = (FFIsUserPtr(localPlayer) && off->playerTeamByteOffset)
@@ -3991,14 +3909,6 @@ BOOL FFSceneReadFrame(const FFTargetProcessInfo *procInfo,
     }
 
     double nowSec = FFNowSeconds();
-    FFCrosshairPhysXHit curPhysXHit;
-    FFResetWallOcclusionCachesIfNeeded(procInfo->pid, localPlayer);
-    if (FFIsUserPtr(localPlayer) && fwInv > 0.0f && settings &&
-        (settings->showSkeleton || settings->aimEnabled || settings->silentAimEnabled)) {
-        FFUpdatePhysXWallCaches(localPlayer, rayOrigin, camForward, off, nowSec, &curPhysXHit);
-    } else {
-        memset(&curPhysXHit, 0, sizeof(curPhysXHit));
-    }
 
     // 5. Build pending 3D enemy snapshots (re-projected after entity reads for zero-trailing camera sync)
     typedef struct {
@@ -4012,8 +3922,14 @@ BOOL FFSceneReadFrame(const FFTargetProcessInfo *procInfo,
         FFVec3 rootWorld;
         uint64_t headNodePtr;
         uint64_t rootNodePtr;
+        uint64_t headTfAccess;
+        uint64_t rootTfAccess;
+        int32_t headTfIdx;
+        int32_t rootTfIdx;
         BOOL hasRealHead;
         FFVec3 bonesWorld[FFBoneCount];
+        uint64_t poseTfAccess[FFBoneCount];
+        int32_t poseTfIdx[FFBoneCount];
         BOOL boneValid[FFBoneCount];
         BOOL boneOccluded[FFBoneCount];
         char name[64];
@@ -4022,10 +3938,20 @@ BOOL FFSceneReadFrame(const FFTargetProcessInfo *procInfo,
     typedef struct {
         uint64_t playerPtr;
         double expiresAt;
+        double tfRefExpiresAt;
         FFVec3 headWorld;
         FFVec3 rootWorld;
+        uint64_t rootNodePtr;
+        uint64_t headNodePtr;
+        uint64_t rootTfAccess;
+        uint64_t headTfAccess;
+        int32_t rootTfIdx;
+        int32_t headTfIdx;
         BOOL hasRealHead;
         FFVec3 posePos[FFBoneCount];
+        uint64_t poseNodePtrs[FFBoneCount];
+        uint64_t poseTfAccess[FFBoneCount];
+        int32_t poseTfIdx[FFBoneCount];
         BOOL poseValid[FFBoneCount];
     } FFLastGoodPoseEntry;
     static pid_t sPoseCachePID = -1;
@@ -4102,21 +4028,7 @@ BOOL FFSceneReadFrame(const FFTargetProcessInfo *procInfo,
             if (curHP > maxHP && maxHP < 500) maxHP = curHP;
         }
 
-        // Read root & head world positions (`bone_Head` +0xa98 / eager +0x720) with short-TTL transient PTE fallback
-        FFVec3 rootWorld = {0}, headWorld = {0};
-        uint64_t rootNodePtr = 0, headNodePtr = 0;
-        BOOL hasRoot = FFReadPlayerBonePosAndNode(p, off, NULL, FFBoneRoot, &rootWorld, &rootNodePtr);
-        BOOL hasHead = FFReadPlayerBonePosAndNode(p, off, NULL, FFBoneHead, &headWorld, &headNodePtr);
-        if (!hasHead && off->playerHeadTFOffset) {
-            uint64_t htf = FFProcReadU64(p + off->playerHeadTFOffset);
-            if (FFReadTransformWorldPos(htf, off, &headWorld)) {
-                headNodePtr = htf;
-                hasHead = YES;
-            }
-        }
-        if (!hasRoot && !hasHead) {
-            hasRoot = FFReadComponentWorldPos(p, off, &rootWorld);
-        }
+        // Read root & head world positions (`bone_Head` +0xa98 / eager +0x720) with cached TransformAccess refs
         FFLastGoodPoseEntry *poseSlot = NULL;
         int emptyPoseSlot = -1;
         for (int ps = 0; ps < FF_MAX_PLAYERS; ++ps) {
@@ -4124,6 +4036,42 @@ BOOL FFSceneReadFrame(const FFTargetProcessInfo *procInfo,
             if (emptyPoseSlot < 0 && (sPoseCache[ps].playerPtr == 0 || sPoseCache[ps].expiresAt <= frameNowSec)) {
                 emptyPoseSlot = ps;
             }
+        }
+        BOOL tfCacheHot = (poseSlot && poseSlot->playerPtr == p && frameNowSec < poseSlot->tfRefExpiresAt);
+        FFVec3 rootWorld = {0}, headWorld = {0};
+        uint64_t rootNodePtr = 0, headNodePtr = 0;
+        uint64_t rootTfAccess = 0, headTfAccess = 0;
+        int32_t rootTfIdx = -1, headTfIdx = -1;
+        BOOL hasRoot = NO, hasHead = NO;
+        if (tfCacheHot && poseSlot->rootTfAccess && poseSlot->rootTfIdx >= 0 &&
+            FFReadHierarchyIndexWorldPos(poseSlot->rootTfAccess, poseSlot->rootTfIdx, &rootWorld)) {
+            hasRoot = YES;
+            rootNodePtr = poseSlot->rootNodePtr;
+            rootTfAccess = poseSlot->rootTfAccess;
+            rootTfIdx = poseSlot->rootTfIdx;
+        } else {
+            hasRoot = FFReadPlayerBonePosAndNode(p, off, NULL, FFBoneRoot, &rootWorld, &rootNodePtr);
+            if (hasRoot && rootNodePtr) FFReadTransformHierarchyRef(rootNodePtr, off, &rootTfAccess, &rootTfIdx);
+        }
+        if (tfCacheHot && poseSlot->headTfAccess && poseSlot->headTfIdx >= 0 &&
+            FFReadHierarchyIndexWorldPos(poseSlot->headTfAccess, poseSlot->headTfIdx, &headWorld)) {
+            hasHead = YES;
+            headNodePtr = poseSlot->headNodePtr;
+            headTfAccess = poseSlot->headTfAccess;
+            headTfIdx = poseSlot->headTfIdx;
+        } else {
+            hasHead = FFReadPlayerBonePosAndNode(p, off, NULL, FFBoneHead, &headWorld, &headNodePtr);
+            if (!hasHead && off->playerHeadTFOffset) {
+                uint64_t htf = FFProcReadU64(p + off->playerHeadTFOffset);
+                if (FFReadTransformWorldPos(htf, off, &headWorld)) {
+                    headNodePtr = htf;
+                    hasHead = YES;
+                }
+            }
+            if (hasHead && headNodePtr) FFReadTransformHierarchyRef(headNodePtr, off, &headTfAccess, &headTfIdx);
+        }
+        if (!hasRoot && !hasHead) {
+            hasRoot = FFReadComponentWorldPos(p, off, &rootWorld);
         }
         BOOL hasRealHead = hasHead;
         if (!hasRoot && !hasHead) {
@@ -4162,24 +4110,47 @@ BOOL FFSceneReadFrame(const FFTargetProcessInfo *procInfo,
         uint64_t dictNodes[FFBoneCount] = {0};
         FFVec3 posePos[FFBoneCount] = {{0}};
         uint64_t poseNodePtrs[FFBoneCount] = {0};
+        uint64_t poseTfAccess[FFBoneCount] = {0};
+        int32_t poseTfIdx[FFBoneCount];
+        for (NSUInteger b = 0; b < FFBoneCount; ++b) poseTfIdx[b] = -1;
         BOOL poseValid[FFBoneCount] = {NO};
         BOOL wantAimOrSilent = (useAimbot || useSilent);
         BOOL needDictBones = (enemyNearScreen && settings &&
                               (settings->showSkeleton || (wantAimOrSilent && (settings->aimBone > 0 || settings->randomBoneEnabled))));
         if (needDictBones) {
-            FFGetPlayerBoneDictNodes(p, procInfo->pid, off, dictNodes);
-            for (NSUInteger b = 0; b < FFBoneRoot; ++b) {
-                poseValid[b] = FFReadPlayerBonePosAndNode(p, off, dictNodes, (FFBoneSlot)b,
-                                                          &posePos[b], &poseNodePtrs[b]);
-            }
-            if (!poseValid[FFBoneHead] && hasRealHead) {
-                posePos[FFBoneHead] = headWorld;
-                poseValid[FFBoneHead] = YES;
-                if (off->playerHeadTFOffset) {
-                    poseNodePtrs[FFBoneHead] = FFProcReadU64(p + off->playerHeadTFOffset);
+            BOOL usedCachedRefs = NO;
+            if (tfCacheHot) {
+                int validCachedBones = 0;
+                for (NSUInteger b = 0; b < FFBoneRoot; ++b) {
+                    if (poseSlot->poseTfAccess[b] && poseSlot->poseTfIdx[b] >= 0 &&
+                        FFReadHierarchyIndexWorldPos(poseSlot->poseTfAccess[b], poseSlot->poseTfIdx[b], &posePos[b])) {
+                        poseValid[b] = YES;
+                        poseNodePtrs[b] = poseSlot->poseNodePtrs[b];
+                        poseTfAccess[b] = poseSlot->poseTfAccess[b];
+                        poseTfIdx[b] = poseSlot->poseTfIdx[b];
+                        validCachedBones++;
+                    }
                 }
+                if (validCachedBones >= 6) usedCachedRefs = YES;
             }
-            FFRecoverSkeletonFromHierarchy(off, poseNodePtrs, posePos, poseValid);
+            if (!usedCachedRefs) {
+                FFGetPlayerBoneDictNodes(p, procInfo->pid, off, dictNodes);
+                for (NSUInteger b = 0; b < FFBoneRoot; ++b) {
+                    poseValid[b] = FFReadPlayerBonePosAndNode(p, off, dictNodes, (FFBoneSlot)b,
+                                                              &posePos[b], &poseNodePtrs[b]);
+                    if (poseValid[b] && poseNodePtrs[b]) {
+                        FFReadTransformHierarchyRef(poseNodePtrs[b], off, &poseTfAccess[b], &poseTfIdx[b]);
+                    }
+                }
+                if (!poseValid[FFBoneHead] && hasRealHead) {
+                    posePos[FFBoneHead] = headWorld;
+                    poseValid[FFBoneHead] = YES;
+                    poseNodePtrs[FFBoneHead] = headNodePtr;
+                    poseTfAccess[FFBoneHead] = headTfAccess;
+                    poseTfIdx[FFBoneHead] = headTfIdx;
+                }
+                FFRecoverSkeletonFromHierarchy(off, poseNodePtrs, posePos, poseValid);
+            }
             if (poseSlot && poseSlot->expiresAt > frameNowSec) {
                 for (NSUInteger b = 0; b < FFBoneRoot; ++b) {
                     if (!poseValid[b] && poseSlot->poseValid[b]) {
@@ -4194,17 +4165,34 @@ BOOL FFSceneReadFrame(const FFTargetProcessInfo *procInfo,
         }
         if (poseSlot) {
             BOOL freshSlot = (poseSlot->playerPtr != p || poseSlot->expiresAt <= frameNowSec);
-            if (freshSlot) memset(poseSlot, 0, sizeof(*poseSlot));
+            if (freshSlot) {
+                memset(poseSlot, 0, sizeof(*poseSlot));
+                poseSlot->rootTfIdx = -1;
+                poseSlot->headTfIdx = -1;
+                for (NSUInteger b = 0; b < FFBoneCount; ++b) poseSlot->poseTfIdx[b] = -1;
+            }
             poseSlot->playerPtr = p;
             poseSlot->expiresAt = frameNowSec + 0.25;
+            if (!tfCacheHot || freshSlot) {
+                poseSlot->tfRefExpiresAt = frameNowSec + 1.50;
+            }
             poseSlot->headWorld = headWorld;
             poseSlot->rootWorld = rootWorld;
             poseSlot->hasRealHead = hasRealHead;
+            if (rootNodePtr) poseSlot->rootNodePtr = rootNodePtr;
+            if (headNodePtr) poseSlot->headNodePtr = headNodePtr;
+            if (rootTfAccess && rootTfIdx >= 0) { poseSlot->rootTfAccess = rootTfAccess; poseSlot->rootTfIdx = rootTfIdx; }
+            if (headTfAccess && headTfIdx >= 0) { poseSlot->headTfAccess = headTfAccess; poseSlot->headTfIdx = headTfIdx; }
             if (needDictBones) {
                 for (NSUInteger b = 0; b < FFBoneRoot; ++b) {
                     if (poseValid[b]) {
                         poseSlot->posePos[b] = posePos[b];
                         poseSlot->poseValid[b] = YES;
+                        if (poseNodePtrs[b]) poseSlot->poseNodePtrs[b] = poseNodePtrs[b];
+                        if (poseTfAccess[b] && poseTfIdx[b] >= 0) {
+                            poseSlot->poseTfAccess[b] = poseTfAccess[b];
+                            poseSlot->poseTfIdx[b] = poseTfIdx[b];
+                        }
                     } else if (!freshSlot) {
                         poseSlot->poseValid[b] = NO;
                     }
@@ -4267,18 +4255,12 @@ BOOL FFSceneReadFrame(const FFTargetProcessInfo *procInfo,
                 else if (aimBoneMode == 2) aimPos = chestAimPos;
             }
 
-            BOOL wallBlocked = FFIsTargetInWallMemory(p, aimPos, rayOrigin, nowSec, YES);
-            if (!wallBlocked) {
-                for (int w = 0; w < iceWallCount; ++w) {
-                    if (FFSegmentIntersectsOBB(rayOrigin, aimPos, &iceWalls[w])) {
-                        wallBlocked = YES;
-                        break;
-                    }
+            BOOL wallBlocked = NO;
+            for (int w = 0; w < iceWallCount; ++w) {
+                if (FFSegmentIntersectsOBB(rayOrigin, aimPos, &iceWalls[w])) {
+                    wallBlocked = YES;
+                    break;
                 }
-            }
-            if (!wallBlocked) {
-                wallBlocked = FFCrosshairHitBlocksSegment(p, rayOrigin, aimPos, &curPhysXHit, nowSec, YES) ||
-                              FFSegmentBlockedByWallPatches(rayOrigin, aimPos, nowSec);
             }
 
             CGPoint aimScreen = CGPointZero;
@@ -4318,7 +4300,15 @@ BOOL FFSceneReadFrame(const FFTargetProcessInfo *procInfo,
         item.rootWorld = rootWorld;
         item.headNodePtr = headNodePtr;
         item.rootNodePtr = rootNodePtr;
+        item.headTfAccess = headTfAccess;
+        item.rootTfAccess = rootTfAccess;
+        item.headTfIdx = headTfIdx;
+        item.rootTfIdx = rootTfIdx;
         item.hasRealHead = hasRealHead;
+        for (NSUInteger b = 0; b < FFBoneRoot; ++b) {
+            item.poseTfAccess[b] = poseTfAccess[b];
+            item.poseTfIdx[b] = poseTfIdx[b];
+        }
 
         if (settings && settings->showName) {
             if (nick.length > 0) {
@@ -4342,11 +4332,6 @@ BOOL FFSceneReadFrame(const FFTargetProcessInfo *procInfo,
                             break;
                         }
                     }
-                }
-                if (!occluded) {
-                    occluded = FFSegmentBlockedByWallPatches(rayOrigin, bpos, nowSec) ||
-                               FFCrosshairHitBlocksSegment(p, rayOrigin, bpos, &curPhysXHit, nowSec, NO) ||
-                               FFIsTargetInWallMemory(p, bpos, rayOrigin, nowSec, NO);
                 }
                 item.boneOccluded[b] = occluded;
             }
@@ -4378,7 +4363,7 @@ BOOL FFSceneReadFrame(const FFTargetProcessInfo *procInfo,
             sRbNextSwitchSec = 0.0;
         }
         BOOL firingActive = (isFiring || (nowSec <= gSilentHoldUntilSec &&
-                                        ((gSilentBT.active && gSilentBT.activePID == procInfo->pid) ||
+                                        (atomic_load(&gSilentBTActiveAtomic) ||
                                          (gSilentPatch.active && gSilentPatch.activePID == procInfo->pid))));
         BOOL rbEngaging = hasAimCandidate && firingActive && (useAimbot || useSilent);
         if (!rbEngaging) {
@@ -4410,13 +4395,12 @@ BOOL FFSceneReadFrame(const FFTargetProcessInfo *procInfo,
             if (effectiveBoneMode != 0) {
                 for (int fallbackTry = 0; fallbackTry < 2; ++fallbackTry) {
                     FFVec3 candPt = (effectiveBoneMode == 2) ? bestAimChestWorld : ((effectiveBoneMode == 1) ? bestAimNeckWorld : bestAimHeadWorld);
-                    BOOL blocked = FFIsTargetInWallMemory(bestAimPlayer, candPt, rayOrigin, nowSec, YES);
-                    for (int w = 0; !blocked && w < iceWallCount; ++w) {
-                        if (FFSegmentIntersectsOBB(rayOrigin, candPt, &iceWalls[w])) blocked = YES;
-                    }
-                    if (!blocked) {
-                        blocked = FFCrosshairHitBlocksSegment(bestAimPlayer, rayOrigin, candPt, &curPhysXHit, nowSec, NO) ||
-                                  FFSegmentBlockedByWallPatches(rayOrigin, candPt, nowSec);
+                    BOOL blocked = NO;
+                    for (int w = 0; w < iceWallCount; ++w) {
+                        if (FFSegmentIntersectsOBB(rayOrigin, candPt, &iceWalls[w])) {
+                            blocked = YES;
+                            break;
+                        }
                     }
                     BOOL inFov = NO;
                     if (!blocked) {
@@ -4494,8 +4478,9 @@ BOOL FFSceneReadFrame(const FFTargetProcessInfo *procInfo,
         FFClearSilentAimTarget(procInfo->pid, localPlayer, followCam, off);
     }
 
-    // 7. Re-read native camera WorldToCamera & top-12 enemy world transforms together right before 2D projection
+    // 7. Re-read native camera WorldToCamera + enemy root/head/skeleton transforms together right before 2D projection
     if (pendingCount > 0) {
+        FFTfBeginFrameCache();
         FFMat4 freshW2C = {0};
         if (FFProcMemRead(nativeCam + off->cameraWorldToCamOffset, &freshW2C, sizeof(freshW2C)) &&
             isfinite(freshW2C.m[0]) && isfinite(freshW2C.m[12]) && isfinite(freshW2C.m[13]) && isfinite(freshW2C.m[14])) {
@@ -4507,21 +4492,34 @@ BOOL FFSceneReadFrame(const FFTargetProcessInfo *procInfo,
             };
         }
         int refreshCap = (pendingCount < 12) ? pendingCount : 12;
+        BOOL wantSkelRefresh = (settings && settings->showSkeleton);
         for (int ri = 0; ri < refreshCap; ++ri) {
             FFPendingPlayer3D *it = &pending[ri];
-            if (it->rootNodePtr) {
-                FFVec3 fr = {0};
-                if (FFReadTransformWorldPos(it->rootNodePtr, off, &fr) && isfinite(fr.x)) {
-                    it->rootWorld = fr;
-                }
+            FFVec3 fr = {0}, fh = {0};
+            if (it->rootTfAccess && it->rootTfIdx >= 0 &&
+                FFReadHierarchyIndexWorldPos(it->rootTfAccess, it->rootTfIdx, &fr) && isfinite(fr.x)) {
+                it->rootWorld = fr;
+            } else if (it->rootNodePtr && FFReadTransformWorldPos(it->rootNodePtr, off, &fr) && isfinite(fr.x)) {
+                it->rootWorld = fr;
             }
-            if (it->hasRealHead && it->headNodePtr) {
-                FFVec3 fh = {0};
-                if (FFReadTransformWorldPos(it->headNodePtr, off, &fh) && isfinite(fh.x)) {
+            if (it->hasRealHead) {
+                if (it->headTfAccess && it->headTfIdx >= 0 &&
+                    FFReadHierarchyIndexWorldPos(it->headTfAccess, it->headTfIdx, &fh) && isfinite(fh.x)) {
+                    it->headWorld = fh;
+                } else if (it->headNodePtr && FFReadTransformWorldPos(it->headNodePtr, off, &fh) && isfinite(fh.x)) {
                     it->headWorld = fh;
                 }
-            } else if (it->rootNodePtr && !it->hasRealHead) {
+            } else if (it->rootNodePtr) {
                 it->headWorld = (FFVec3){it->rootWorld.x, it->rootWorld.y + 1.65f, it->rootWorld.z};
+            }
+            if (wantSkelRefresh) {
+                for (NSUInteger b = 0; b < FFBoneRoot; ++b) {
+                    if (!it->boneValid[b] || !it->poseTfAccess[b] || it->poseTfIdx[b] < 0) continue;
+                    FFVec3 fb = {0};
+                    if (FFReadHierarchyIndexWorldPos(it->poseTfAccess[b], it->poseTfIdx[b], &fb) && isfinite(fb.x)) {
+                        it->bonesWorld[b] = fb;
+                    }
+                }
             }
         }
     }

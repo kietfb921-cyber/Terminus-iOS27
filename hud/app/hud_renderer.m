@@ -161,13 +161,13 @@ void HUDBuildVectorFrame(const FFSceneSnapshot *scene,
         if (!hasBox) continue;
 
         BOOL boxInView = CGRectIntersectsRect(box, boxCullRect);
+        if (!boxInView) continue;
+
         BOOL hasTracer = NO;
         CGPoint tp0 = CGPointZero, tp1 = CGPointZero;
-        if (settings->showLine) {
+        if (settings->showLine && CGRectIntersectsRect(box, screenRect)) {
             CGPoint targetTop = CGPointMake(CGRectGetMidX(box), CGRectGetMinY(box));
-            BOOL targetSane = HUDIsPointPlausible(targetTop) &&
-                (boxInView || (fabs(targetTop.x) <= logicalW * 2.5 && fabs(targetTop.y) <= logicalH * 2.5));
-            if (targetSane) {
+            if (HUDIsPointPlausible(targetTop)) {
                 tp0 = topCenter;
                 tp1 = targetTop;
                 if (HUDClipSegmentToRect(&tp0, &tp1, screenRect)) {
@@ -178,7 +178,6 @@ void HUDBuildVectorFrame(const FFSceneSnapshot *scene,
                 }
             }
         }
-        if (!boxInView && !hasTracer) continue;
 
         HUDCandEnemy c;
         c.sceneIdx = i;

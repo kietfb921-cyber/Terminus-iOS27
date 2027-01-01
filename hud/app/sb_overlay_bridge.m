@@ -1511,53 +1511,50 @@ static void _SBOverlayPushVectorLocked(const HUDVectorFrame *f) {
         return;
     }
 
+    SBVectorArenaLayout next = gVecShadow;
     BOOL changed = NO;
-    uint8_t rootHide = 0;
-    changed |= SBWriteDelta(offsetof(SBVectorArenaLayout, espRootHidden), &rootHide, &gVecShadow.espRootHidden, 1);
 
-    CGRect canvasB = CGRectMake(0.0, 0.0, f->logicalSize.width, f->logicalSize.height);
-    changed |= SBWriteDelta(offsetof(SBVectorArenaLayout, canvasBounds), &canvasB, &gVecShadow.canvasBounds, sizeof(canvasB));
-
-    CGAffineTransform canvasTx = CGAffineTransformIdentity;
+    next.espRootHidden = 0;
+    next.canvasBounds = CGRectMake(0.0, 0.0, f->logicalSize.width, f->logicalSize.height);
     if (f->uiOrientation == 3) {
-        canvasTx = (CGAffineTransform){0.0, 1.0, -1.0, 0.0, 0.0, 0.0};
+        next.canvasTx = (CGAffineTransform){0.0, 1.0, -1.0, 0.0, 0.0, 0.0};
     } else if (f->uiOrientation == 4) {
-        canvasTx = (CGAffineTransform){0.0, -1.0, 1.0, 0.0, 0.0, 0.0};
+        next.canvasTx = (CGAffineTransform){0.0, -1.0, 1.0, 0.0, 0.0, 0.0};
+    } else {
+        next.canvasTx = CGAffineTransformIdentity;
     }
-    changed |= SBWriteDelta(offsetof(SBVectorArenaLayout, canvasTx), &canvasTx, &gVecShadow.canvasTx, sizeof(canvasTx));
 
-    // Groups
-    uint8_t bH = f->showBoxesGroup   ? 0 : 1;
-    uint8_t hH = f->showHPGroup      ? 0 : 1;
-    uint8_t nH = f->showNamesGroup   ? 0 : 1;
-    uint8_t dH = f->showDistsGroup   ? 0 : 1;
-    uint8_t tH = f->showTracersGroup ? 0 : 1;
-    uint8_t sH = f->showSkelGroup    ? 0 : 1;
-    changed |= SBWriteDelta(offsetof(SBVectorArenaLayout, boxesGroupHidden),   &bH, &gVecShadow.boxesGroupHidden, 1);
-    changed |= SBWriteDelta(offsetof(SBVectorArenaLayout, hpGroupHidden),      &hH, &gVecShadow.hpGroupHidden, 1);
-    changed |= SBWriteDelta(offsetof(SBVectorArenaLayout, namesGroupHidden),   &nH, &gVecShadow.namesGroupHidden, 1);
-    changed |= SBWriteDelta(offsetof(SBVectorArenaLayout, distsGroupHidden),   &dH, &gVecShadow.distsGroupHidden, 1);
-    changed |= SBWriteDelta(offsetof(SBVectorArenaLayout, tracersGroupHidden), &tH, &gVecShadow.tracersGroupHidden, 1);
-    changed |= SBWriteDelta(offsetof(SBVectorArenaLayout, skelGroupHidden),    &sH, &gVecShadow.skelGroupHidden, 1);
+    int scnt = (f->showSkelGroup && f->skelSegCount > 0)
+        ? ((f->skelSegCount < HUD_MAX_SKEL_SEGS) ? f->skelSegCount : HUD_MAX_SKEL_SEGS)
+        : 0;
+    next.fovHidden          = f->showFov ? 0 : 1;
+    next.headerHidden       = f->showHeader ? 0 : 1;
+    next.boxesGroupHidden   = f->showBoxesGroup   ? 0 : 1;
+    next.hpGroupHidden      = f->showHPGroup      ? 0 : 1;
+    next.namesGroupHidden   = f->showNamesGroup   ? 0 : 1;
+    next.distsGroupHidden   = f->showDistsGroup   ? 0 : 1;
+    next.tracersGroupHidden = f->showTracersGroup ? 0 : 1;
+    next.skelGroupHidden    = (f->showSkelGroup && scnt > 0) ? 0 : 1;
 
-    // FOV Circle
-    uint8_t fovHide = f->showFov ? 0 : 1;
-    changed |= SBWriteDelta(offsetof(SBVectorArenaLayout, fovHidden), &fovHide, &gVecShadow.fovHidden, 1);
+    // App-owned contiguous header block [canvasBounds .. skelGroupHidden] (1 KRW write instead of 10)
+    size_t hdrOff = offsetof(SBVectorArenaLayout, canvasBounds);
+    size_t hdrEnd = offsetof(SBVectorArenaLayout, skelGroupHidden) + sizeof(next.skelGroupHidden);
+    changed |= SBWriteDelta(hdrOff, (const uint8_t *)&next + hdrOff, (uint8_t *)&gVecShadow + hdrOff, hdrEnd - hdrOff);
+
+    // FOV Circle contiguous block [fovOuterFrame .. fovBorderCGCol] (1 KRW write instead of 5)
     if (f->showFov) {
         double fovR = (double)f->fovRadius;
-        double fovOuterR = fovR + 0.55;
-        CGRect fovOuterF = CGRectInset(f->fovFrame, -0.55, -0.55);
-        uint64_t fovCol = f->fovLocked ? gSB.cgColRedBright : gSB.cgColWhite;
-        changed |= SBWriteDelta(offsetof(SBVectorArenaLayout, fovOuterFrame), &fovOuterF, &gVecShadow.fovOuterFrame, sizeof(fovOuterF));
-        changed |= SBWriteDelta(offsetof(SBVectorArenaLayout, fovOuterCornerRadius), &fovOuterR, &gVecShadow.fovOuterCornerRadius, 8);
-        changed |= SBWriteDelta(offsetof(SBVectorArenaLayout, fovFrame), &f->fovFrame, &gVecShadow.fovFrame, sizeof(f->fovFrame));
-        changed |= SBWriteDelta(offsetof(SBVectorArenaLayout, fovCornerRadius), &fovR, &gVecShadow.fovCornerRadius, 8);
-        changed |= SBWriteDelta(offsetof(SBVectorArenaLayout, fovBorderCGCol), &fovCol, &gVecShadow.fovBorderCGCol, 8);
+        next.fovOuterFrame = CGRectInset(f->fovFrame, -0.55, -0.55);
+        next.fovOuterCornerRadius = fovR + 0.55;
+        next.fovFrame = f->fovFrame;
+        next.fovCornerRadius = fovR;
+        next.fovBorderCGCol = f->fovLocked ? gSB.cgColRedBright : gSB.cgColWhite;
+        size_t fovOff = offsetof(SBVectorArenaLayout, fovOuterFrame);
+        size_t fovEnd = offsetof(SBVectorArenaLayout, fovBorderCGCol) + sizeof(next.fovBorderCGCol);
+        changed |= SBWriteDelta(fovOff, (const uint8_t *)&next + fovOff, (uint8_t *)&gVecShadow + fovOff, fovEnd - fovOff);
     }
 
     // Header "Enemies: N"
-    uint8_t hdrHide = f->showHeader ? 0 : 1;
-    changed |= SBWriteDelta(offsetof(SBVectorArenaLayout, headerHidden), &hdrHide, &gVecShadow.headerHidden, 1);
     if (f->showHeader) {
         changed |= SBWriteDelta(offsetof(SBVectorArenaLayout, headerPos), &f->headerPos, &gVecShadow.headerPos, sizeof(f->headerPos));
         char hdrBuf[32] = {0};
@@ -1572,8 +1569,10 @@ static void _SBOverlayPushVectorLocked(const HUDVectorFrame *f) {
         }
     }
 
-    // Enemy slots 0..HUD_MAX_ESP_ENEMIES-1
+    // Enemy slots 0..HUD_MAX_ESP_ENEMIES-1 (1 contiguous KRW write per active slot for geometry+visibility)
     int cnt = (f->enemyCount < HUD_MAX_ESP_ENEMIES) ? f->enemyCount : HUD_MAX_ESP_ENEMIES;
+    size_t eGeoStart = offsetof(__typeof__(next.enemies[0]), boxHidden);
+    size_t eGeoSize = offsetof(__typeof__(next.enemies[0]), tracerTx) + sizeof(next.enemies[0].tracerTx) - eGeoStart;
     for (int i = 0; i < HUD_MAX_ESP_ENEMIES; ++i) {
         uint64_t es = offsetof(SBVectorArenaLayout, enemies) + (uint64_t)i * sizeof(gVecShadow.enemies[0]);
         if (i >= cnt) {
@@ -1585,23 +1584,22 @@ static void _SBOverlayPushVectorLocked(const HUDVectorFrame *f) {
         uint64_t skip = 0ULL;
         changed |= SBWriteDelta(es + offsetof(__typeof__(gVecShadow.enemies[0]), skipSlotIdx), &skip, &gVecShadow.enemies[i].skipSlotIdx, 8);
 
-        uint8_t boxH = e->showBox ? 0 : 1;
-        changed |= SBWriteDelta(es + offsetof(__typeof__(gVecShadow.enemies[0]), boxHidden), &boxH, &gVecShadow.enemies[i].boxHidden, 1);
+        next.enemies[i].boxHidden = e->showBox ? 0 : 1;
         if (e->showBox) {
-            changed |= SBWriteDelta(es + offsetof(__typeof__(gVecShadow.enemies[0]), boxOuterFrame), &e->boxOuterFrame, &gVecShadow.enemies[i].boxOuterFrame, sizeof(CGRect));
-            changed |= SBWriteDelta(es + offsetof(__typeof__(gVecShadow.enemies[0]), boxInnerFrame), &e->boxInnerFrame, &gVecShadow.enemies[i].boxInnerFrame, sizeof(CGRect));
+            next.enemies[i].boxOuterFrame = e->boxOuterFrame;
+            next.enemies[i].boxInnerFrame = e->boxInnerFrame;
 
             if (f->showHPGroup) {
                 uint64_t hpCol = gSB.cgColHpGreen;
                 if (e->hpBand == 1) hpCol = gSB.cgColHpOrange;
                 else if (e->hpBand == 2) hpCol = gSB.cgColHpYellow;
                 else if (e->hpBand == 3) hpCol = gSB.cgColHpRed;
-                changed |= SBWriteDelta(es + offsetof(__typeof__(gVecShadow.enemies[0]), hpTrackFrame), &e->hpTrackFrame, &gVecShadow.enemies[i].hpTrackFrame, sizeof(CGRect));
-                changed |= SBWriteDelta(es + offsetof(__typeof__(gVecShadow.enemies[0]), hpFillFrame),  &e->hpFillFrame,  &gVecShadow.enemies[i].hpFillFrame,  sizeof(CGRect));
-                changed |= SBWriteDelta(es + offsetof(__typeof__(gVecShadow.enemies[0]), hpFillCGCol),  &hpCol, &gVecShadow.enemies[i].hpFillCGCol, 8);
+                next.enemies[i].hpTrackFrame = e->hpTrackFrame;
+                next.enemies[i].hpFillFrame = e->hpFillFrame;
+                next.enemies[i].hpFillCGCol = hpCol;
             }
             if (f->showNamesGroup) {
-                changed |= SBWriteDelta(es + offsetof(__typeof__(gVecShadow.enemies[0]), namePos), &e->namePos, &gVecShadow.enemies[i].namePos, sizeof(CGPoint));
+                next.enemies[i].namePos = e->namePos;
                 char nBuf[32] = {0};
                 strlcpy(nBuf, e->name, sizeof(nBuf));
                 if (!SBEqBytes(nBuf, gVecShadow.enemies[i].nameCStr, sizeof(nBuf))) {
@@ -1614,7 +1612,7 @@ static void _SBOverlayPushVectorLocked(const HUDVectorFrame *f) {
                 }
             }
             if (f->showDistsGroup) {
-                changed |= SBWriteDelta(es + offsetof(__typeof__(gVecShadow.enemies[0]), distPos), &e->distPos, &gVecShadow.enemies[i].distPos, sizeof(CGPoint));
+                next.enemies[i].distPos = e->distPos;
                 char dBuf[16] = {0};
                 strlcpy(dBuf, e->distStr, sizeof(dBuf));
                 if (!SBEqBytes(dBuf, gVecShadow.enemies[i].distCStr, sizeof(dBuf))) {
@@ -1628,43 +1626,47 @@ static void _SBOverlayPushVectorLocked(const HUDVectorFrame *f) {
             }
         }
 
-        uint8_t trH = e->showTracer ? 0 : 1;
-        changed |= SBWriteDelta(es + offsetof(__typeof__(gVecShadow.enemies[0]), tracerHidden), &trH, &gVecShadow.enemies[i].tracerHidden, 1);
+        next.enemies[i].tracerHidden = e->showTracer ? 0 : 1;
         if (e->showTracer) {
-            CGRect tb = CGRectMake(0.0, 0.0, e->tracerLen, 2.3);
-            CGAffineTransform ttx = {e->tracerCos, e->tracerSin, -e->tracerSin, e->tracerCos, e->tracerMid.x, e->tracerMid.y};
-            changed |= SBWriteDelta(es + offsetof(__typeof__(gVecShadow.enemies[0]), tracerBounds), &tb, &gVecShadow.enemies[i].tracerBounds, sizeof(CGRect));
-            changed |= SBWriteDelta(es + offsetof(__typeof__(gVecShadow.enemies[0]), tracerTx), &ttx, &gVecShadow.enemies[i].tracerTx, sizeof(CGAffineTransform));
+            next.enemies[i].tracerBounds = CGRectMake(0.0, 0.0, e->tracerLen, 2.3);
+            next.enemies[i].tracerTx = (CGAffineTransform){e->tracerCos, e->tracerSin, -e->tracerSin, e->tracerCos, e->tracerMid.x, e->tracerMid.y};
         }
+        changed |= SBWriteDelta(es + eGeoStart,
+                                (const uint8_t *)&next.enemies[i] + eGeoStart,
+                                (uint8_t *)&gVecShadow.enemies[i] + eGeoStart,
+                                eGeoSize);
     }
 
-    // Skeleton segments 0..HUD_MAX_SKEL_SEGS-1 (skip all 240 invocations when group hidden / 0 segs)
-    int scnt = (f->showSkelGroup && f->skelSegCount > 0)
-        ? ((f->skelSegCount < HUD_MAX_SKEL_SEGS) ? f->skelSegCount : HUD_MAX_SKEL_SEGS)
-        : 0;
+    // Skeleton segments 0..HUD_MAX_SKEL_SEGS-1 (contiguous chunk flags + 1 bulk delta write for changed range)
     uint64_t skGrpSkip = (scnt > 0) ? 0ULL : 1ULL;
     changed |= SBWriteDelta(offsetof(SBVectorArenaLayout, skelGroupSkipIdx), &skGrpSkip, &gVecShadow.skelGroupSkipIdx, 8);
     for (int c = 0; c < 5; ++c) {
-        uint64_t chSkip = (c * 12 < scnt) ? 0ULL : 1ULL;
-        changed |= SBWriteDelta(offsetof(SBVectorArenaLayout, skelChunkSkipIdx[c]), &chSkip, &gVecShadow.skelChunkSkipIdx[c], 8);
+        next.skelChunkSkipIdx[c] = (c * 12 < scnt) ? 0ULL : 1ULL;
     }
+    changed |= SBWriteDelta(offsetof(SBVectorArenaLayout, skelChunkSkipIdx),
+                            next.skelChunkSkipIdx, gVecShadow.skelChunkSkipIdx,
+                            sizeof(next.skelChunkSkipIdx));
     if (scnt > 0) {
+        int firstDiff = -1, lastDiff = -1;
         for (int k = 0; k < HUD_MAX_SKEL_SEGS; ++k) {
-            uint64_t ss = offsetof(SBVectorArenaLayout, skel) + (uint64_t)k * sizeof(gVecShadow.skel[0]);
             if (k >= scnt) {
-                uint8_t h = 1;
-                changed |= SBWriteDelta(ss + offsetof(__typeof__(gVecShadow.skel[0]), hidden), &h, &gVecShadow.skel[k].hidden, 1);
-                continue;
+                next.skel[k].hidden = 1;
+            } else {
+                const HUDVectorSkelSeg *s = &f->skelSegs[k];
+                next.skel[k].hidden = 0;
+                next.skel[k].bgCGCol = s->occluded ? gSB.cgColRedBright : gSB.cgColWhite;
+                next.skel[k].bounds = CGRectMake(0.0, 0.0, s->len, 2.4);
+                next.skel[k].tx = (CGAffineTransform){s->cosA, s->sinA, -s->sinA, s->cosA, s->mid.x, s->mid.y};
             }
-            const HUDVectorSkelSeg *s = &f->skelSegs[k];
-            uint8_t h = 0;
-            uint64_t col = s->occluded ? gSB.cgColRedBright : gSB.cgColWhite;
-            CGRect sb = CGRectMake(0.0, 0.0, s->len, 2.4);
-            CGAffineTransform stx = {s->cosA, s->sinA, -s->sinA, s->cosA, s->mid.x, s->mid.y};
-            changed |= SBWriteDelta(ss + offsetof(__typeof__(gVecShadow.skel[0]), bounds), &sb, &gVecShadow.skel[k].bounds, sizeof(CGRect));
-            changed |= SBWriteDelta(ss + offsetof(__typeof__(gVecShadow.skel[0]), tx), &stx, &gVecShadow.skel[k].tx, sizeof(CGAffineTransform));
-            changed |= SBWriteDelta(ss + offsetof(__typeof__(gVecShadow.skel[0]), bgCGCol), &col, &gVecShadow.skel[k].bgCGCol, 8);
-            changed |= SBWriteDelta(ss + offsetof(__typeof__(gVecShadow.skel[0]), hidden), &h, &gVecShadow.skel[k].hidden, 1);
+            if (!SBEqBytes(&next.skel[k], &gVecShadow.skel[k], sizeof(next.skel[0]))) {
+                if (firstDiff < 0) firstDiff = k;
+                lastDiff = k;
+            }
+        }
+        if (firstDiff >= 0) {
+            size_t skOff = offsetof(SBVectorArenaLayout, skel) + (size_t)firstDiff * sizeof(next.skel[0]);
+            size_t skSz = (size_t)(lastDiff - firstDiff + 1) * sizeof(next.skel[0]);
+            changed |= SBWriteDelta(skOff, &next.skel[firstDiff], &gVecShadow.skel[firstDiff], skSz);
         }
     }
 
