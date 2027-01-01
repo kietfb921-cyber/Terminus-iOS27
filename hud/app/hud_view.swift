@@ -227,6 +227,7 @@ final class AstraHUDModel: ObservableObject {
         if enabled && silentAimEnabled {
             silentAimEnabled = false
         }
+        pushConfigLive()
     }
 
     func setSilentAimEnabled(_ enabled: Bool) {
@@ -234,6 +235,22 @@ final class AstraHUDModel: ObservableObject {
         if enabled && aimEnabled {
             aimEnabled = false
         }
+        pushConfigLive()
+    }
+
+    func setAimMode(_ mode: Int) {
+        switch mode {
+        case 1:
+            aimEnabled = true
+            silentAimEnabled = false
+        case 2:
+            aimEnabled = false
+            silentAimEnabled = true
+        default:
+            aimEnabled = false
+            silentAimEnabled = false
+        }
+        pushConfigLive()
     }
 
     func pushConfigLive() {
@@ -868,25 +885,31 @@ struct AstraSettingsSheet: View {
         .background(cardBg)
     }
 
-    private var aimEnabledBinding: Binding<Bool> {
+    private var aimModeBinding: Binding<Int> {
         Binding(
-            get: { model.aimEnabled },
-            set: { model.setAimEnabled($0) }
-        )
-    }
-
-    private var silentAimEnabledBinding: Binding<Bool> {
-        Binding(
-            get: { model.silentAimEnabled },
-            set: { model.setSilentAimEnabled($0) }
+            get: {
+                if model.aimEnabled { return 1 }
+                if model.silentAimEnabled { return 2 }
+                return 0
+            },
+            set: { model.setAimMode($0) }
         )
     }
 
     private var aimbotSection: some View {
         VStack(alignment: .leading, spacing: 12) {
             sectionTitle("AIMBOT & VŨ KHÍ (RAM AN TOÀN)", icon: "scope", color: Color(red: 1.0, green: 0.35, blue: 0.42))
-            toggleRow("Bật Aimbot", isOn: aimEnabledBinding)
-            toggleRow("Bật Silent Aim (Đạn Đuổi)", isOn: silentAimEnabledBinding)
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Chế Độ Hỗ Trợ Ngắm")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundColor(.white.opacity(0.65))
+                Picker("Chế Độ Ngắm", selection: aimModeBinding) {
+                    Text("Tắt").tag(0)
+                    Text("Aimbot").tag(1)
+                    Text("Silent Aim").tag(2)
+                }
+                .pickerStyle(.segmented)
+            }
             toggleRow("Tốc Độ Bắn (Speed Fire X2)", isOn: $model.speedFireEnabled)
             toggleRow("Không Giật (No Recoil)", isOn: $model.noRecoilEnabled)
             toggleRow("Đạn Thẳng (No Spread)", isOn: $model.noSpreadEnabled)

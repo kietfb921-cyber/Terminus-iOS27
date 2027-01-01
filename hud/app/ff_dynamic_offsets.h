@@ -145,6 +145,7 @@ typedef struct {
     uint32_t gblbElapsedOffset;                 // +0x34 (float elapsed)
     uint32_t playerUserControlHandlerOffset;    // +0x548 (UserControlHandler)
     uint32_t playerActiveUISightingWeaponOffset;// +0x678 (ActiveUISightingWeapon)
+    uint32_t playerActiveWeaponOffset;          // +0x1970 (CEMHJOIHAHH ActiveWeapon on Player)
     uint32_t playerItemMgrOffset;               // +0x7c0 (item container)
     uint32_t uchRawDataCacheOffset;             // +0x28 (float[] m_RawDataCache)
     uint32_t uchCachedButtonsOffset;            // +0xd0 (VirtualButton[] m_CachedButtons)
@@ -302,9 +303,13 @@ typedef struct {
     float    gameVarTakeDmgFireIntervalCheck;   // GameVarDef::TakeDamageStartFireIntervalCheck
     uint64_t gameVarDefTiRVA;
 
-    // Vtable-redirect No Spread (LLKBKJNHFAO::IAAJBIOHJBG +0xfa8 & MMEKAHLMNPB +0x1e8/+0x278)
+    // Vtable-redirect No Spread (LLKBKJNHFAO::IAAJBIOHJBG +0xfa8, KGLCPMPEILO, LOEJLCIIFJO & MMEKAHLMNPB +0x1e8/+0x278)
     uint32_t weaponScatterVtableOffset;         // +0xfa8 (slot 231 = 0x138 + 231*16)
     uint64_t weaponOrigScatterFn;               // LLKBKJNHFAO::IAAJBIOHJBG VA
+    uint32_t weaponScatterKglVtableOffset;      // LLKBKJNHFAO::KGLCPMPEILO(0) vtable slot
+    uint64_t weaponOrigScatterKglFn;            // LLKBKJNHFAO::KGLCPMPEILO(0) VA
+    uint32_t weaponScatterLoejVtableOffset;     // LLKBKJNHFAO::LOEJLCIIFJO(0) vtable slot
+    uint64_t weaponOrigScatterLoejFn;           // LLKBKJNHFAO::LOEJLCIIFJO(0) VA
     uint64_t zeroFloatGadgetFn;                 // signed __TEXT `movi d0, #0 / fmov s0, wzr; ret` leaf gadget
     uint32_t mmekScatterVtableOff1;             // +0x1e8 on MMEKAHLMNPB (ray scatter dir modifier in EPKKNLCIBGO)
     uint32_t mmekScatterVtableOff2;             // +0x278 on MMEKAHLMNPB (shotgun scatter modifier in AILMANIELEA)

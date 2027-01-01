@@ -99,4 +99,8 @@ uint16_t FFProcReadU16(uint64_t userVA);
 /// Reads an IL2CPP System.String (length at +0x10, UTF-16 chars at +0x14) from target process.
 NSString * _Nullable FFProcReadIL2CPPString(uint64_t strObjVA, NSUInteger maxChars);
 
+/// Reads a NUL-terminated C string from target memory (1-byte aligned, TBI-stripped, stops at '\0' without faulting trailing pages).
+BOOL FFProcReadCStringForTarget(const FFTargetProcessInfo *target, uint64_t userVA, char *outBuf, size_t maxBytes);
+BOOL FFProcReadCString(uint64_t userVA, char *outBuf, size_t maxBytes);
+
 NS_ASSUME_NONNULL_END

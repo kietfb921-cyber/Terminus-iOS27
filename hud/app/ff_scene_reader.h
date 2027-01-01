@@ -71,6 +71,7 @@ typedef struct {
     int32_t rawPlayerCount;
     BOOL aimLocked;
     BOOL silentAimLocked;
+    BOOL localFiring;
     FFVec3 cameraPos;
     float currentFOV;
     FFPlayerSnapshot players[FF_MAX_PLAYERS];

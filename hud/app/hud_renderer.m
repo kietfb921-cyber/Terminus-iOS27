@@ -73,6 +73,38 @@ static CGRect HUDTransformLogicalRectToPortrait(const HUDRenderTargetBuffer *buf
     return CGRectIntersection(p, bounds);
 }
 
+static BOOL HUDClipSegmentToRect(CGPoint *ioA, CGPoint *ioB, CGRect rect) {
+    if (!ioA || !ioB) return NO;
+    double x0 = ioA->x, y0 = ioA->y;
+    double x1 = ioB->x, y1 = ioB->y;
+    if (!isfinite(x0) || !isfinite(y0) || !isfinite(x1) || !isfinite(y1)) return NO;
+    double xmin = CGRectGetMinX(rect), xmax = CGRectGetMaxX(rect);
+    double ymin = CGRectGetMinY(rect), ymax = CGRectGetMaxY(rect);
+    double dx = x1 - x0, dy = y1 - y0;
+    double t0 = 0.0, t1 = 1.0;
+    const double p[4] = {-dx, dx, -dy, dy};
+    const double q[4] = {x0 - xmin, xmax - x0, y0 - ymin, ymax - y0};
+    for (int i = 0; i < 4; ++i) {
+        if (fabs(p[i]) < 1e-9) {
+            if (q[i] < 0.0) return NO;
+        } else {
+            double r = q[i] / p[i];
+            if (p[i] < 0.0) {
+                if (r > t1) return NO;
+                if (r > t0) t0 = r;
+            } else {
+                if (r < t0) return NO;
+                if (r < t1) t1 = r;
+            }
+        }
+    }
+    ioA->x = x0 + t0 * dx;
+    ioA->y = y0 + t0 * dy;
+    ioB->x = x0 + t1 * dx;
+    ioB->y = y0 + t1 * dy;
+    return YES;
+}
+
 static void HUDExpandDirtyPortraitRect(HUDRenderTargetBuffer *buf,
                                        NSInteger uiOrientation,
                                        CGRect logicalRect,
@@ -129,9 +161,9 @@ static void HUDDrawOutlinedText(CGContextRef ctx,
 
         CGContextSaveGState(ctx);
         CGContextSetTextMatrix(ctx, CGAffineTransformMakeScale(1.0, -1.0));
-        const CGFloat ox[6] = {-0.85, 0.85, 0.0, 0.0, -0.65, 0.65};
-        const CGFloat oy[6] = {0.0, 0.0, -0.85, 0.85, 0.95, 0.95};
-        for (int k = 0; k < 6; ++k) {
+        const CGFloat ox[4] = {-0.85, 0.85, 0.0, 0.0};
+        const CGFloat oy[4] = {0.0, 0.0, -0.85, 0.85};
+        for (int k = 0; k < 4; ++k) {
             CGContextSetTextPosition(ctx, textX + ox[k], baselineY + oy[k]);
             CTLineDraw(shLine, ctx);
         }
@@ -328,6 +360,8 @@ void HUDRendererRenderScene(HUDRenderTargetBuffer *buf,
     }
 
     CGPoint topCenter = CGPointMake(logicalW * 0.5, 0.0);
+    CGRect screenRect = CGRectMake(0.0, 0.0, logicalW, logicalH);
+    CGRect boxCullRect = CGRectInset(screenRect, -32.0, -32.0);
     BOOL drewAny = NO;
 
     // Centered Aim FOV Circle (only rendered in-match when Aimbot or Silent Aim is enabled)
@@ -338,7 +372,7 @@ void HUDRendererRenderScene(HUDRenderTargetBuffer *buf,
         CGContextSetLineWidth(ctx, 2.0);
         CGContextStrokeEllipseInRect(ctx, fovRect);
 
-        if (scene->aimLocked) {
+        if (scene->aimLocked || scene->silentAimLocked) {
             CGContextSetRGBStrokeColor(ctx, 1.0, 0.24, 0.30, 1.0);
         } else {
             CGContextSetRGBStrokeColor(ctx, 1.0, 1.0, 1.0, 1.0);
@@ -417,25 +451,36 @@ void HUDRendererRenderScene(HUDRenderTargetBuffer *buf,
         }
         if (!hasBox) continue;
 
-        drewAny = YES;
-        HUDExpandDirtyPortraitRect(buf, uiOrientation, box, 4.0);
+        BOOL boxInView = CGRectIntersectsRect(box, boxCullRect);
 
-        // 1. Top-Center crisp white tracer line (batched)
+        // 1. Top-Center crisp white tracer line (batched & strictly clipped to screen bounds)
         if (settings->showLine) {
             CGPoint targetTop = CGPointMake(CGRectGetMidX(box), CGRectGetMinY(box));
-            if (HUDIsPointPlausible(targetTop)) {
-                CGPathMoveToPoint(tracerShadowPath, NULL, topCenter.x, topCenter.y);
-                CGPathAddLineToPoint(tracerShadowPath, NULL, targetTop.x, targetTop.y);
-                CGPathMoveToPoint(tracerWhitePath, NULL, topCenter.x, topCenter.y);
-                CGPathAddLineToPoint(tracerWhitePath, NULL, targetTop.x, targetTop.y);
-                HUDExpandDirtyPortraitRect(buf, uiOrientation,
-                                           CGRectMake(fmin(topCenter.x, targetTop.x),
-                                                      fmin(topCenter.y, targetTop.y),
-                                                      fabs(targetTop.x - topCenter.x),
-                                                      fabs(targetTop.y - topCenter.y)),
-                                           2.5);
+            BOOL targetSane = HUDIsPointPlausible(targetTop) &&
+                (boxInView || (fabs(targetTop.x) <= logicalW * 2.5 && fabs(targetTop.y) <= logicalH * 2.5));
+            if (targetSane) {
+                CGPoint p0 = topCenter;
+                CGPoint p1 = targetTop;
+                if (HUDClipSegmentToRect(&p0, &p1, screenRect)) {
+                    CGPathMoveToPoint(tracerShadowPath, NULL, p0.x, p0.y);
+                    CGPathAddLineToPoint(tracerShadowPath, NULL, p1.x, p1.y);
+                    CGPathMoveToPoint(tracerWhitePath, NULL, p0.x, p0.y);
+                    CGPathAddLineToPoint(tracerWhitePath, NULL, p1.x, p1.y);
+                    HUDExpandDirtyPortraitRect(buf, uiOrientation,
+                                               CGRectMake(fmin(p0.x, p1.x),
+                                                          fmin(p0.y, p1.y),
+                                                          fabs(p1.x - p0.x),
+                                                          fabs(p1.y - p0.y)),
+                                               2.5);
+                    drewAny = YES;
+                }
             }
         }
+
+        if (!boxInView) continue;
+
+        drewAny = YES;
+        HUDExpandDirtyPortraitRect(buf, uiOrientation, box, 4.0);
 
         // 2. Collect 2D Bounding Box for batched CGContextStrokeRects
         if (settings->showBox && boxCount < FF_MAX_PLAYERS) {

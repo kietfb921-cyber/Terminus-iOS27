@@ -11,6 +11,7 @@
 #import <string.h>
 #import <strings.h>
 #import <sys/mman.h>
+#import <time.h>
 #import <unistd.h>
 
 extern const void *_dyld_get_shared_cache_range(size_t *length);
@@ -34,9 +35,17 @@ typedef struct {
 typedef struct {
     uint64_t userPage;
     uint64_t kernelPage;
+    uint64_t writeCheckedMs;
     pid_t pid;
     uint32_t gen;
+    uint8_t writable; // 0 = unknown, 1 = verified RW, 2 = non-writable (RO/CoW)
 } FFTLBEntry;
+
+static uint64_t FFNowMonotonicMs(void) {
+    struct timespec ts = {0, 0};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+}
 
 static struct {
     BOOL initialized;
@@ -249,6 +258,53 @@ static BOOL FFWalkPmapPTE(uint64_t rootVA, uint64_t userVA, uint64_t *outPTE) {
     return NO;
 }
 
+static BOOL FFWalkPmapFull(uint64_t rootVA,
+                           uint64_t userVA,
+                           uint64_t *outKernelVA,
+                           uint64_t *outPTE) {
+    if (!rootVA || !userVA) return NO;
+    if ((userVA & (UINT64_C(1) << 55)) != 0) return NO;
+    uint64_t va = userVA & 0x0000ffffffffffffULL;
+    if (va < 0x100000000ULL || va >= 0x0000800000000000ULL) return NO;
+
+    const unsigned shifts[3] = {36, 25, 14};
+    const uint64_t masks[3] = {
+        gMem.vaBits == 42 ? 0x3fULL : 0x7ULL,
+        0x7ffULL,
+        0x7ffULL,
+    };
+
+    uint64_t tableVA = rootVA;
+    for (unsigned level = 0; level < 3; ++level) {
+        uint64_t idx = (va >> shifts[level]) & masks[level];
+        uint64_t pte = 0;
+        if (!FFKRead64(tableVA + idx * 8, &pte)) return NO;
+        uint64_t type = pte & 3ULL;
+        if (level < 2) {
+            if (level == 1 && type == 1ULL) {
+                uint64_t blockPA = (pte & kFFBlockMask) + (va & 0x1ffffffULL);
+                uint64_t kpage = 0;
+                if (!FFMapPhysicalPage(blockPA & ~kFFPageMask, &kpage)) return NO;
+                if (outKernelVA) *outKernelVA = kpage + (va & kFFPageMask);
+                if (outPTE) *outPTE = pte;
+                return YES;
+            }
+            if (type != 3ULL) return NO;
+            uint64_t nextPA = pte & kFFTableMask;
+            if (!FFMapPhysicalPage(nextPA, &tableVA)) return NO;
+        } else {
+            if (type != 3ULL) return NO;
+            uint64_t pagePA = pte & kFFTableMask;
+            uint64_t kpage = 0;
+            if (!FFMapPhysicalPage(pagePA, &kpage)) return NO;
+            if (outKernelVA) *outKernelVA = kpage + (va & kFFPageMask);
+            if (outPTE) *outPTE = pte;
+            return YES;
+        }
+    }
+    return NO;
+}
+
 static BOOL FFIsUserPageExecutable(const FFTargetProcessInfo *target, uint64_t userVA) {
     if (!target || !target->pmapRootVA || !userVA) return NO;
     uint64_t pte = 0;
@@ -257,10 +313,7 @@ static BOOL FFIsUserPageExecutable(const FFTargetProcessInfo *target, uint64_t u
     return (pte & (UINT64_C(1) << 54)) == 0;
 }
 
-static BOOL FFIsUserPageWritable(const FFTargetProcessInfo *target, uint64_t userVA) {
-    if (!target || !target->pmapRootVA || !userVA) return NO;
-    uint64_t pte = 0;
-    if (!FFWalkPmapPTE(target->pmapRootVA, userVA, &pte)) return NO;
+static inline BOOL FFIsPTEWritable(uint64_t pte) {
     // ARM64 stage-1 PTE bits [7:6] = AP[2:1]: AP[2] (bit 7) == 0 => RW (not RO/CoW), AP[1] (bit 6) == 1 => EL0.
     return (pte & (UINT64_C(1) << 7)) == 0 && (pte & (UINT64_C(1) << 6)) != 0;
 }
@@ -722,7 +775,70 @@ static BOOL FFTranslateVAForTargetEx(const FFTargetProcessInfo *target,
     e->kernelPage = newKPage;
     e->pid = target->pid;
     e->gen = genSnap;
+    e->writable = 0;
+    e->writeCheckedMs = 0;
     pthread_mutex_unlock(&gFFMemLock);
+    *outKernelVA = kaddr;
+    return YES;
+}
+
+static BOOL FFTranslateWritableVAForTarget(const FFTargetProcessInfo *target,
+                                           uint64_t userVA,
+                                           uint64_t *outKernelVA) {
+    if (!target || !target->pmapRootVA || !outKernelVA) return NO;
+    if ((userVA & (UINT64_C(1) << 55)) != 0) return NO;
+    userVA &= 0x0000ffffffffffffULL;
+    if (userVA < 0x100000000ULL || userVA >= 0x0000800000000000ULL) return NO;
+    uint64_t userPage = userVA & ~kFFPageMask;
+    uint32_t slotIdx = (uint32_t)(((userPage >> 14) ^ (uint64_t)target->pid) & (FF_TLB_SIZE - 1));
+    uint64_t nowMs = FFNowMonotonicMs();
+
+    pthread_mutex_lock(&gFFMemLock);
+    FFTLBEntry *e = &gMem.tlb[slotIdx];
+    if (e->gen == gMem.tlbGen && e->pid == target->pid && e->userPage == userPage && e->writable != 0) {
+        if (e->writable == 2) {
+            pthread_mutex_unlock(&gFFMemLock);
+            return NO;
+        }
+        if ((nowMs - e->writeCheckedMs) < 750ULL) {
+            *outKernelVA = e->kernelPage + (userVA & kFFPageMask);
+            pthread_mutex_unlock(&gFFMemLock);
+            return YES;
+        }
+    }
+    uint32_t genSnap = gMem.tlbGen ? gMem.tlbGen : 1;
+    pthread_mutex_unlock(&gFFMemLock);
+
+    uint64_t kaddr = 0, pte = 0;
+    if (!FFWalkPmapFull(target->pmapRootVA, userVA, &kaddr, &pte)) {
+        pthread_mutex_lock(&gFFMemLock);
+        e = &gMem.tlb[slotIdx];
+        if (e->pid == target->pid && e->userPage == userPage) {
+            e->gen = 0;
+            e->writable = 0;
+        }
+        pthread_mutex_unlock(&gFFMemLock);
+        return NO;
+    }
+
+    BOOL writable = FFIsPTEWritable(pte);
+    uint64_t newKPage = kaddr & ~kFFPageMask;
+    pthread_mutex_lock(&gFFMemLock);
+    e = &gMem.tlb[slotIdx];
+    if (e->gen == gMem.tlbGen && e->pid == target->pid &&
+        e->userPage == userPage && e->kernelPage != newKPage) {
+        gMem.tlbGen++;
+        if (gMem.tlbGen == 0) gMem.tlbGen = 1;
+        genSnap = gMem.tlbGen;
+    }
+    e->userPage = userPage;
+    e->kernelPage = newKPage;
+    e->pid = target->pid;
+    e->gen = genSnap;
+    e->writable = writable ? 1 : 2;
+    e->writeCheckedMs = nowMs;
+    pthread_mutex_unlock(&gFFMemLock);
+    if (!writable) return NO;
     *outKernelVA = kaddr;
     return YES;
 }
@@ -776,11 +892,10 @@ BOOL FFProcMemWriteForTarget(const FFTargetProcessInfo *target, uint64_t userVA,
     size_t remaining = size;
     while (remaining > 0) {
         uint64_t kva = 0;
-        if (!FFTranslateVAForTargetEx(target, cursor, YES, &kva)) {
+        if (!FFTranslateWritableVAForTarget(target, cursor, &kva)) {
             FFProcMemFlushTLB();
-            if (!FFTranslateVAForTargetEx(target, cursor, YES, &kva)) return NO;
+            if (!FFTranslateWritableVAForTarget(target, cursor, &kva)) return NO;
         }
-        if (!FFIsUserPageWritable(target, cursor)) return NO;
         size_t pageLeft = (size_t)(kFFPageSize - (cursor & kFFPageMask));
         size_t chunk = remaining < pageLeft ? remaining : pageLeft;
         if (krw_kwritebuf(kva, src, chunk) != KRWStatusOK) {
@@ -812,11 +927,10 @@ BOOL FFProcMemWriteNoReadbackForTarget(const FFTargetProcessInfo *target, uint64
     size_t remaining = size;
     while (remaining > 0) {
         uint64_t kva = 0;
-        if (!FFTranslateVAForTargetEx(target, cursor, YES, &kva)) {
+        if (!FFTranslateWritableVAForTarget(target, cursor, &kva)) {
             FFProcMemFlushTLB();
-            if (!FFTranslateVAForTargetEx(target, cursor, YES, &kva)) return NO;
+            if (!FFTranslateWritableVAForTarget(target, cursor, &kva)) return NO;
         }
-        if (!FFIsUserPageWritable(target, cursor)) return NO;
         size_t pageLeft = (size_t)(kFFPageSize - (cursor & kFFPageMask));
         size_t chunk = remaining < pageLeft ? remaining : pageLeft;
         size_t pos = 0;
@@ -982,6 +1096,77 @@ NSString *FFProcReadIL2CPPString(uint64_t strObjVA, NSUInteger maxChars) {
     NSUInteger count = len < 127 ? len : 127;
     if (!FFProcMemRead(strObjVA + 0x14, buf, count * sizeof(unichar))) return nil;
     return [[NSString alloc] initWithCharacters:buf length:count];
+}
+
+BOOL FFProcReadCStringForTarget(const FFTargetProcessInfo *target,
+                                uint64_t userVA,
+                                char *outBuf,
+                                size_t maxBytes) {
+    if (!outBuf || maxBytes == 0) return NO;
+    outBuf[0] = '\0';
+    if (!target || !target->pmapRootVA || maxBytes < 2) return NO;
+    if ((userVA & (UINT64_C(1) << 55)) != 0) return NO;
+    uint64_t cursor = userVA & 0x0000ffffffffffffULL;
+    if (cursor < 0x100000000ULL || cursor >= 0x0000800000000000ULL) return NO;
+
+    size_t written = 0;
+    size_t remaining = maxBytes - 1;
+    while (remaining > 0) {
+        uint64_t kva = 0;
+        BOOL flushed = NO;
+        if (!FFTranslateVAForTarget(target, cursor, &kva)) {
+            FFProcMemFlushTLB();
+            flushed = YES;
+            if (!FFTranslateVAForTargetEx(target, cursor, YES, &kva)) {
+                outBuf[0] = '\0';
+                return NO;
+            }
+        }
+        size_t pageLeft = (size_t)(kFFPageSize - (cursor & kFFPageMask));
+        size_t chunk = (remaining < pageLeft) ? remaining : pageLeft;
+        uint8_t tmp[256];
+        if (chunk > sizeof(tmp)) chunk = sizeof(tmp);
+        if (krw_kreadbuf(kva, tmp, chunk) != KRWStatusOK) {
+            uint64_t userPage = cursor & ~kFFPageMask;
+            uint32_t slotIdx = (uint32_t)(((userPage >> 14) ^ (uint64_t)target->pid) & (FF_TLB_SIZE - 1));
+            pthread_mutex_lock(&gFFMemLock);
+            if (gMem.tlb[slotIdx].pid == target->pid && gMem.tlb[slotIdx].userPage == userPage) {
+                gMem.tlb[slotIdx].gen = 0;
+            }
+            pthread_mutex_unlock(&gFFMemLock);
+            if (!flushed) {
+                FFProcMemFlushTLB();
+                if (FFTranslateVAForTargetEx(target, cursor, YES, &kva) &&
+                    krw_kreadbuf(kva, tmp, chunk) == KRWStatusOK) {
+                    goto scan_cstr_chunk;
+                }
+            }
+            outBuf[0] = '\0';
+            return NO;
+        }
+    scan_cstr_chunk:;
+        const void *nul = memchr(tmp, '\0', chunk);
+        if (nul != NULL) {
+            size_t len = (size_t)((const uint8_t *)nul - tmp);
+            if (len > 0) memcpy(outBuf + written, tmp, len);
+            outBuf[written + len] = '\0';
+            return YES;
+        }
+        memcpy(outBuf + written, tmp, chunk);
+        written += chunk;
+        cursor += chunk;
+        remaining -= chunk;
+    }
+    outBuf[written] = '\0';
+    return YES;
+}
+
+BOOL FFProcReadCString(uint64_t userVA, char *outBuf, size_t maxBytes) {
+    if (!gMem.hasTarget) {
+        if (outBuf && maxBytes > 0) outBuf[0] = '\0';
+        return NO;
+    }
+    return FFProcReadCStringForTarget(&gMem.target, userVA, outBuf, maxBytes);
 }
 
 static BOOL FFCheckMachOIsUnityFramework(uint64_t base,
