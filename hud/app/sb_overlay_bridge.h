@@ -1,6 +1,7 @@
 #import <Foundation/Foundation.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import "ff_scene_reader.h"
+#import "hud_renderer.h"
 
 NS_ASSUME_NONNULL_BEGIN
 
@@ -18,35 +19,36 @@ typedef struct {
     NSInteger effectiveOrientation; // 1 = Portrait, 3 = LandscapeLeft, 4 = LandscapeRight
     CGSize portraitBounds;          // base Portrait dimensions (W < H)
     CGSize logicalScreenSize;       // adjusted for current orientation
-    float sliderFOV;                // latest FOV value read from SpringBoard UISlider
+    float sliderFOV;
     BOOL sliderFOVChanged;
     BOOL settingsChanged;
 } SBLiveHUDState;
 
-/// Initializes SpringBoard windows (overlay canvas, 56x56 floating orb icon, frosted menu)
+/// Initializes SpringBoard native Retina GPU vector overlay window (`CALayer`/`CATextLayer`)
 /// in a single safe parked RemoteCall session (works on both 39-bit Legacy and 42-bit Duo).
 BOOL SBOverlayStart(FFHUDSettings *ioSettings,
                     void (^ _Nullable progress)(float pct, NSString *stage),
                     void (^ _Nullable logger)(NSString *line),
                     NSString * _Nullable * _Nullable outError);
 
-/// Shows or hides all HUD windows cleanly (icon + overlay) without restarting the session.
+/// Shows or hides the HUD overlay cleanly without restarting the session.
 void SBOverlaySetActive(BOOL active);
 
-/// Pushes a newly rendered PNG frame buffer to SpringBoard's overlay image view with cropped frame rect.
-/// Pass nil or empty data to clear to transparent.
-void SBOverlayPushPNGFrame(NSData * _Nullable pngData, CGRect dirtyFramePt);
+/// Pushes a pure GPU vector ESP frame directly into SpringBoard's shared vector slots (zero PNG / zero blur).
+void SBOverlayPushVectorFrame(const HUDVectorFrame * _Nullable frame);
 
-/// Polls SpringBoard button/slider events, updates menu labels/toggles/transforms,
-/// and mutates `ioSettings` in place whenever the user interacts with the floating menu.
+/// Hides all active ESP & FOV vector layers in SpringBoard immediately.
+void SBOverlayClearVectorFrame(void);
+
+/// Polls SpringBoard active interface orientation and syncs screen-capture hiding.
 void SBOverlayPollAndSync(FFHUDSettings *ioSettings,
                           BOOL gameAttached,
                           BOOL inMatch,
                           int32_t enemyCount,
-                          NSString *statusSummary,
+                          NSString * _Nullable statusSummary,
                           SBLiveHUDState * _Nullable outState);
 
-/// Returns YES while user is dragging the icon/menu or has the menu open (used for 60 FPS scheduling).
+/// Returns YES while user is interacting inside SpringBoard (kept for API compatibility).
 BOOL SBOverlayIsInteracting(void);
 
 /// Sets screen orientation override mode (Auto / LandscapeLeft / LandscapeRight / Portrait).
@@ -55,7 +57,7 @@ void SBOverlaySetOrientationMode(SBOrientationMode mode);
 /// Shows or hides the direct diagnostic test badge on `overlayWin`.
 void SBOverlaySetTestOverlay(BOOL enabled);
 
-/// Reads live SpringBoard overlay window/imageView/slot state directly from SpringBoard RAM.
+/// Reads live SpringBoard overlay window/layer/slot state directly from SpringBoard RAM.
 NSString *SBOverlayReadbackDiagnostics(void);
 
 /// Resets local handle state (used on respring or termination).

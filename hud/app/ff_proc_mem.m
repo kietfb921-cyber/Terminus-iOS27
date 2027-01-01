@@ -800,7 +800,7 @@ static BOOL FFTranslateWritableVAForTarget(const FFTargetProcessInfo *target,
             pthread_mutex_unlock(&gFFMemLock);
             return NO;
         }
-        if ((nowMs - e->writeCheckedMs) < 750ULL) {
+        if ((nowMs - e->writeCheckedMs) < 30000ULL) {
             *outKernelVA = e->kernelPage + (userVA & kFFPageMask);
             pthread_mutex_unlock(&gFFMemLock);
             return YES;

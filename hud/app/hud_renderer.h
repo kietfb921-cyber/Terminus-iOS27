@@ -4,62 +4,69 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
+#define HUD_MAX_ESP_ENEMIES 12
+#define HUD_MAX_SKEL_SEGS   60
+
 typedef struct {
-    uint32_t widthPx;
-    uint32_t heightPx;
-    CGFloat scale;
-    CGFloat widthPt;
-    CGFloat heightPt;
+    BOOL showBox;       // visible on screen and boxes enabled
+    uint64_t playerPtr;
+    CGRect boxOuterFrame;
+    CGRect boxInnerFrame;
+    CGRect hpTrackFrame;
+    CGRect hpFillFrame;
+    int32_t hpBand;     // 0 = green (>75%), 1 = orange (50-75%), 2 = yellow (25-50%), 3 = red (<25%)
+    int32_t distMetersRounded;
+    CGPoint namePos;
+    CGPoint distPos;
+    BOOL showTracer;
+    double tracerLen;
+    double tracerCos;
+    double tracerSin;
+    CGPoint tracerMid;
+    char name[32];
+    char distStr[16];
+} HUDVectorEnemy;
+
+typedef struct {
+    double len;
+    double cosA;
+    double sinA;
+    CGPoint mid;
+    BOOL occluded;
+} HUDVectorSkelSeg;
+
+typedef struct {
+    BOOL hasDrawable;
     NSInteger uiOrientation; // 1 = Portrait, 3 = LandscapeLeft, 4 = LandscapeRight
-    size_t bytesPerRow;
-    size_t byteCount;
-    void * _Nullable pixels;
-    uint8_t * _Nullable pngRawBuf;
-    size_t pngRawCap;
-    uint8_t * _Nullable pngZBuf;
-    size_t pngZCap;
-    CGContextRef _Nullable cgContext;
-    CGColorSpaceRef _Nullable colorSpace;
-    CGRect dirtyRectPt;
-    CGRect prevDirtyRectPt;
-    void * _Nullable zStreamPtr;
-    BOOL zStreamReady;
-} HUDRenderTargetBuffer;
+    CGSize logicalSize;
+    CGFloat screenScale;
+    BOOL showFov;
+    BOOL fovLocked;
+    CGFloat fovRadius;
+    CGRect fovFrame;
+    BOOL showHeader;
+    int32_t totalEnemies;
+    CGPoint headerPos;
+    char headerText[32];
+    BOOL showBoxesGroup;
+    BOOL showHPGroup;
+    BOOL showNamesGroup;
+    BOOL showDistsGroup;
+    BOOL showTracersGroup;
+    BOOL showSkelGroup;
+    int32_t enemyCount;
+    HUDVectorEnemy enemies[HUD_MAX_ESP_ENEMIES];
+    int32_t skelSegCount;
+    HUDVectorSkelSeg skelSegs[HUD_MAX_SKEL_SEGS];
+} HUDVectorFrame;
 
-/// Allocates or resizes a reusable RGBA CoreGraphics backing buffer matching Portrait `portraitPts` * `scale`.
-BOOL HUDRendererPrepareBuffer(HUDRenderTargetBuffer *buf,
-                              CGSize portraitPts,
-                              CGFloat scale);
-
-/// Releases backing memory and CoreGraphics objects inside `buf`.
-void HUDRendererDestroyBuffer(HUDRenderTargetBuffer *buf);
-
-/// Renders `scene` into Portrait `buf->pixels`, rotating the scene CTM automatically for `uiOrientation`.
-void HUDRendererRenderScene(HUDRenderTargetBuffer *buf,
-                            const FFSceneSnapshot * _Nullable scene,
-                            const FFHUDSettings * _Nullable settings,
-                            NSInteger uiOrientation,
-                            BOOL * _Nullable outHasDrawableContent);
-
-/// Produces an immutable CGImage snapshot from the rendered RGBA backing buffer.
-/// Caller owns the returned CGImageRef and must release it with CGImageRelease.
-CGImageRef _Nullable HUDRendererCreateCGImage(HUDRenderTargetBuffer *buf);
-
-/// Encodes an RGBA8888 (byte-order RGBA) buffer into a compact PNG NSData.
-NSData * _Nullable HUDEncodeRGBAPixelsToPNG(const uint8_t *rgbaPixels,
-                                            uint32_t widthPx,
-                                            uint32_t heightPx,
-                                            size_t bytesPerRow);
-
-/// Encodes `buf`'s current frame (cropped to `buf->dirtyRectPt` when valid) into a compact PNG NSData.
-NSData * _Nullable HUDRendererEncodePNG(HUDRenderTargetBuffer *buf,
-                                        CGRect * _Nullable outDirtyRectPt);
-
-/// Renders a fixed diagnostic test banner + frame border PNG for verifying overlay display.
-NSData * _Nullable HUDRendererBuildDiagnosticTestPNG(HUDRenderTargetBuffer *buf,
-                                                     CGSize portraitPts,
-                                                     CGFloat scale,
-                                                     NSInteger uiOrientation,
-                                                     NSString * _Nullable extraLabel);
+/// Builds a pure GPU vector geometry frame snapshot from `scene` for SpringBoard's
+/// native 3x Retina CALayer/CATextLayer renderer (zero bitmap / zero PNG encoding).
+void HUDBuildVectorFrame(const FFSceneSnapshot * _Nullable scene,
+                         const FFHUDSettings * _Nullable settings,
+                         CGSize portraitPts,
+                         CGFloat screenScale,
+                         NSInteger uiOrientation,
+                         HUDVectorFrame *outFrame);
 
 NS_ASSUME_NONNULL_END

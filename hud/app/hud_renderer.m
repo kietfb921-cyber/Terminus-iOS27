@@ -1,76 +1,23 @@
 #import "hud_renderer.h"
-#import <CoreText/CoreText.h>
-#import <zlib.h>
 #import <math.h>
-#import <stdlib.h>
+#import <stdio.h>
 #import <string.h>
 
-typedef struct {
-    CGColorSpaceRef rgbSpace;
-    CTFontRef fontBold21;
-    CTFontRef fontBold10_5;
-    CTFontRef fontSemi10;
-    CTFontRef fontSemi12_5;
-    CGColorRef colShadow;
-    CGColorRef colWhite;
-    CGColorRef colCrimson;
-    CGColorRef colIceDist;
-    CGColorRef colCyan;
-} HUDDrawCache;
-
-static const HUDDrawCache *HUDSharedDrawCache(void) {
-    static HUDDrawCache cache;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        cache.rgbSpace = CGColorSpaceCreateDeviceRGB();
-        cache.fontBold21 = CTFontCreateWithName(CFSTR(".SFUI-Bold"), 21.0, NULL);
-        if (!cache.fontBold21) cache.fontBold21 = CTFontCreateUIFontForLanguage(kCTFontUIFontSystem, 21.0, NULL);
-        cache.fontBold10_5 = CTFontCreateWithName(CFSTR(".SFUI-Semibold"), 10.5, NULL);
-        if (!cache.fontBold10_5) cache.fontBold10_5 = CTFontCreateUIFontForLanguage(kCTFontUIFontSystem, 10.5, NULL);
-        cache.fontSemi10 = CTFontCreateWithName(CFSTR(".SFUI-Semibold"), 10.0, NULL);
-        if (!cache.fontSemi10) cache.fontSemi10 = CTFontCreateUIFontForLanguage(kCTFontUIFontSystem, 10.0, NULL);
-        cache.fontSemi12_5 = CTFontCreateWithName(CFSTR(".SFUI-Semibold"), 12.5, NULL);
-        if (!cache.fontSemi12_5) cache.fontSemi12_5 = CTFontCreateUIFontForLanguage(kCTFontUIFontSystem, 12.5, NULL);
-
-        CGFloat cSh[4] = {0.0, 0.0, 0.0, 1.0};
-        CGFloat cWh[4] = {1.0, 1.0, 1.0, 1.0};
-        CGFloat cCr[4] = {1.0, 0.16, 0.22, 1.0};
-        CGFloat cIc[4] = {0.74, 0.93, 1.0, 1.0};
-        CGFloat cCy[4] = {0.25, 0.95, 1.0, 1.0};
-        cache.colShadow  = CGColorCreate(cache.rgbSpace, cSh);
-        cache.colWhite   = CGColorCreate(cache.rgbSpace, cWh);
-        cache.colCrimson = CGColorCreate(cache.rgbSpace, cCr);
-        cache.colIceDist = CGColorCreate(cache.rgbSpace, cIc);
-        cache.colCyan    = CGColorCreate(cache.rgbSpace, cCy);
-    });
-    return &cache;
-}
-
-static CTFontRef HUDCachedFontForSize(CGFloat fontSize) {
-    const HUDDrawCache *c = HUDSharedDrawCache();
-    if (fontSize >= 18.0) return c->fontBold21;
-    if (fontSize >= 12.0) return c->fontSemi12_5;
-    if (fontSize >= 10.3) return c->fontBold10_5;
-    return c->fontSemi10;
-}
-
-static BOOL HUDIsPointPlausible(CGPoint pt) {
+static inline BOOL HUDIsPointPlausible(CGPoint pt) {
     return isfinite(pt.x) && isfinite(pt.y) && fabs(pt.x) < 6000.0 && fabs(pt.y) < 6000.0;
 }
 
-static CGRect HUDTransformLogicalRectToPortrait(const HUDRenderTargetBuffer *buf,
-                                                NSInteger uiOrientation,
-                                                CGRect r) {
-    CGFloat minX = CGRectGetMinX(r), maxX = CGRectGetMaxX(r);
-    CGFloat minY = CGRectGetMinY(r), maxY = CGRectGetMaxY(r);
-    CGRect p = r;
-    if (uiOrientation == 3) {
-        p = CGRectMake(buf->widthPt - maxY, minX, maxY - minY, maxX - minX);
-    } else if (uiOrientation == 4) {
-        p = CGRectMake(minY, buf->heightPt - maxX, maxY - minY, maxX - minX);
-    }
-    CGRect bounds = CGRectMake(0.0, 0.0, buf->widthPt, buf->heightPt);
-    return CGRectIntersection(p, bounds);
+static inline CGFloat HUDSnapPx(CGFloat v, CGFloat scale) {
+    return (scale > 0.5) ? (round(v * scale) / scale) : round(v);
+}
+
+static CGRect HUDSnapRectPx(CGRect r, CGFloat scale) {
+    CGFloat x0 = HUDSnapPx(CGRectGetMinX(r), scale);
+    CGFloat y0 = HUDSnapPx(CGRectGetMinY(r), scale);
+    CGFloat x1 = HUDSnapPx(CGRectGetMaxX(r), scale);
+    CGFloat y1 = HUDSnapPx(CGRectGetMaxY(r), scale);
+    CGFloat minStep = (scale > 0.5) ? (1.0 / scale) : 1.0;
+    return CGRectMake(x0, y0, fmax(minStep, x1 - x0), fmax(minStep, y1 - y0));
 }
 
 static BOOL HUDClipSegmentToRect(CGPoint *ioA, CGPoint *ioB, CGRect rect) {
@@ -98,6 +45,7 @@ static BOOL HUDClipSegmentToRect(CGPoint *ioA, CGPoint *ioB, CGRect rect) {
             }
         }
     }
+    if (t1 < t0) return NO;
     ioA->x = x0 + t0 * dx;
     ioA->y = y0 + t0 * dy;
     ioB->x = x0 + t1 * dx;
@@ -105,327 +53,89 @@ static BOOL HUDClipSegmentToRect(CGPoint *ioA, CGPoint *ioB, CGRect rect) {
     return YES;
 }
 
-static void HUDExpandDirtyPortraitRect(HUDRenderTargetBuffer *buf,
-                                       NSInteger uiOrientation,
-                                       CGRect logicalRect,
-                                       CGFloat marginPt) {
-    CGRect padded = CGRectInset(logicalRect, -marginPt, -marginPt);
-    CGRect pr = HUDTransformLogicalRectToPortrait(buf, uiOrientation, padded);
-    if (CGRectIsNull(pr) || CGRectIsEmpty(pr)) return;
-    if (CGRectIsEmpty(buf->dirtyRectPt)) {
-        buf->dirtyRectPt = pr;
-    } else {
-        buf->dirtyRectPt = CGRectUnion(buf->dirtyRectPt, pr);
-    }
+static int32_t HUDSelectHealthBand(float pct) {
+    if (pct > 0.75f) return 0; // Green
+    if (pct >= 0.50f) return 1; // Orange
+    if (pct >= 0.25f) return 2; // Yellow
+    return 3;                   // Red
 }
 
-static void HUDDrawOutlinedText(CGContextRef ctx,
-                                NSString *text,
-                                CGPoint centerPos,
-                                CGFloat fontSize,
-                                CGColorRef fgColor,
-                                HUDRenderTargetBuffer *buf,
-                                NSInteger uiOrientation) {
-    if (text.length == 0 || !HUDIsPointPlausible(centerPos)) return;
-    const HUDDrawCache *cache = HUDSharedDrawCache();
-    CTFontRef font = HUDCachedFontForSize(fontSize);
-    if (!font || !fgColor || !cache->colShadow) return;
+typedef struct {
+    int sceneIdx;
+    float sortKey;
+    CGRect box;
+    BOOL boxInView;
+    BOOL hasTracer;
+    CGPoint tracerP0;
+    CGPoint tracerP1;
+} HUDCandEnemy;
 
-    NSDictionary *fgAttrs = @{
-        (__bridge NSString *)kCTFontAttributeName: (__bridge id)font,
-        (__bridge NSString *)kCTForegroundColorAttributeName: (__bridge id)fgColor,
-    };
-    NSDictionary *shAttrs = @{
-        (__bridge NSString *)kCTFontAttributeName: (__bridge id)font,
-        (__bridge NSString *)kCTForegroundColorAttributeName: (__bridge id)cache->colShadow,
-    };
-    CFAttributedStringRef fgAttrStr = CFAttributedStringCreate(
-        kCFAllocatorDefault, (__bridge CFStringRef)text, (__bridge CFDictionaryRef)fgAttrs);
-    CFAttributedStringRef shAttrStr = CFAttributedStringCreate(
-        kCFAllocatorDefault, (__bridge CFStringRef)text, (__bridge CFDictionaryRef)shAttrs);
-    if (!fgAttrStr || !shAttrStr) {
-        if (fgAttrStr) CFRelease(fgAttrStr);
-        if (shAttrStr) CFRelease(shAttrStr);
-        return;
-    }
+void HUDBuildVectorFrame(const FFSceneSnapshot *scene,
+                         const FFHUDSettings *settings,
+                         CGSize portraitPts,
+                         CGFloat screenScale,
+                         NSInteger uiOrientation,
+                         HUDVectorFrame *outFrame) {
+    if (!outFrame) return;
+    memset(outFrame, 0, sizeof(*outFrame));
 
-    CTLineRef fgLine = CTLineCreateWithAttributedString(fgAttrStr);
-    CTLineRef shLine = CTLineCreateWithAttributedString(shAttrStr);
-    CFRelease(fgAttrStr);
-    CFRelease(shAttrStr);
-    if (fgLine && shLine) {
-        CGFloat ascent = 0.0, descent = 0.0, leading = 0.0;
-        double lineWidth = CTLineGetTypographicBounds(fgLine, &ascent, &descent, &leading);
-        CGFloat textX = centerPos.x - (CGFloat)lineWidth * 0.5;
-        CGFloat baselineY = centerPos.y + (ascent - descent) * 0.5;
+    CGFloat portW = (portraitPts.width > 1.0) ? portraitPts.width : 390.0;
+    CGFloat portH = (portraitPts.height > 1.0) ? portraitPts.height : 844.0;
+    if (screenScale < 1.0) screenScale = 3.0;
+    BOOL isLand = (uiOrientation == 3 || uiOrientation == 4);
+    CGFloat logicalW = isLand ? portH : portW;
+    CGFloat logicalH = isLand ? portW : portH;
 
-        CGContextSaveGState(ctx);
-        CGContextSetTextMatrix(ctx, CGAffineTransformMakeScale(1.0, -1.0));
-        const CGFloat ox[4] = {-0.85, 0.85, 0.0, 0.0};
-        const CGFloat oy[4] = {0.0, 0.0, -0.85, 0.85};
-        for (int k = 0; k < 4; ++k) {
-            CGContextSetTextPosition(ctx, textX + ox[k], baselineY + oy[k]);
-            CTLineDraw(shLine, ctx);
-        }
-        CGContextSetTextPosition(ctx, textX, baselineY);
-        CTLineDraw(fgLine, ctx);
-        CGContextRestoreGState(ctx);
-
-        if (buf) {
-            CGRect r = CGRectMake(textX - 2.0, centerPos.y - (ascent + descent) * 0.6 - 2.0,
-                                  (CGFloat)lineWidth + 6.0, ascent + descent + 6.0);
-            HUDExpandDirtyPortraitRect(buf, uiOrientation, r, 2.0);
-        }
-    }
-    if (fgLine) CFRelease(fgLine);
-    if (shLine) CFRelease(shLine);
-}
-
-BOOL HUDRendererPrepareBuffer(HUDRenderTargetBuffer *buf,
-                              CGSize screenPts,
-                              CGFloat scale) {
-    if (!buf || screenPts.width <= 1.0 || screenPts.height <= 1.0) return NO;
-    if (scale < 1.0) scale = 1.0;
-    if (scale > 2.0) scale = 2.0; // Cap at 2x so 60Hz BGRA buffer stays compact and fast
-
-    uint32_t wPx = (uint32_t)llround(screenPts.width * scale);
-    uint32_t hPx = (uint32_t)llround(screenPts.height * scale);
-    if (wPx == 0 || hPx == 0) return NO;
-
-    if (buf->pixels &&
-        buf->widthPx == wPx &&
-        buf->heightPx == hPx &&
-        fabs(buf->scale - scale) < 0.01 &&
-        buf->cgContext) {
-        return YES;
-    }
-
-    HUDRendererDestroyBuffer(buf);
-
-    size_t bpr = ((size_t)wPx * 4 + 63) & ~((size_t)63);
-    size_t bytes = bpr * (size_t)hPx;
-    void *mem = calloc(1, bytes);
-    if (!mem) return NO;
-
-    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
-    if (!cs) {
-        free(mem);
-        return NO;
-    }
-
-    CGBitmapInfo info = (CGBitmapInfo)kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big;
-    CGContextRef ctx = CGBitmapContextCreate(mem, wPx, hPx, 8, bpr, cs, info);
-    if (!ctx) {
-        CGColorSpaceRelease(cs);
-        free(mem);
-        return NO;
-    }
-
-    // Flip CTM so (0, 0) is top-left in UIKit points, matching row 0 of CGImage output.
-    CGContextTranslateCTM(ctx, 0.0, (CGFloat)hPx);
-    CGContextScaleCTM(ctx, scale, -scale);
-    CGContextSetAllowsAntialiasing(ctx, true);
-    CGContextSetShouldAntialias(ctx, true);
-    CGContextSetAllowsFontSmoothing(ctx, true);
-    CGContextSetShouldSmoothFonts(ctx, false);
-    CGContextSetAllowsFontSubpixelPositioning(ctx, true);
-    CGContextSetShouldSubpixelPositionFonts(ctx, true);
-    CGContextSetInterpolationQuality(ctx, kCGInterpolationHigh);
-    CGContextSetLineCap(ctx, kCGLineCapRound);
-    CGContextSetLineJoin(ctx, kCGLineJoinRound);
-
-    buf->widthPx = wPx;
-    buf->heightPx = hPx;
-    buf->scale = scale;
-    buf->widthPt = (CGFloat)wPx / scale;
-    buf->heightPt = (CGFloat)hPx / scale;
-    buf->bytesPerRow = bpr;
-    buf->byteCount = bytes;
-    buf->pixels = mem;
-    buf->cgContext = ctx;
-    buf->colorSpace = cs;
-    return YES;
-}
-
-void HUDRendererDestroyBuffer(HUDRenderTargetBuffer *buf) {
-    if (!buf) return;
-    if (buf->cgContext) {
-        CGContextRelease(buf->cgContext);
-        buf->cgContext = NULL;
-    }
-    if (buf->colorSpace) {
-        CGColorSpaceRelease(buf->colorSpace);
-        buf->colorSpace = NULL;
-    }
-    if (buf->pixels) {
-        free(buf->pixels);
-        buf->pixels = NULL;
-    }
-    if (buf->pngRawBuf) {
-        free(buf->pngRawBuf);
-        buf->pngRawBuf = NULL;
-    }
-    if (buf->pngZBuf) {
-        free(buf->pngZBuf);
-        buf->pngZBuf = NULL;
-    }
-    buf->pngRawCap = 0;
-    buf->pngZCap = 0;
-    buf->widthPx = 0;
-    buf->heightPx = 0;
-    buf->byteCount = 0;
-    buf->dirtyRectPt = CGRectZero;
-    buf->prevDirtyRectPt = CGRectZero;
-    if (buf->zStreamPtr) {
-        if (buf->zStreamReady) {
-            deflateEnd((z_stream *)buf->zStreamPtr);
-            buf->zStreamReady = NO;
-        }
-        free(buf->zStreamPtr);
-        buf->zStreamPtr = NULL;
-    }
-}
-
-static void HUDSelectHealthColor(float pct,
-                                 CGFloat *outR,
-                                 CGFloat *outG,
-                                 CGFloat *outB) {
-    if (pct > 0.75f) {
-        // > 75%: Vivid Green
-        *outR = 0.13; *outG = 0.90; *outB = 0.41;
-    } else if (pct >= 0.50f) {
-        // 50% .. 75%: Orange
-        *outR = 1.00; *outG = 0.55; *outB = 0.10;
-    } else if (pct >= 0.25f) {
-        // 25% .. 50%: Yellow
-        *outR = 1.00; *outG = 0.88; *outB = 0.20;
-    } else {
-        // < 25%: Red
-        *outR = 1.00; *outG = 0.18; *outB = 0.26;
-    }
-}
-
-void HUDRendererRenderScene(HUDRenderTargetBuffer *buf,
-                            const FFSceneSnapshot *scene,
-                            const FFHUDSettings *settings,
-                            NSInteger uiOrientation,
-                            BOOL *outHasDrawableContent) {
-    if (outHasDrawableContent) *outHasDrawableContent = NO;
-    if (!buf || !buf->pixels || !buf->cgContext) return;
-
-    // Clear only previous dirty row band when localized (avoids clearing 1.5-3.3 MB when idle/sparse)
-    if (!CGRectIsEmpty(buf->prevDirtyRectPt) && buf->heightPt > 1.0 && buf->bytesPerRow > 0) {
-        CGFloat minYPx = floor(CGRectGetMinY(buf->prevDirtyRectPt) * buf->scale) - 2.0;
-        CGFloat maxYPx = ceil(CGRectGetMaxY(buf->prevDirtyRectPt) * buf->scale) + 2.0;
-        int32_t y0 = (int32_t)fmax(0.0, minYPx);
-        int32_t y1 = (int32_t)fmin((double)buf->heightPx, maxYPx);
-        if (y1 > y0 && (uint32_t)(y1 - y0) * 4 < buf->heightPx * 3) {
-            memset((uint8_t *)buf->pixels + (size_t)y0 * buf->bytesPerRow,
-                   0,
-                   (size_t)(y1 - y0) * buf->bytesPerRow);
-        } else {
-            memset(buf->pixels, 0, buf->byteCount);
-        }
-    } else {
-        memset(buf->pixels, 0, buf->byteCount);
-    }
-    buf->dirtyRectPt = CGRectZero;
+    outFrame->uiOrientation = uiOrientation;
+    outFrame->logicalSize = CGSizeMake(logicalW, logicalH);
+    outFrame->screenScale = screenScale;
 
     BOOL aimOrSilentActive = (settings && (settings->aimEnabled || settings->silentAimEnabled));
     BOOL drawFovCircle = (aimOrSilentActive && settings->showAimFov);
     if (!settings || (!settings->espEnabled && !drawFovCircle) || !scene || !scene->inMatch) {
-        buf->prevDirtyRectPt = CGRectZero;
         return;
     }
 
-    const HUDDrawCache *cache = HUDSharedDrawCache();
-    CGContextRef ctx = buf->cgContext;
-    CGContextSaveGState(ctx);
-    CGContextSetLineCap(ctx, kCGLineCapRound);
-    CGContextSetLineJoin(ctx, kCGLineJoinRound);
-    CGFloat logicalW = buf->widthPt;
-    CGFloat logicalH = buf->heightPt;
-    if (uiOrientation == 3) {
-        // LandscapeLeft (notch on left): +90 deg into Portrait buffer
-        CGContextTranslateCTM(ctx, buf->widthPt, 0.0);
-        CGContextRotateCTM(ctx, M_PI_2);
-        logicalW = buf->heightPt;
-        logicalH = buf->widthPt;
-    } else if (uiOrientation == 4) {
-        // LandscapeRight (notch on right): -90 deg into Portrait buffer
-        CGContextTranslateCTM(ctx, 0.0, buf->heightPt);
-        CGContextRotateCTM(ctx, -M_PI_2);
-        logicalW = buf->heightPt;
-        logicalH = buf->widthPt;
+    if (drawFovCircle) {
+        CGFloat radius = fmax(40.0, fmin(260.0, (CGFloat)settings->aimFovRadius));
+        outFrame->showFov = YES;
+        outFrame->fovLocked = (scene->aimLocked || scene->silentAimLocked);
+        outFrame->fovRadius = radius;
+        outFrame->fovFrame = HUDSnapRectPx(CGRectMake(logicalW * 0.5 - radius,
+                                                       logicalH * 0.5 - radius,
+                                                       radius * 2.0,
+                                                       radius * 2.0),
+                                            screenScale);
+        outFrame->hasDrawable = YES;
     }
+
+    if (!settings->espEnabled) {
+        return;
+    }
+
+    int32_t displayTotal = scene->totalEnemyCount > 0 ? scene->totalEnemyCount : scene->playerCount;
+    if (displayTotal > 0) {
+        outFrame->showHeader = YES;
+        outFrame->totalEnemies = displayTotal;
+        outFrame->headerPos = CGPointMake(HUDSnapPx(logicalW * 0.5, screenScale),
+                                          HUDSnapPx(44.0, screenScale));
+        snprintf(outFrame->headerText, sizeof(outFrame->headerText), "Enemies: %d", (int)displayTotal);
+        outFrame->hasDrawable = YES;
+    }
+
+    outFrame->showBoxesGroup   = settings->showBox;
+    outFrame->showHPGroup      = settings->showHP;
+    outFrame->showNamesGroup   = settings->showName;
+    outFrame->showDistsGroup   = settings->showDistance;
+    outFrame->showTracersGroup = settings->showLine;
+    outFrame->showSkelGroup    = settings->showSkeleton;
 
     CGPoint topCenter = CGPointMake(logicalW * 0.5, 0.0);
     CGRect screenRect = CGRectMake(0.0, 0.0, logicalW, logicalH);
     CGRect boxCullRect = CGRectInset(screenRect, -32.0, -32.0);
-    BOOL drewAny = NO;
 
-    // Centered Aim FOV Circle (only rendered in-match when Aimbot or Silent Aim is enabled)
-    if (drawFovCircle) {
-        CGFloat radius = fmax(40.0, fmin(260.0, (CGFloat)settings->aimFovRadius));
-        CGRect fovRect = CGRectMake(logicalW * 0.5 - radius, logicalH * 0.5 - radius, radius * 2.0, radius * 2.0);
-        CGContextSetRGBStrokeColor(ctx, 0.0, 0.0, 0.0, 1.0);
-        CGContextSetLineWidth(ctx, 2.0);
-        CGContextStrokeEllipseInRect(ctx, fovRect);
-
-        if (scene->aimLocked || scene->silentAimLocked) {
-            CGContextSetRGBStrokeColor(ctx, 1.0, 0.24, 0.30, 1.0);
-        } else {
-            CGContextSetRGBStrokeColor(ctx, 1.0, 1.0, 1.0, 1.0);
-        }
-        CGContextSetLineWidth(ctx, 1.1);
-        CGContextStrokeEllipseInRect(ctx, fovRect);
-        HUDExpandDirtyPortraitRect(buf, uiOrientation, fovRect, 3.0);
-        drewAny = YES;
-    }
-
-    if (!settings->espEnabled) {
-        CGContextRestoreGState(ctx);
-        buf->prevDirtyRectPt = buf->dirtyRectPt;
-        if (outHasDrawableContent) *outHasDrawableContent = drewAny;
-        return;
-    }
-
-    // Top-center Enemy counter ("Enemies: N") — skip when 0 alive enemies so empty HUD costs 0 transport
-    int32_t displayTotal = scene->totalEnemyCount > 0 ? scene->totalEnemyCount : scene->playerCount;
-    if (displayTotal > 0) {
-        NSString *enemyHeader = [NSString stringWithFormat:@"Enemies: %d", (int)displayTotal];
-        HUDDrawOutlinedText(ctx,
-                            enemyHeader,
-                            CGPointMake(logicalW * 0.5, 44.0),
-                            21.0,
-                            cache->colCrimson,
-                            buf,
-                            uiOrientation);
-        drewAny = YES;
-    }
-
-    typedef struct {
-        FFBoneSlot slots[6];
-        size_t count;
-    } HUDBoneChain;
-
-    // Continuous anatomical bone chains: missing intermediate joints bridge cleanly in straight lines
-    static const HUDBoneChain kBoneChains[] = {
-        {{FFBoneHead, FFBoneNeck, FFBoneSpine, FFBoneHips}, 4},
-        {{FFBoneNeck, FFBoneLeftShoulder, FFBoneLeftUpperArm, FFBoneLeftForeArm, FFBoneLeftHand}, 5},
-        {{FFBoneNeck, FFBoneRightShoulder, FFBoneRightUpperArm, FFBoneRightForeArm, FFBoneRightHand}, 5},
-        {{FFBoneHips, FFBoneLeftThigh, FFBoneLeftKnee, FFBoneLeftFoot}, 4},
-        {{FFBoneHips, FFBoneRightThigh, FFBoneRightKnee, FFBoneRightFoot}, 4},
-    };
-    static const size_t kBoneChainCount = sizeof(kBoneChains) / sizeof(kBoneChains[0]);
-
-    CGMutablePathRef tracerShadowPath = CGPathCreateMutable();
-    CGMutablePathRef tracerWhitePath  = CGPathCreateMutable();
-    CGMutablePathRef skelShadowPath   = CGPathCreateMutable();
-    CGMutablePathRef skelWhitePath    = CGPathCreateMutable();
-    CGMutablePathRef skelRedPath      = CGPathCreateMutable();
-    CGRect boxRects[FF_MAX_PLAYERS];
-    int boxCount = 0;
+    HUDCandEnemy cands[FF_MAX_PLAYERS];
+    int candCount = 0;
 
     for (int i = 0; i < scene->playerCount && i < FF_MAX_PLAYERS; ++i) {
         const FFPlayerSnapshot *p = &scene->players[i];
@@ -437,7 +147,6 @@ void HUDRendererRenderScene(HUDRenderTargetBuffer *buf,
                       isfinite(box.size.width) && isfinite(box.size.height) &&
                       box.size.width >= 2.0 && box.size.height >= 4.0 &&
                       box.size.width < 3000.0 && box.size.height < 3000.0;
-
         if (!hasBox && (p->hasHead || p->hasRoot)) {
             CGPoint anchor = p->hasHead ? p->headScreen : p->rootScreen;
             if (!HUDIsPointPlausible(anchor)) continue;
@@ -452,43 +161,77 @@ void HUDRendererRenderScene(HUDRenderTargetBuffer *buf,
         if (!hasBox) continue;
 
         BOOL boxInView = CGRectIntersectsRect(box, boxCullRect);
-
-        // 1. Top-Center crisp white tracer line (batched & strictly clipped to screen bounds)
+        BOOL hasTracer = NO;
+        CGPoint tp0 = CGPointZero, tp1 = CGPointZero;
         if (settings->showLine) {
             CGPoint targetTop = CGPointMake(CGRectGetMidX(box), CGRectGetMinY(box));
             BOOL targetSane = HUDIsPointPlausible(targetTop) &&
                 (boxInView || (fabs(targetTop.x) <= logicalW * 2.5 && fabs(targetTop.y) <= logicalH * 2.5));
             if (targetSane) {
-                CGPoint p0 = topCenter;
-                CGPoint p1 = targetTop;
-                if (HUDClipSegmentToRect(&p0, &p1, screenRect)) {
-                    CGPathMoveToPoint(tracerShadowPath, NULL, p0.x, p0.y);
-                    CGPathAddLineToPoint(tracerShadowPath, NULL, p1.x, p1.y);
-                    CGPathMoveToPoint(tracerWhitePath, NULL, p0.x, p0.y);
-                    CGPathAddLineToPoint(tracerWhitePath, NULL, p1.x, p1.y);
-                    HUDExpandDirtyPortraitRect(buf, uiOrientation,
-                                               CGRectMake(fmin(p0.x, p1.x),
-                                                          fmin(p0.y, p1.y),
-                                                          fabs(p1.x - p0.x),
-                                                          fabs(p1.y - p0.y)),
-                                               2.5);
-                    drewAny = YES;
+                tp0 = topCenter;
+                tp1 = targetTop;
+                if (HUDClipSegmentToRect(&tp0, &tp1, screenRect)) {
+                    double tdx = tp1.x - tp0.x, tdy = tp1.y - tp0.y;
+                    if ((tdx * tdx + tdy * tdy) >= 4.0) {
+                        hasTracer = YES;
+                    }
                 }
             }
         }
+        if (!boxInView && !hasTracer) continue;
 
-        if (!boxInView) continue;
+        HUDCandEnemy c;
+        c.sceneIdx = i;
+        c.box = box;
+        c.boxInView = boxInView;
+        c.hasTracer = hasTracer;
+        c.tracerP0 = tp0;
+        c.tracerP1 = tp1;
+        // Prioritize on-screen enemies sorted closest-first; off-screen tracers sort after on-screen actors
+        c.sortKey = (boxInView ? 0.0f : 10000.0f) + p->distanceMeters;
+        cands[candCount++] = c;
+    }
 
-        drewAny = YES;
-        HUDExpandDirtyPortraitRect(buf, uiOrientation, box, 4.0);
-
-        // 2. Collect 2D Bounding Box for batched CGContextStrokeRects
-        if (settings->showBox && boxCount < FF_MAX_PLAYERS) {
-            boxRects[boxCount++] = box;
+    // Insertion sort by sortKey ascending (N <= 64)
+    for (int i = 1; i < candCount; ++i) {
+        HUDCandEnemy key = cands[i];
+        int j = i - 1;
+        while (j >= 0 && cands[j].sortKey > key.sortKey) {
+            cands[j + 1] = cands[j];
+            j--;
         }
+        cands[j + 1] = key;
+    }
 
-        // 3. Left-side vertical Health Bar (>75% Green, 50-75% Orange, 25-50% Yellow, <25% Red)
-        if (settings->showHP) {
+    typedef struct {
+        FFBoneSlot slots[6];
+        size_t count;
+    } HUDBoneChain;
+
+    static const HUDBoneChain kBoneChains[] = {
+        {{FFBoneHead, FFBoneNeck, FFBoneSpine, FFBoneHips}, 4},
+        {{FFBoneNeck, FFBoneLeftUpperArm, FFBoneLeftForeArm, FFBoneLeftHand}, 4},
+        {{FFBoneNeck, FFBoneRightUpperArm, FFBoneRightForeArm, FFBoneRightHand}, 4},
+        {{FFBoneHips, FFBoneLeftThigh, FFBoneLeftKnee, FFBoneLeftFoot}, 4},
+        {{FFBoneHips, FFBoneRightThigh, FFBoneRightKnee, FFBoneRightFoot}, 4},
+    };
+    static const size_t kBoneChainCount = sizeof(kBoneChains) / sizeof(kBoneChains[0]);
+
+    int outIdx = 0;
+    for (int ci = 0; ci < candCount && outIdx < HUD_MAX_ESP_ENEMIES; ++ci) {
+        const HUDCandEnemy *c = &cands[ci];
+        const FFPlayerSnapshot *p = &scene->players[c->sceneIdx];
+        HUDVectorEnemy *dst = &outFrame->enemies[outIdx];
+        memset(dst, 0, sizeof(*dst));
+        dst->playerPtr = p->playerPtr;
+        dst->showBox = c->boxInView;
+        outFrame->hasDrawable = YES;
+
+        if (c->boxInView) {
+            CGRect snappedBox = HUDSnapRectPx(c->box, screenScale);
+            dst->boxInnerFrame = snappedBox;
+            dst->boxOuterFrame = CGRectInset(snappedBox, -0.7, -0.7);
+
             int32_t maxHp = p->maxHp > 0 ? p->maxHp : 200;
             float pct = (float)p->hp / (float)maxHp;
             if (pct < 0.0f) pct = 0.0f;
@@ -496,448 +239,79 @@ void HUDRendererRenderScene(HUDRenderTargetBuffer *buf,
 
             CGFloat barW = 3.0;
             CGFloat barGap = 3.6;
-            CGFloat barH = fmax(10.0, CGRectGetHeight(box));
-            CGFloat barX = CGRectGetMinX(box) - barGap - barW;
-            CGFloat barY = CGRectGetMinY(box);
-            CGRect trackRect = CGRectMake(barX, barY, barW, barH);
-            HUDExpandDirtyPortraitRect(buf, uiOrientation, trackRect, 2.0);
+            CGFloat barH = fmax(10.0, CGRectGetHeight(snappedBox));
+            CGFloat barX = HUDSnapPx(CGRectGetMinX(snappedBox) - barGap - barW, screenScale);
+            CGFloat barY = CGRectGetMinY(snappedBox);
+            dst->hpTrackFrame = CGRectMake(barX, barY, barW, barH);
+            CGFloat fillH = fmax(0.0, (barH - 1.2) * pct);
+            dst->hpFillFrame = (fillH >= 0.5)
+                ? CGRectMake(barX + 0.6, barY + barH - 0.6 - fillH, barW - 1.2, fillH)
+                : CGRectZero;
+            dst->hpBand = HUDSelectHealthBand(pct);
 
-            CGContextSetRGBFillColor(ctx, 0.04, 0.05, 0.08, 1.0);
-            CGContextFillRect(ctx, trackRect);
-            CGContextSetRGBStrokeColor(ctx, 0.0, 0.0, 0.0, 1.0);
-            CGContextSetLineWidth(ctx, 0.8);
-            CGContextStrokeRect(ctx, trackRect);
+            CGFloat midX = HUDSnapPx(CGRectGetMidX(snappedBox), screenScale);
+            dst->namePos = CGPointMake(midX, HUDSnapPx(CGRectGetMinY(snappedBox) - 9.0, screenScale));
+            dst->distPos = CGPointMake(midX, HUDSnapPx(CGRectGetMaxY(snappedBox) + 8.5, screenScale));
 
-            CGFloat hr = 0, hg = 1, hb = 0;
-            HUDSelectHealthColor(pct, &hr, &hg, &hb);
-            CGFloat fillH = (barH - 1.2) * pct;
-            if (fillH > 0.5) {
-                CGRect fillRect = CGRectMake(barX + 0.6,
-                                             barY + barH - 0.6 - fillH,
-                                             barW - 1.2,
-                                             fillH);
-                CGContextSetRGBFillColor(ctx, hr, hg, hb, 1.0);
-                CGContextFillRect(ctx, fillRect);
-            }
-        }
+            const char *nm = (p->name[0] != '\0') ? p->name : "Player";
+            strlcpy(dst->name, nm, sizeof(dst->name));
+            dst->distMetersRounded = (int32_t)lroundf(fmaxf(0.0f, p->distanceMeters));
+            snprintf(dst->distStr, sizeof(dst->distStr), "%dm", (int)dst->distMetersRounded);
 
-        // 4. Skeleton straight bone lines only (zero joint/head shapes, bridged across missing slots)
-        if (settings->showSkeleton) {
-            for (size_t c = 0; c < kBoneChainCount; ++c) {
-                const HUDBoneChain *chain = &kBoneChains[c];
-                const FFBonePoint *prevPt = NULL;
-                for (size_t k = 0; k < chain->count; ++k) {
-                    const FFBonePoint *curPt = &p->bones[chain->slots[k]];
-                    if (!curPt->valid || !HUDIsPointPlausible(curPt->screenPos)) continue;
-                    if (prevPt) {
-                        BOOL segOccluded = (prevPt->occluded && curPt->occluded);
-                        CGMutablePathRef targetPath = segOccluded ? skelRedPath : skelWhitePath;
-                        CGPathMoveToPoint(skelShadowPath, NULL, prevPt->screenPos.x, prevPt->screenPos.y);
-                        CGPathAddLineToPoint(skelShadowPath, NULL, curPt->screenPos.x, curPt->screenPos.y);
-                        CGPathMoveToPoint(targetPath, NULL, prevPt->screenPos.x, prevPt->screenPos.y);
-                        CGPathAddLineToPoint(targetPath, NULL, curPt->screenPos.x, curPt->screenPos.y);
-                    }
-                    prevPt = curPt;
-                }
-            }
-        }
-
-        // 5. Player Name label above box & Distance label below box (clean typography, no backing card)
-        if (settings->showName) {
-            NSString *nameStr = (p->name[0] != '\0')
-                ? [NSString stringWithUTF8String:p->name]
-                : @"Player";
-            if (!nameStr || nameStr.length == 0) nameStr = @"Player";
-            HUDDrawOutlinedText(ctx,
-                                nameStr,
-                                CGPointMake(CGRectGetMidX(box), CGRectGetMinY(box) - 9.0),
-                                11.0,
-                                cache->colWhite,
-                                buf,
-                                uiOrientation);
-        }
-
-        if (settings->showDistance) {
-            NSString *distStr = [NSString stringWithFormat:@"%.0fm", p->distanceMeters];
-            HUDDrawOutlinedText(ctx,
-                                distStr,
-                                CGPointMake(CGRectGetMidX(box), CGRectGetMaxY(box) + 9.0),
-                                10.0,
-                                cache->colIceDist,
-                                buf,
-                                uiOrientation);
-        }
-    }
-
-    // Flush batched tracer, box, and skeleton paths
-    if (!CGPathIsEmpty(tracerShadowPath)) {
-        CGContextAddPath(ctx, tracerShadowPath);
-        CGContextSetRGBStrokeColor(ctx, 0.0, 0.0, 0.0, 0.85);
-        CGContextSetLineWidth(ctx, 1.55);
-        CGContextStrokePath(ctx);
-
-        CGContextAddPath(ctx, tracerWhitePath);
-        CGContextSetRGBStrokeColor(ctx, 1.0, 1.0, 1.0, 1.0);
-        CGContextSetLineWidth(ctx, 0.90);
-        CGContextStrokePath(ctx);
-    }
-    if (boxCount > 0) {
-        CGContextAddRects(ctx, boxRects, (size_t)boxCount);
-        CGContextSetRGBStrokeColor(ctx, 0.0, 0.0, 0.0, 0.92);
-        CGContextSetLineWidth(ctx, 1.65);
-        CGContextStrokePath(ctx);
-
-        CGContextAddRects(ctx, boxRects, (size_t)boxCount);
-        CGContextSetRGBStrokeColor(ctx, 1.0, 1.0, 1.0, 1.0);
-        CGContextSetLineWidth(ctx, 0.95);
-        CGContextStrokePath(ctx);
-    }
-    if (!CGPathIsEmpty(skelShadowPath)) {
-        CGContextAddPath(ctx, skelShadowPath);
-        CGContextSetRGBStrokeColor(ctx, 0.0, 0.0, 0.0, 0.95);
-        CGContextSetLineWidth(ctx, 1.95);
-        CGContextStrokePath(ctx);
-    }
-    if (!CGPathIsEmpty(skelWhitePath)) {
-        CGContextAddPath(ctx, skelWhitePath);
-        CGContextSetRGBStrokeColor(ctx, 1.0, 1.0, 1.0, 1.0);
-        CGContextSetLineWidth(ctx, 1.15);
-        CGContextStrokePath(ctx);
-    }
-    if (!CGPathIsEmpty(skelRedPath)) {
-        CGContextAddPath(ctx, skelRedPath);
-        CGContextSetRGBStrokeColor(ctx, 1.0, 0.16, 0.24, 1.0);
-        CGContextSetLineWidth(ctx, 1.30);
-        CGContextStrokePath(ctx);
-    }
-
-    CGPathRelease(tracerShadowPath);
-    CGPathRelease(tracerWhitePath);
-    CGPathRelease(skelShadowPath);
-    CGPathRelease(skelWhitePath);
-    CGPathRelease(skelRedPath);
-
-    CGContextRestoreGState(ctx);
-    buf->prevDirtyRectPt = buf->dirtyRectPt;
-    if (outHasDrawableContent) {
-        *outHasDrawableContent = drewAny;
-    }
-}
-
-CGImageRef HUDRendererCreateCGImage(HUDRenderTargetBuffer *buf) {
-    if (!buf || !buf->cgContext) return NULL;
-    return CGBitmapContextCreateImage(buf->cgContext);
-}
-
-static void HUDWriteBE32(uint8_t *p, uint32_t v) {
-    p[0] = (uint8_t)(v >> 24);
-    p[1] = (uint8_t)(v >> 16);
-    p[2] = (uint8_t)(v >> 8);
-    p[3] = (uint8_t)(v & 0xff);
-}
-
-static void HUDAppendPNGChunk(NSMutableData *out, const char type[4], const void *data, uint32_t len) {
-    uint8_t hdr[8];
-    HUDWriteBE32(hdr, len);
-    memcpy(hdr + 4, type, 4);
-    [out appendBytes:hdr length:8];
-    if (len > 0 && data) {
-        [out appendBytes:data length:len];
-    }
-    uLong crc = crc32(0L, Z_NULL, 0);
-    crc = crc32(crc, (const Bytef *)type, 4);
-    if (len > 0 && data) {
-        crc = crc32(crc, (const Bytef *)data, (uInt)len);
-    }
-    uint8_t crcBE[4];
-    HUDWriteBE32(crcBE, (uint32_t)crc);
-    [out appendBytes:crcBE length:4];
-}
-
-static const uint16_t *HUDInvAlphaLUT(void) {
-    static uint16_t lut[256];
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        for (uint32_t a = 1; a < 255; ++a) {
-            lut[a] = (uint16_t)((255U * 256U + (a >> 1)) / a);
-        }
-    });
-    return lut;
-}
-
-static NSData *HUDEncodeRGBAPixelsFast(const uint8_t *rgbaPixels,
-                                       uint32_t widthPx,
-                                       uint32_t heightPx,
-                                       size_t bytesPerRow,
-                                       uint8_t **ioRawBuf,
-                                       size_t *ioRawCap,
-                                       uint8_t **ioZBuf,
-                                       size_t *ioZCap,
-                                       void **ioZStreamPtr,
-                                       BOOL *ioZStreamReady) {
-    if (!rgbaPixels || widthPx == 0 || heightPx == 0) return nil;
-
-    size_t rowBytes = (size_t)widthPx * 4;
-    if (bytesPerRow < rowBytes) return nil;
-    size_t scanlineBytes = 1 + rowBytes;
-    size_t rawLen = scanlineBytes * (size_t)heightPx;
-
-    uint8_t *rawStream = NULL;
-    BOOL ownRaw = NO;
-    if (ioRawBuf && ioRawCap) {
-        if (*ioRawCap < rawLen) {
-            uint8_t *nb = realloc(*ioRawBuf, rawLen);
-            if (!nb) return nil;
-            *ioRawBuf = nb;
-            *ioRawCap = rawLen;
-        }
-        rawStream = *ioRawBuf;
-    } else {
-        rawStream = malloc(rawLen);
-        if (!rawStream) return nil;
-        ownRaw = YES;
-    }
-
-    const uint16_t *invLUT = HUDInvAlphaLUT();
-
-    // Fast scanline assembly: skip runs of transparent 0x00000000 pixels 64 bits at a time + LUT unpremul
-    for (uint32_t y = 0; y < heightPx; ++y) {
-        const uint8_t *src = rgbaPixels + (size_t)y * bytesPerRow;
-        uint8_t *dst = rawStream + (size_t)y * scanlineBytes;
-        dst[0] = 0; // Filter None
-        uint8_t *pxOut = dst + 1;
-        memcpy(pxOut, src, rowBytes);
-
-        size_t x = 0;
-        for (; x + 8 <= rowBytes; x += 8) {
-            uint64_t v64;
-            memcpy(&v64, pxOut + x, 8);
-            if (v64 == 0) continue;
-            for (size_t k = 0; k < 8; k += 4) {
-                uint8_t a = pxOut[x + k + 3];
-                if (a > 0 && a < 255) {
-                    uint32_t invA = invLUT[a];
-                    uint32_t r = ((uint32_t)pxOut[x + k]     * invA) >> 8;
-                    uint32_t g = ((uint32_t)pxOut[x + k + 1] * invA) >> 8;
-                    uint32_t b = ((uint32_t)pxOut[x + k + 2] * invA) >> 8;
-                    pxOut[x + k]     = r > 255 ? 255 : (uint8_t)r;
-                    pxOut[x + k + 1] = g > 255 ? 255 : (uint8_t)g;
-                    pxOut[x + k + 2] = b > 255 ? 255 : (uint8_t)b;
-                }
-            }
-        }
-        for (; x < rowBytes; x += 4) {
-            uint8_t a = pxOut[x + 3];
-            if (a > 0 && a < 255) {
-                uint32_t invA = invLUT[a];
-                uint32_t r = ((uint32_t)pxOut[x]     * invA) >> 8;
-                uint32_t g = ((uint32_t)pxOut[x + 1] * invA) >> 8;
-                uint32_t b = ((uint32_t)pxOut[x + 2] * invA) >> 8;
-                pxOut[x]     = r > 255 ? 255 : (uint8_t)r;
-                pxOut[x + 1] = g > 255 ? 255 : (uint8_t)g;
-                pxOut[x + 2] = b > 255 ? 255 : (uint8_t)b;
-            }
-        }
-    }
-
-    z_stream localZS;
-    z_stream *zs = &localZS;
-    BOOL ownZS = YES;
-    if (ioZStreamPtr && ioZStreamReady) {
-        if (!*ioZStreamPtr) {
-            *ioZStreamPtr = calloc(1, sizeof(z_stream));
-        }
-        if (*ioZStreamPtr) {
-            zs = (z_stream *)(*ioZStreamPtr);
-            ownZS = NO;
-            if (!*ioZStreamReady) {
-                memset(zs, 0, sizeof(*zs));
-                if (deflateInit2(zs, Z_BEST_SPEED, Z_DEFLATED, 15, 8, Z_RLE) != Z_OK) {
-                    if (ownRaw) free(rawStream);
-                    return nil;
-                }
-                *ioZStreamReady = YES;
-            } else {
-                if (deflateReset(zs) != Z_OK) {
-                    deflateEnd(zs);
-                    memset(zs, 0, sizeof(*zs));
-                    if (deflateInit2(zs, Z_BEST_SPEED, Z_DEFLATED, 15, 8, Z_RLE) != Z_OK) {
-                        *ioZStreamReady = NO;
-                        if (ownRaw) free(rawStream);
-                        return nil;
+            if (settings->showSkeleton && outFrame->skelSegCount < HUD_MAX_SKEL_SEGS) {
+                for (size_t ch = 0; ch < kBoneChainCount && outFrame->skelSegCount < HUD_MAX_SKEL_SEGS; ++ch) {
+                    const HUDBoneChain *chain = &kBoneChains[ch];
+                    const FFBonePoint *prevPt = NULL;
+                    for (size_t k = 0; k < chain->count && outFrame->skelSegCount < HUD_MAX_SKEL_SEGS; ++k) {
+                        FFBoneSlot slotIdx = chain->slots[k];
+                        const FFBonePoint *curPt = &p->bones[slotIdx];
+                        if (!curPt->valid || !HUDIsPointPlausible(curPt->screenPos)) {
+                            // Fallback shoulder bridge if UpperArm is absent
+                            if (slotIdx == FFBoneLeftUpperArm && p->bones[FFBoneLeftShoulder].valid &&
+                                HUDIsPointPlausible(p->bones[FFBoneLeftShoulder].screenPos)) {
+                                curPt = &p->bones[FFBoneLeftShoulder];
+                            } else if (slotIdx == FFBoneRightUpperArm && p->bones[FFBoneRightShoulder].valid &&
+                                       HUDIsPointPlausible(p->bones[FFBoneRightShoulder].screenPos)) {
+                                curPt = &p->bones[FFBoneRightShoulder];
+                            } else {
+                                continue;
+                            }
+                        }
+                        if (prevPt) {
+                            double dx = curPt->screenPos.x - prevPt->screenPos.x;
+                            double dy = curPt->screenPos.y - prevPt->screenPos.y;
+                            double len = hypot(dx, dy);
+                            if (len >= 1.5 && len < 2200.0) {
+                                HUDVectorSkelSeg *seg = &outFrame->skelSegs[outFrame->skelSegCount++];
+                                seg->len = len + 1.0;
+                                seg->cosA = dx / len;
+                                seg->sinA = dy / len;
+                                seg->mid = CGPointMake((prevPt->screenPos.x + curPt->screenPos.x) * 0.5,
+                                                       (prevPt->screenPos.y + curPt->screenPos.y) * 0.5);
+                                seg->occluded = (prevPt->occluded && curPt->occluded);
+                            }
+                        }
+                        prevPt = curPt;
                     }
                 }
             }
         }
-    }
-    if (ownZS) {
-        memset(zs, 0, sizeof(*zs));
-        if (deflateInit2(zs, Z_BEST_SPEED, Z_DEFLATED, 15, 8, Z_RLE) != Z_OK) {
-            if (ownRaw) free(rawStream);
-            return nil;
-        }
-    }
 
-    uLong bound = deflateBound(zs, (uLong)rawLen);
-    uint8_t *zbuf = NULL;
-    BOOL ownZ = NO;
-    if (ioZBuf && ioZCap) {
-        if (*ioZCap < (size_t)bound) {
-            uint8_t *nb = realloc(*ioZBuf, (size_t)bound);
-            if (!nb) {
-                if (ownZS) deflateEnd(zs);
-                if (ownRaw) free(rawStream);
-                return nil;
-            }
-            *ioZBuf = nb;
-            *ioZCap = (size_t)bound;
-        }
-        zbuf = *ioZBuf;
-    } else {
-        zbuf = malloc((size_t)bound);
-        if (!zbuf) {
-            if (ownZS) deflateEnd(zs);
-            if (ownRaw) free(rawStream);
-            return nil;
-        }
-        ownZ = YES;
-    }
-
-    zs->next_in = (Bytef *)rawStream;
-    zs->avail_in = (uInt)rawLen;
-    zs->next_out = (Bytef *)zbuf;
-    zs->avail_out = (uInt)bound;
-    int zrc = deflate(zs, Z_FINISH);
-    uLong zLen = zs->total_out;
-    if (ownZS) deflateEnd(zs);
-    if (ownRaw) free(rawStream);
-    if (zrc != Z_STREAM_END) {
-        if (ownZ) free(zbuf);
-        return nil;
-    }
-
-    NSMutableData *png = [NSMutableData dataWithCapacity:(NSUInteger)zLen + 64];
-    static const uint8_t kPNGSig[8] = {0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a};
-    [png appendBytes:kPNGSig length:8];
-
-    uint8_t ihdr[13] = {0};
-    HUDWriteBE32(ihdr + 0, widthPx);
-    HUDWriteBE32(ihdr + 4, heightPx);
-    ihdr[8] = 8;  // 8-bit depth
-    ihdr[9] = 6;  // RGBA
-    ihdr[10] = 0; // Deflate
-    ihdr[11] = 0; // Adaptive filtering
-    ihdr[12] = 0; // No interlace
-    HUDAppendPNGChunk(png, "IHDR", ihdr, sizeof(ihdr));
-    HUDAppendPNGChunk(png, "IDAT", zbuf, (uint32_t)zLen);
-    HUDAppendPNGChunk(png, "IEND", NULL, 0);
-
-    if (ownZ) free(zbuf);
-    return png;
-}
-
-NSData *HUDEncodeRGBAPixelsToPNG(const uint8_t *rgbaPixels,
-                                uint32_t widthPx,
-                                uint32_t heightPx,
-                                size_t bytesPerRow) {
-    return HUDEncodeRGBAPixelsFast(rgbaPixels, widthPx, heightPx, bytesPerRow,
-                                   NULL, NULL, NULL, NULL, NULL, NULL);
-}
-
-NSData *HUDRendererEncodePNG(HUDRenderTargetBuffer *buf, CGRect *outDirtyRectPt) {
-    if (!buf || !buf->pixels || buf->widthPx == 0 || buf->heightPx == 0) return nil;
-
-    uint32_t cropX = 0, cropY = 0, cropW = buf->widthPx, cropH = buf->heightPx;
-    CGRect framePt = CGRectMake(0.0, 0.0, buf->widthPt, buf->heightPt);
-
-    if (!CGRectIsEmpty(buf->dirtyRectPt) && buf->scale > 0.0) {
-        int32_t x0 = (int32_t)floor(CGRectGetMinX(buf->dirtyRectPt) * buf->scale) - 2;
-        int32_t y0 = (int32_t)floor(CGRectGetMinY(buf->dirtyRectPt) * buf->scale) - 2;
-        int32_t x1 = (int32_t)ceil(CGRectGetMaxX(buf->dirtyRectPt) * buf->scale) + 2;
-        int32_t y1 = (int32_t)ceil(CGRectGetMaxY(buf->dirtyRectPt) * buf->scale) + 2;
-        if (x0 < 0) x0 = 0;
-        if (y0 < 0) y0 = 0;
-        if (x1 > (int32_t)buf->widthPx) x1 = (int32_t)buf->widthPx;
-        if (y1 > (int32_t)buf->heightPx) y1 = (int32_t)buf->heightPx;
-        if (x1 > x0 && y1 > y0) {
-            uint64_t cropArea = (uint64_t)(x1 - x0) * (uint64_t)(y1 - y0);
-            uint64_t fullArea = (uint64_t)buf->widthPx * (uint64_t)buf->heightPx;
-            if (cropArea * 4ULL < fullArea * 3ULL) {
-                cropX = (uint32_t)x0;
-                cropY = (uint32_t)y0;
-                cropW = (uint32_t)(x1 - x0);
-                cropH = (uint32_t)(y1 - y0);
-                framePt = CGRectMake((CGFloat)cropX / buf->scale,
-                                     (CGFloat)cropY / buf->scale,
-                                     (CGFloat)cropW / buf->scale,
-                                     (CGFloat)cropH / buf->scale);
+        if (c->hasTracer) {
+            double dx = c->tracerP1.x - c->tracerP0.x;
+            double dy = c->tracerP1.y - c->tracerP0.y;
+            double len = hypot(dx, dy);
+            if (len >= 2.0 && len < 3500.0) {
+                dst->showTracer = YES;
+                dst->tracerLen = len;
+                dst->tracerCos = dx / len;
+                dst->tracerSin = dy / len;
+                dst->tracerMid = CGPointMake((c->tracerP0.x + c->tracerP1.x) * 0.5,
+                                             (c->tracerP0.y + c->tracerP1.y) * 0.5);
             }
         }
+
+        outIdx++;
     }
-
-    if (outDirtyRectPt) *outDirtyRectPt = framePt;
-    const uint8_t *startPx = (const uint8_t *)buf->pixels +
-                             (size_t)cropY * buf->bytesPerRow +
-                             (size_t)cropX * 4ULL;
-    return HUDEncodeRGBAPixelsFast(startPx,
-                                   cropW,
-                                   cropH,
-                                   buf->bytesPerRow,
-                                   &buf->pngRawBuf,
-                                   &buf->pngRawCap,
-                                   &buf->pngZBuf,
-                                   &buf->pngZCap,
-                                   &buf->zStreamPtr,
-                                   &buf->zStreamReady);
-}
-
-NSData *HUDRendererBuildDiagnosticTestPNG(HUDRenderTargetBuffer *buf,
-                                          CGSize portraitPts,
-                                          CGFloat scale,
-                                          NSInteger uiOrientation,
-                                          NSString *extraLabel) {
-    if (!HUDRendererPrepareBuffer(buf, portraitPts, scale)) return nil;
-    memset(buf->pixels, 0, buf->byteCount);
-    buf->dirtyRectPt = CGRectZero;
-
-    const HUDDrawCache *cache = HUDSharedDrawCache();
-    CGContextRef ctx = buf->cgContext;
-    CGContextSaveGState(ctx);
-    CGContextSetLineCap(ctx, kCGLineCapRound);
-    CGContextSetLineJoin(ctx, kCGLineJoinRound);
-    CGFloat logicalW = buf->widthPt;
-    CGFloat logicalH = buf->heightPt;
-    if (uiOrientation == 3) {
-        CGContextTranslateCTM(ctx, buf->widthPt, 0.0);
-        CGContextRotateCTM(ctx, M_PI_2);
-        logicalW = buf->heightPt;
-        logicalH = buf->widthPt;
-    } else if (uiOrientation == 4) {
-        CGContextTranslateCTM(ctx, 0.0, buf->heightPt);
-        CGContextRotateCTM(ctx, -M_PI_2);
-        logicalW = buf->heightPt;
-        logicalH = buf->widthPt;
-    }
-
-    // Crisp outer border & test pill drawn through the PNG image pipeline
-    CGRect edgeBox = CGRectMake(8.0, 8.0, logicalW - 16.0, logicalH - 16.0);
-    CGContextSetRGBStrokeColor(ctx, 0.18, 0.90, 1.00, 1.0);
-    CGContextSetLineWidth(ctx, 1.5);
-    CGContextStrokeRect(ctx, edgeBox);
-
-    NSString *banner = extraLabel.length > 0
-        ? [NSString stringWithFormat:@"PNG OVERLAY OK • %@", extraLabel]
-        : @"PNG OVERLAY OK";
-    HUDDrawOutlinedText(ctx,
-                        banner,
-                        CGPointMake(logicalW * 0.5, 62.0),
-                        12.5,
-                        cache->colCyan,
-                        buf,
-                        uiOrientation);
-
-    CGContextRestoreGState(ctx);
-    buf->dirtyRectPt = CGRectMake(0.0, 0.0, buf->widthPt, buf->heightPt);
-    buf->prevDirtyRectPt = buf->dirtyRectPt;
-    return HUDRendererEncodePNG(buf, NULL);
+    outFrame->enemyCount = outIdx;
 }

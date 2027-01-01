@@ -1837,6 +1837,19 @@ static BOOL FFTuningWriteOrRestoreFloat(uint64_t objPtr,
 
 static void FFZeroSpringRecoil(uint64_t springObj, BOOL nrOn, const FFGameOffsets *off, int *outHits) {
     if (!FFReadValidObjectKlass(springObj)) return;
+    if (nrOn) {
+        // Check quick active/driver sentinel before hammering 11 config fields every 16ms tick
+        BOOL anyHot = NO;
+        float posInit = FFProcReadF32(springObj + 0x14);
+        if (isfinite(posInit) && fabsf(posInit) > 0.0005f) anyHot = YES;
+        if (off->springPosActiveOffset && FFProcReadU8(springObj + off->springPosActiveOffset) != 0) anyHot = YES;
+        if (off->springOscActiveOffset && FFProcReadU8(springObj + off->springOscActiveOffset) != 0) anyHot = YES;
+        if (off->springRotActiveOffset && FFProcReadU8(springObj + off->springRotActiveOffset) != 0) anyHot = YES;
+        if (!anyHot) {
+            if (outHits) *outHits = 1;
+            return;
+        }
+    }
     // Backup & zero/restore config/driver fields so CBIMOMAGICA cannot kick inside LateUpdate.
     // Note: keep +0x10 (posDuration) & +0x18 (posElapsed) untouched so CBIMOMAGICA duration-expiry check still triggers,
     // and accept symmetric [-500, 500] for oscSpeed.xy (+0x4c/+0x50) since CBIMOMAGICA negates them to -60.0f.
@@ -1897,6 +1910,16 @@ static void FFZeroSpringRecoil(uint64_t springObj, BOOL nrOn, const FFGameOffset
 
 static void FFZeroShakeCtrl(uint64_t shakeObj, BOOL nrOn, const FFGameOffsets *off, int *outHits) {
     if (!FFReadValidObjectKlass(shakeObj)) return;
+    if (nrOn) {
+        BOOL anyHot = NO;
+        float shScale = FFProcReadF32(shakeObj + 0x40);
+        if (isfinite(shScale) && fabsf(shScale) > 0.0005f) anyHot = YES;
+        if (off->shakeCtrlActiveOffset && FFProcReadU8(shakeObj + off->shakeCtrlActiveOffset) != 0) anyHot = YES;
+        if (!anyHot) {
+            if (outHits) *outHits = 1;
+            return;
+        }
+    }
     FFTuningWriteOrRestoreFloat(shakeObj, 0x18, nrOn, 0.0f, -50.0f, 50.0f); // shake amp x
     FFTuningWriteOrRestoreFloat(shakeObj, 0x1c, nrOn, 0.0f, -50.0f, 50.0f); // shake amp y
     FFTuningWriteOrRestoreFloat(shakeObj, 0x20, nrOn, 0.0f, -50.0f, 50.0f); // shake amp z
@@ -2040,12 +2063,17 @@ static BOOL FFApplyNoSpreadVtablePatch(pid_t pid,
     }
     if (gNoSpreadPatch.active) {
         BOOL classMismatch = NO;
+        BOOL hasMmekInPatch = NO;
         for (int i = 0; i < gNoSpreadPatch.slotCount; ++i) {
             uint64_t sk = gNoSpreadPatch.slots[i].klass;
+            if (sk == mmekKlass) hasMmekInPatch = YES;
             if (sk != weaponKlass && (!mmekKlass || sk != mmekKlass)) {
                 classMismatch = YES;
                 break;
             }
+        }
+        if (!classMismatch && (!mmekKlass || !off->mmekOrigScatterFn2 || hasMmekInPatch)) {
+            return YES;
         }
         if (classMismatch) {
             FFClearNoSpreadPatch(pid);
@@ -2076,14 +2104,15 @@ static BOOL FFApplyNoSpreadVtablePatch(pid_t pid,
                                 off->zeroFloatGadgetFn, ufBase, &nextSlots[nextCnt])) {
         nextCnt++;
     }
-    // 3. Patch mmekKlass + 0x1e8 & +0x278 -> voidRetGadgetFn (eliminates EPKKNLCIBGO/AILMANIELEA scatter perturbation when weapon+0xb98(false)==0)
+    // 3. Patch mmekKlass void() scatter slots ONLY when resolved original void fn != 0
+    // (never overwrite unverified slot 11 / 0x1e8 when orig1 == 0 — causes hold-fire stall/timeout!)
     if (mmekKlass && off->voidRetGadgetFn) {
-        if (off->mmekScatterVtableOff1 && nextCnt < 6 &&
+        if (off->mmekScatterVtableOff1 && off->mmekOrigScatterFn1 != 0 && nextCnt < 6 &&
             FFPatchSingleVtableSlot(mmekKlass, off->mmekScatterVtableOff1, off->mmekOrigScatterFn1,
                                     off->voidRetGadgetFn, ufBase, &nextSlots[nextCnt])) {
             nextCnt++;
         }
-        if (off->mmekScatterVtableOff2 && nextCnt < 6 &&
+        if (off->mmekScatterVtableOff2 && off->mmekOrigScatterFn2 != 0 && nextCnt < 6 &&
             FFPatchSingleVtableSlot(mmekKlass, off->mmekScatterVtableOff2, off->mmekOrigScatterFn2,
                                     off->voidRetGadgetFn, ufBase, &nextSlots[nextCnt])) {
             nextCnt++;
@@ -2143,13 +2172,8 @@ static void FFApplyWeaponTunings(pid_t pid,
     int nsAttrHits = 0, nsWpnHits = 0, nsGfHits = 0;
     int nrlAttrHits = 0, nrlWpnHits = 0;
 
-    // 1. Speed Fire (scale ONLY ONE primary FireIntervalScale field with absolute server-safe floor 0.82-0.88)
-    float fiLB = (off->gameVarFireIntervalLowerBound >= 0.55f && off->gameVarFireIntervalLowerBound <= 0.95f)
-        ? off->gameVarFireIntervalLowerBound : 0.72f;
-    float tdFloor = (off->gameVarTakeDmgFireIntervalCheck >= 0.65f && off->gameVarTakeDmgFireIntervalCheck <= 0.95f)
-        ? off->gameVarTakeDmgFireIntervalCheck : 0.0f;
-    float baseFloor = fmaxf(fiLB + 0.10f, tdFloor + 0.04f);
-    float sfFactor = fminf(fmaxf(baseFloor, 0.82f), 0.88f);
+    // 1. Speed Fire (true 2.0x fire rate on primary FireIntervalScale, zero compounding on secondary fields)
+    const float sfTargetCombined = 0.50f;
     uint32_t primaryFiOff = off->attrFireIntervalScaleOffset
         ?: ((off->attrFireIntervalCount > 0) ? off->attrFireIntervalOffsets[0] : 0);
     if (attrs) {
@@ -2166,11 +2190,11 @@ static void FFApplyWeaponTunings(pid_t pid,
             FFTuningWriteOrRestoreFloat(attrs, off->attrFireIntervalScaleTwoOffset, NO, 1.0f, 0.08f, 5.0f);
         }
         if (primaryFiOff) {
-            float curPrimary = FFProcReadF32(attrs + primaryFiOff);
-            float origGuess = (isfinite(curPrimary) && curPrimary >= 0.08f && curPrimary <= 5.0f) ? curPrimary : 1.0f;
-            float neededRel = (secScale > 0.25f) ? fminf(1.0f, sfFactor / fmaxf(origGuess * secScale, 0.25f)) : sfFactor;
-            float safeRel = fminf(fmaxf(sfFactor, neededRel), 0.95f);
-            if (FFTuningWriteOrRestoreFloat(attrs, primaryFiOff, sfOn, safeRel, 0.08f, 5.0f)) {
+            // Compute factor relative to backed-up slot->origVal (never against already-mutated RAM)
+            float relScale = (secScale < 0.99f && secScale >= 0.25f)
+                ? fminf(1.0f, fmaxf(0.25f, sfTargetCombined / secScale))
+                : sfTargetCombined;
+            if (FFTuningWriteOrRestoreFloat(attrs, primaryFiOff, sfOn, relScale, 0.08f, 5.0f)) {
                 sfAttrHits++;
             }
         }
@@ -2178,7 +2202,7 @@ static void FFApplyWeaponTunings(pid_t pid,
     BOOL wpnSfEnable = sfOn && (sfAttrHits == 0);
     if (wpn) {
         uint32_t firstWpnFi = (off->weaponFireIntervalCount > 0) ? off->weaponFireIntervalOffsets[0] : 0;
-        if (firstWpnFi && FFTuningWriteOrRestoreFloat(wpn, firstWpnFi, wpnSfEnable, sfFactor, 0.01f, 5.0f)) {
+        if (firstWpnFi && FFTuningWriteOrRestoreFloat(wpn, firstWpnFi, wpnSfEnable, sfTargetCombined, 0.01f, 5.0f)) {
             sfWpnHits++;
         }
         for (uint32_t i = 1; i < off->weaponFireIntervalCount && i < FF_MAX_TUNING_OFFSETS; ++i) {
@@ -2188,7 +2212,7 @@ static void FFApplyWeaponTunings(pid_t pid,
     if (subStat) {
         BOOL useSubFi = wpnSfEnable && (sfWpnHits == 0);
         uint32_t subFiOff = (off->weaponSubStatFloatCount > 0) ? off->weaponSubStatFloatOffsets[0] : 0x34U;
-        if (subFiOff && FFTuningWriteOrRestoreFloat(subStat, subFiOff, useSubFi, sfFactor, 0.03f, 2.0f)) {
+        if (subFiOff && FFTuningWriteOrRestoreFloat(subStat, subFiOff, useSubFi, sfTargetCombined, 0.03f, 2.0f)) {
             sfWpnHits++;
         }
         for (uint32_t i = 1; i < off->weaponSubStatFloatCount && i < FF_MAX_TUNING_OFFSETS; ++i) {
@@ -2300,12 +2324,20 @@ static void FFApplyWeaponTunings(pid_t pid,
         }
     }
 
-    // 4. Server-Synced Fast Reload (only apply once GetReloadScale/caller polarity is proven: mode 1 = speed >1, mode 2 = duration <1)
+    // 4. True No Reload (IsAmmoFree + ReloadNoConsumeAmmoclip + ShootNoReload) + optional BuffWeaponReloadScale assist
     if (attrs) {
-        // Keep clip-desync flags OFF in online PvP so StopFire(pkt+0x1c) / clip exhaustion never causes fake damage
-        if (off->attrIsAmmoFreeOffset)      FFTuningWriteOrRestoreU8(attrs, off->attrIsAmmoFreeOffset, NO, 1);
-        if (off->attrReloadNoConsumeOffset) FFTuningWriteOrRestoreU8(attrs, off->attrReloadNoConsumeOffset, NO, 1);
-        if (off->attrShootNoReloadOffset)   FFTuningWriteOrRestoreU8(attrs, off->attrShootNoReloadOffset, NO, 1);
+        if (off->attrIsAmmoFreeOffset &&
+            FFTuningWriteOrRestoreU8(attrs, off->attrIsAmmoFreeOffset, nrlOn, 1)) {
+            nrlAttrHits++;
+        }
+        if (off->attrReloadNoConsumeOffset &&
+            FFTuningWriteOrRestoreU8(attrs, off->attrReloadNoConsumeOffset, nrlOn, 1)) {
+            nrlAttrHits++;
+        }
+        if (off->attrShootNoReloadOffset &&
+            FFTuningWriteOrRestoreU8(attrs, off->attrShootNoReloadOffset, nrlOn, 1)) {
+            nrlAttrHits++;
+        }
         uint32_t relOff = off->attrReloadScaleOffset ?: 0x17cU;
         if (off->reloadScaleIsFdiv == 1 || off->reloadScaleIsFdiv == 2) {
             float relFactor = (off->reloadScaleIsFdiv == 1) ? 2.85f : 0.35f;
@@ -2519,7 +2551,7 @@ static BOOL FFWriteSilentAimTarget(pid_t pid,
         default: triggerActive = (isFiring || isSighting); break;
     }
     if ((aimTrigger == 1 || aimTrigger >= 3) && isFiring) {
-        gSilentHoldUntilSec = nowSec + 0.14;
+        gSilentHoldUntilSec = nowSec + 0.24;
     } else if ((aimTrigger == 1 || aimTrigger >= 3) && !triggerActive && nowSec < gSilentHoldUntilSec &&
                gSilentPatch.active && gSilentPatch.activePID == pid) {
         triggerActive = YES;
@@ -3673,35 +3705,74 @@ BOOL FFSceneReadFrame(const FFTargetProcessInfo *procInfo,
         }
     }
 
-    uint64_t repEntDict = 0;
-    if (FFProcReadU64Resilient(matchGame + off->matchGameReplicationEntitiesOffset, &repEntDict)) {
-        FFCollectPlayersFromDict(repEntDict, 0x28, 0x20, 4096, playerRootCls, procInfo->pid, off, rawPlayers, &rawCount, FF_MAX_PLAYERS);
+    static uint32_t sSlowScanTick = 0;
+    static uint32_t sSlowScanGen = 0;
+    static uint64_t sSlowScanMatchGame = 0;
+    static uint64_t sExtraSlowPlayers[FF_MAX_PLAYERS] = {0};
+    static int sExtraSlowCount = 0;
+    if (sSlowScanGen != gSceneResetGen || sSlowScanMatchGame != matchGame) {
+        sSlowScanGen = gSceneResetGen;
+        sSlowScanMatchGame = matchGame;
+        sSlowScanTick = 0;
+        sExtraSlowCount = 0;
     }
+    BOOL doSlowEntityScan = (rawCount == 0) || ((sSlowScanTick % 30U) == 0U);
+    sSlowScanTick++;
 
-    if (off->baseGameTypeInfoRVA) {
-        uint64_t bgCls = 0;
-        if (FFProcReadU64Resilient(procInfo->unityFrameworkBase + off->baseGameTypeInfoRVA, &bgCls) && FFIsUserPtr(bgCls)) {
-            sCachedBaseGameCls = bgCls;
-        } else {
-            bgCls = sCachedBaseGameCls;
+    if (doSlowEntityScan) {
+        uint64_t slowBuf[FF_MAX_PLAYERS] = {0};
+        int slowCount = 0;
+        for (int ri = 0; ri < rawCount && ri < FF_MAX_PLAYERS; ++ri) {
+            slowBuf[slowCount++] = rawPlayers[ri];
         }
-        uint64_t bgSF = 0;
-        if (FFIsUserPtr(bgCls)) {
-            if (FFProcReadU64Resilient(bgCls + off->il2cppClassStaticFieldsOffset, &bgSF) && FFIsUserPtr(bgSF)) {
-                sCachedBaseGameSF = bgSF;
+        int baseRaw = rawCount;
+        uint64_t repEntDict = 0;
+        if (FFProcReadU64Resilient(matchGame + off->matchGameReplicationEntitiesOffset, &repEntDict)) {
+            FFCollectPlayersFromDict(repEntDict, 0x28, 0x20, 4096, playerRootCls, procInfo->pid, off, slowBuf, &slowCount, FF_MAX_PLAYERS);
+        }
+        if (off->baseGameTypeInfoRVA) {
+            uint64_t bgCls = 0;
+            if (FFProcReadU64Resilient(procInfo->unityFrameworkBase + off->baseGameTypeInfoRVA, &bgCls) && FFIsUserPtr(bgCls)) {
+                sCachedBaseGameCls = bgCls;
             } else {
-                bgSF = sCachedBaseGameSF;
+                bgCls = sCachedBaseGameCls;
+            }
+            uint64_t bgSF = 0;
+            if (FFIsUserPtr(bgCls)) {
+                if (FFProcReadU64Resilient(bgCls + off->il2cppClassStaticFieldsOffset, &bgSF) && FFIsUserPtr(bgSF)) {
+                    sCachedBaseGameSF = bgSF;
+                } else {
+                    bgSF = sCachedBaseGameSF;
+                }
+            }
+            uint64_t sAllEnts = 0;
+            if (FFIsUserPtr(bgSF)) {
+                if (FFProcReadU64Resilient(bgSF + 8, &sAllEnts) && FFIsUserPtr(sAllEnts)) {
+                    sCachedBaseGameAllEnts = sAllEnts;
+                } else {
+                    sAllEnts = sCachedBaseGameAllEnts;
+                }
+            }
+            FFCollectPlayersFromDict(sAllEnts, 0x18, 0x10, 4096, playerRootCls, procInfo->pid, off, slowBuf, &slowCount, FF_MAX_PLAYERS);
+        }
+        sExtraSlowCount = 0;
+        for (int si = baseRaw; si < slowCount && rawCount < FF_MAX_PLAYERS; ++si) {
+            uint64_t ep = slowBuf[si];
+            rawPlayers[rawCount++] = ep;
+            if (sExtraSlowCount < FF_MAX_PLAYERS) {
+                sExtraSlowPlayers[sExtraSlowCount++] = ep;
             }
         }
-        uint64_t sAllEnts = 0;
-        if (FFIsUserPtr(bgSF)) {
-            if (FFProcReadU64Resilient(bgSF + 8, &sAllEnts) && FFIsUserPtr(sAllEnts)) {
-                sCachedBaseGameAllEnts = sAllEnts;
-            } else {
-                sAllEnts = sCachedBaseGameAllEnts;
+    } else if (sExtraSlowCount > 0) {
+        for (int ei = 0; ei < sExtraSlowCount && rawCount < FF_MAX_PLAYERS; ++ei) {
+            uint64_t ep = sExtraSlowPlayers[ei];
+            if (!FFIsUserPtr(ep) || !FFReadValidObjectKlass(ep)) continue;
+            BOOL dup = NO;
+            for (int ri = 0; ri < rawCount; ++ri) {
+                if (rawPlayers[ri] == ep) { dup = YES; break; }
             }
+            if (!dup) rawPlayers[rawCount++] = ep;
         }
-        FFCollectPlayersFromDict(sAllEnts, 0x18, 0x10, 4096, playerRootCls, procInfo->pid, off, rawPlayers, &rawCount, FF_MAX_PLAYERS);
     }
 
     uint64_t localPlayer = 0;

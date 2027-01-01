@@ -66,7 +66,7 @@ static void AstraEnsureQueues(void) {
 }
 static FFTargetProcessInfo gGameProc;
 static FFGameOffsets gGameOffsets;
-static HUDRenderTargetBuffer gRenderBuf;
+static CGFloat gCachedScreenScale = 3.0;
 static atomic_bool gRunning = false;
 static atomic_bool gPaused = false;
 static atomic_bool gLastFrameBlank = true;
@@ -100,7 +100,6 @@ static int gAutoRescanCount = 0;
 static uint64_t gLastRescanMs = 0;
 static uint64_t gLastTlbFlushMs = 0;
 static int32_t gFacadeZeroCount = 0;
-static HUDRenderTargetBuffer gTestBuf;
 static atomic_int gMatchMissCount = 0;
 static atomic_int gInMatchEmptyDrawCount = 0;
 static atomic_int gLastRawPlayers = 0;
@@ -1008,11 +1007,9 @@ static void AstraRunGameTickAsync(void) {
         }
     }
 
-    // Periodically flush software TLB (~every 1500ms) so static/metadata pages aren't evicted too frequently.
-    if (gGameProc.pid > 1 && atomic_load(&gHasValidOffsets) && (nowMs - gLastTlbFlushMs) >= 1500) {
-        gLastTlbFlushMs = nowMs;
-        FFProcMemFlushTLB();
-    }
+    // Never force periodic global TLB flushes during steady gameplay or while firing;
+    // `FFProcMem` handles transient misses automatically without wiping 2048 cached PTEs.
+    (void)gLastTlbFlushMs;
 
     // 2. Read scene & update overlay if attached and modules resolved
     static uint64_t sMatchEnterMs = 0;
@@ -1059,13 +1056,6 @@ static void AstraRunGameTickAsync(void) {
                     AstraEmitLog(@"[Silent] Chưa tìm được gadget đạn đuổi — đang tiếp tục dò nền...");
                 }
             }
-            if (settingsSnap.noReloadEnabled && offSnap.reloadScaleIsFdiv == 0) {
-                static pid_t sLoggedRelMissPID = -1;
-                if (sLoggedRelMissPID != procSnap.pid) {
-                    sLoggedRelMissPID = procSnap.pid;
-                    AstraEmitLog(@"[Reload] Đang dò hướng GetReloadScale trước khi kích hoạt...");
-                }
-            }
 
             // Dispatch metadata & combat probing asynchronously on low-priority gMetaQueue so 60Hz gGameQueue NEVER stalls
             static pid_t sLastCombatPID = 0;
@@ -1090,15 +1080,15 @@ static void AstraRunGameTickAsync(void) {
             BOOL needEssentialCombat = (offSnap.silentGadgetFn == 0 ||
                                         offSnap.zeroFloatGadgetFn == 0 ||
                                         offSnap.voidRetGadgetFn == 0 ||
-                                        offSnap.weaponOrigAimFn == 0 ||
-                                        offSnap.reloadScaleIsFdiv == 0);
-            uint64_t retryIntervalMs = (sCombatProbeAttempts < 10) ? 2500ULL : 5000ULL;
+                                        offSnap.weaponOrigAimFn == 0);
+            uint64_t retryIntervalMs = (sCombatProbeAttempts < 6) ? 2500ULL : 6000ULL;
             BOOL wantCombatProbe = ((!offSnap.hasFullCombatTunings || offSnap.gunFeelRecoilCount == 0 ||
                                      offSnap.odcgFloatOffset == 0 || offSnap.weaponScatterCount == 0 ||
                                      offSnap.attrIsAmmoFreeOffset == 0 || offSnap.weaponCurAmmoOffset == 0 ||
                                      offSnap.attrReloadScaleOffset == 0 || offSnap.gameVarDefTiRVA == 0 ||
+                                     (offSnap.reloadScaleIsFdiv == 0 && sCombatProbeAttempts < 2) ||
                                      needEssentialCombat) &&
-                                    (sCombatProbeAttempts < 10 || (needEssentialCombat && sCombatProbeAttempts < 36)) &&
+                                    (sCombatProbeAttempts < 8 || (needEssentialCombat && sCombatProbeAttempts < 16)) &&
                                     (nowMs - sLastCombatProbeMs >= retryIntervalMs));
 
             if ((wantInMatchUpgrade || wantCombatProbe) && !scene.localFiring && !atomic_load(&gLocalFiringNow) && gMetaQueue) {
@@ -1187,50 +1177,19 @@ static void AstraRunGameTickAsync(void) {
             BOOL needOverlayDraw = (settingsSnap.espEnabled ||
                                     ((settingsSnap.aimEnabled || settingsSnap.silentAimEnabled) && settingsSnap.showAimFov));
             if (needOverlayDraw) {
-                CGFloat renderScale = 1.0;
-                if (HUDRendererPrepareBuffer(&gRenderBuf, portraitSz, renderScale)) {
-                    BOOL hasDrawable = NO;
-                    HUDRendererRenderScene(&gRenderBuf, &scene, &settingsSnap, effOri, &hasDrawable);
-                    if (hasDrawable) {
-                        CGRect dirtyPt = CGRectZero;
-                        NSData *png = HUDRendererEncodePNG(&gRenderBuf, &dirtyPt);
-                        if (png.length > 0) {
-                            const uint8_t *bytes = (const uint8_t *)png.bytes;
-                            uint64_t h = 14695981039346656037ULL;
-                            NSUInteger len = png.length;
-                            NSUInteger step = (len > 4096U) ? (len / 1024U) : 1U;
-                            for (NSUInteger bi = 0; bi < len; bi += step) {
-                                h ^= bytes[bi];
-                                h *= 1099511628211ULL;
-                            }
-                            static uint64_t sLastPngHash = 0;
-                            static NSUInteger sLastPngLen = 0;
-                            static CGRect sLastPngDirty = {0};
-                            BOOL wasBlank = atomic_load(&gLastFrameBlank);
-                            BOOL sameFrame = (!wasBlank &&
-                                              sLastPngHash == h &&
-                                              sLastPngLen == len &&
-                                              fabs(sLastPngDirty.origin.x - dirtyPt.origin.x) < 0.5 &&
-                                              fabs(sLastPngDirty.origin.y - dirtyPt.origin.y) < 0.5 &&
-                                              fabs(sLastPngDirty.size.width - dirtyPt.size.width) < 0.5 &&
-                                              fabs(sLastPngDirty.size.height - dirtyPt.size.height) < 0.5);
-                            if (!sameFrame) {
-                                SBOverlayPushPNGFrame(png, dirtyPt);
-                                sLastPngHash = h;
-                                sLastPngLen = len;
-                                sLastPngDirty = dirtyPt;
-                            }
-                            atomic_store(&gLastFrameBlank, false);
-                            atomic_store(&gInMatchEmptyDrawCount, 0);
-                            didDraw = YES;
-                            static BOOL sLoggedFirstDraw = NO;
-                            if (!sLoggedFirstDraw && scene.totalEnemyCount > 0) {
-                                sLoggedFirstDraw = YES;
-                                AstraEmitLog([NSString stringWithFormat:@"[Draw] Đã gửi frame PNG (%lu bytes, enemies=%d, ori=%ld)",
-                                              (unsigned long)png.length, (int)scene.totalEnemyCount, (long)effOri]);
-                                AstraEmitLog(SBOverlayReadbackDiagnostics());
-                            }
-                        }
+                HUDVectorFrame vecFrame;
+                HUDBuildVectorFrame(&scene, &settingsSnap, portraitSz, gCachedScreenScale, effOri, &vecFrame);
+                if (vecFrame.hasDrawable) {
+                    SBOverlayPushVectorFrame(&vecFrame);
+                    atomic_store(&gLastFrameBlank, false);
+                    atomic_store(&gInMatchEmptyDrawCount, 0);
+                    didDraw = YES;
+                    static BOOL sLoggedFirstDraw = NO;
+                    if (!sLoggedFirstDraw && scene.totalEnemyCount > 0) {
+                        sLoggedFirstDraw = YES;
+                        AstraEmitLog([NSString stringWithFormat:@"[Draw] Vector GPU %.0fx: enemies=%d skel=%d ori=%ld",
+                                      (double)gCachedScreenScale, (int)vecFrame.enemyCount, (int)vecFrame.skelSegCount, (long)effOri]);
+                        AstraEmitLog(SBOverlayReadbackDiagnostics());
                     }
                 }
             }
@@ -1360,22 +1319,8 @@ static void AstraRunGameTickAsync(void) {
     }
 
     if (!didDraw && atomic_load(&gTestOverlayActive) && !atomic_load(&gPaused)) {
-        static uint64_t sLastTestPngMs = 0;
-        static NSInteger sLastTestOri = -1;
-        if (atomic_load(&gLastFrameBlank) || effOri != sLastTestOri || (nowMs - sLastTestPngMs) >= 800) {
-            sLastTestPngMs = nowMs;
-            sLastTestOri = effOri;
-            CGFloat renderScale = 1.0;
-            NSString *tag = gGameProc.pid > 1 ? [NSString stringWithFormat:@"PID %d", (int)gGameProc.pid] : @"Sảnh/Ngoài App";
-            NSData *testPNG = HUDRendererBuildDiagnosticTestPNG(&gRenderBuf, portraitSz, renderScale, effOri, tag);
-            if (testPNG.length > 0) {
-                SBOverlayPushPNGFrame(testPNG, CGRectZero);
-                atomic_store(&gLastFrameBlank, false);
-                didDraw = YES;
-            }
-        } else {
-            didDraw = YES;
-        }
+        // SpringBoard native `testBanner` is shown directly by SBOverlaySetTestOverlay(YES)
+        didDraw = YES;
     }
 
     BOOL needOverlayDrawNow = (settingsSnap.espEnabled ||
@@ -1386,7 +1331,7 @@ static void AstraRunGameTickAsync(void) {
                              atomic_load(&gInMatchEmptyDrawCount) < 8);
     BOOL shouldBlank = (!didDraw) && !atomic_load(&gTestOverlayActive) && !holdInMatchFrame;
     if (shouldBlank && !atomic_exchange(&gLastFrameBlank, true)) {
-        SBOverlayPushPNGFrame(nil, CGRectZero);
+        SBOverlayClearVectorFrame();
     }
 
     // 3. Periodically update SwiftUI status card (~every 500ms)
@@ -1476,7 +1421,7 @@ static void AstraProcessOneTick(void) {
 
     if (atomic_load(&gPaused)) {
         if (!atomic_exchange(&gLastFrameBlank, true)) {
-            SBOverlayPushPNGFrame(nil, CGRectZero);
+            SBOverlayClearVectorFrame();
         }
         return;
     }
@@ -1562,6 +1507,10 @@ void AstraHUDLaunch(AstraHUDConfig initialConfig,
         AstraEmitStatus(AstraPhasePreparingSB, 0.32f, @"Đang chuẩn bị ESP Overlay trên SpringBoard...", NO, 0, AstraCopySettingsSnapshot().wideCamFOV, @"Chờ Game");
 
         FFHUDSettings sbInitSettings = AstraCopySettingsSnapshot();
+        dispatch_sync(dispatch_get_main_queue(), ^{
+            CGFloat sc = [UIScreen mainScreen].scale;
+            gCachedScreenScale = (sc >= 1.0 && sc <= 4.0) ? sc : 3.0;
+        });
         NSString *sbErr = nil;
         if (!SBOverlayStart(&sbInitSettings, ^(float pct, NSString *stage) {
             AstraEmitStatus(AstraPhasePreparingSB, pct, stage, NO, 0, AstraCopySettingsSnapshot().wideCamFOV, @"Chờ Game");
@@ -1643,7 +1592,7 @@ void AstraHUDSetFloatingVisible(BOOL visible) {
             AstraStartAudioKeepalive();
             AstraEmitStatus(AstraPhaseRunning, 1.0f, @"ESP Overlay đã bật", NO, 0, fov, @"Sẵn sàng");
         } else {
-            SBOverlayPushPNGFrame(nil, CGRectZero);
+            SBOverlayClearVectorFrame();
             atomic_store(&gLastFrameBlank, true);
             AstraEmitStatus(AstraPhasePaused, 1.0f, @"Đã tạm ẩn ESP Overlay", NO, 0, fov, @"Tạm ẩn");
         }
@@ -1666,8 +1615,6 @@ void AstraHUDShutdown(void) {
     }
     AstraStopAudioKeepalive();
     SBOverlayResetState();
-    HUDRendererDestroyBuffer(&gRenderBuf);
-    HUDRendererDestroyBuffer(&gTestBuf);
     FFSceneResetState();
     FFProcMemInvalidateTarget();
     memset(&gGameProc, 0, sizeof(gGameProc));
@@ -1758,7 +1705,7 @@ void AstraHUDSetTestOverlayEnabled(BOOL enabled) {
     if (!enabled && gWorkQueue) {
         dispatch_async(gGameQueue ?: gWorkQueue, ^{
             if (!atomic_load(&gLastInMatch)) {
-                SBOverlayPushPNGFrame(nil, CGRectZero);
+                SBOverlayClearVectorFrame();
                 atomic_store(&gLastFrameBlank, true);
             }
         });
