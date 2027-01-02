@@ -173,7 +173,7 @@ static void FFSanitizePoseBones(FFVec3 rootWorld,
         float dRoot = FFV3Dist(bp, rootWorld);
         float dHips = FFV3Dist(bp, hipsPos);
         if (!isfinite(dRoot) || !isfinite(dHips) ||
-            dRoot > 1.85f || dHips > 1.50f ||
+            dRoot > 1.65f || dHips > 1.25f ||
             fabsf(bp.y - rootWorld.y) > 2.20f) {
             poseValid[b] = NO;
         }
@@ -2275,15 +2275,19 @@ static void *FFSilentBTWorkerMain(void *unused) {
         pthread_mutex_unlock(&gSilentBTLock);
 
         double lastBoneRefreshSec = 0.0;
+        double lastWriteSec = 0.0;
         double fireHoldUntilSec = snap.triggerSatisfied ? (FFNowSeconds() + 0.06) : 0.0;
         uint64_t ptr0 = snap.aimObj0;
         uint64_t ptr1 = snap.aimObj1;
         uint64_t ptr2 = snap.aimObj2;
+        uint64_t lastWPtr0 = 0, lastWPtr1 = 0, lastWPtr2 = 0;
+        FFVec3 lastWrittenTarget = {0, 0, 0};
+        BOOL wasWriting = NO;
         BOOL liveFiring = NO;
         BOOL liveSighting = NO;
 
         for (uint32_t iter = 0; ; ++iter) {
-            if ((iter & 31U) == 0U && iter > 0U) {
+            if ((iter & 7U) == 0U && iter > 0U) {
                 pthread_mutex_lock(&gSilentBTLock);
                 BOOL keepRunning = (gSilentBT.active && gSilentBT.workerEngaged &&
                                     gSilentBT.resetGen == snap.resetGen &&
@@ -2310,11 +2314,11 @@ static void *FFSilentBTWorkerMain(void *unused) {
                 break;
             }
 
-            BOOL didRefreshPtrs = ((iter & 63U) == 0U || (!ptr0 && !ptr1));
+            BOOL didRefreshPtrs = ((iter & 15U) == 0U || (!ptr0 && !ptr1));
             if (didRefreshPtrs) {
                 FFWorkerPollLiveTriggers(&snap, &liveFiring, &liveSighting);
                 if (liveFiring) {
-                    fireHoldUntilSec = now + 0.250; // QBL 250ms release grace
+                    fireHoldUntilSec = now + 0.200;
                 }
                 uint64_t p0 = snap.lastAimOff ? FFStripTBI(FFProcReadU64(snap.localPlayer + snap.lastAimOff)) : 0;
                 uint64_t p1 = snap.auxAimOff ? FFStripTBI(FFProcReadU64(snap.localPlayer + snap.auxAimOff)) : 0;
@@ -2326,14 +2330,14 @@ static void *FFSilentBTWorkerMain(void *unused) {
                     if (p2 && !FFValidateAimPointSlot(p2, snap.pointOff)) p2 = 0;
                 }
                 ptr2 = p2;
-            } else if ((iter & 3U) == 0U && !liveFiring && snap.aimTrigger != 0) {
+            } else if ((iter & 1U) == 0U && !liveFiring && snap.aimTrigger != 0) {
                 FFWorkerPollLiveTriggers(&snap, &liveFiring, &liveSighting);
                 if (liveFiring) {
-                    fireHoldUntilSec = now + 0.250;
+                    fireHoldUntilSec = now + 0.200;
                 }
             }
 
-            if ((now - lastBoneRefreshSec) >= 0.0015 &&
+            if ((now - lastBoneRefreshSec) >= 0.0020 &&
                 snap.targetBoneTfAccess && snap.targetBoneTfIdx >= 0) {
                 FFVec3 liveBone = {0};
                 if (FFReadTransformHierarchyUncached(snap.targetBoneTfAccess, snap.targetBoneTfIdx, &liveBone) &&
@@ -2372,26 +2376,35 @@ static void *FFSilentBTWorkerMain(void *unused) {
             }
 
             if (!shouldWrite) {
-                // Armed inside FOV waiting for finger-down: 35us poll catches Bullet #1 before game consumes frame
-                usleep(35);
+                wasWriting = NO;
+                // Armed inside FOV waiting for finger-down: ~500us poll catches Bullet #1 without choking KRWAPILock
+                usleep(500);
                 continue;
             }
 
-            float distToTarget = FFV3Dist(snap.camPos, snap.targetWorld);
-            if (isfinite(distToTarget) && distToTarget >= 0.20f && distToTarget <= 350.0f &&
-                FFV3LenSq(snap.targetWorld) > 0.25f) {
-                // Zero-read tight write path (matches QBL W_Vec3_1b127c): overwrite ptr0 (+0xf18), ptr1 (+0xf20), ptr2 (mmek)
-                if (ptr0) FFProcMemWriteNoReadback(ptr0 + snap.pointOff, &snap.targetWorld, sizeof(snap.targetWorld));
-                if (ptr1) FFProcMemWriteNoReadback(ptr1 + snap.pointOff, &snap.targetWorld, sizeof(snap.targetWorld));
-                if (ptr2) FFProcMemWriteNoReadback(ptr2 + snap.pointOff, &snap.targetWorld, sizeof(snap.targetWorld));
+            double minWriteGapSec = fireActive ? 0.0012 : 0.0040;
+            BOOL needWrite = (!wasWriting ||
+                              ptr0 != lastWPtr0 || ptr1 != lastWPtr1 || ptr2 != lastWPtr2 ||
+                              FFV3Dist(lastWrittenTarget, snap.targetWorld) > 0.002f ||
+                              (now - lastWriteSec) >= minWriteGapSec);
+            if (needWrite) {
+                float distToTarget = FFV3Dist(snap.camPos, snap.targetWorld);
+                if (isfinite(distToTarget) && distToTarget >= 0.20f && distToTarget <= 350.0f &&
+                    FFV3LenSq(snap.targetWorld) > 0.25f) {
+                    if (ptr0) FFProcMemWriteNoReadback(ptr0 + snap.pointOff, &snap.targetWorld, sizeof(snap.targetWorld));
+                    if (ptr1) FFProcMemWriteNoReadback(ptr1 + snap.pointOff, &snap.targetWorld, sizeof(snap.targetWorld));
+                    if (ptr2) FFProcMemWriteNoReadback(ptr2 + snap.pointOff, &snap.targetWorld, sizeof(snap.targetWorld));
+                    lastWrittenTarget = snap.targetWorld;
+                    lastWriteSec = now;
+                    lastWPtr0 = ptr0;
+                    lastWPtr1 = ptr1;
+                    lastWPtr2 = ptr2;
+                    wasWriting = YES;
+                }
             }
 
-            if (fireActive) {
-                sched_yield(); // QBL overdrive while firing: zero usleep so every bullet in rapid bursts bends 100%
-            } else {
-                if ((iter & 63U) == 0U) usleep(45);
-                else sched_yield();
-            }
+            // Pace KRWAPILock access so main ESP/camera matrix reads never starve while holding fire
+            usleep(fireActive ? 350 : 900);
         }
     }
     return NULL;
@@ -2432,11 +2445,12 @@ static void FFClearSilentAimTarget(pid_t pid, uint64_t localPlayer, uint64_t fol
     gSilentTargetActive = NO;
 }
 
-/// True Camera-Decoupled Silent Aim (QBL-FF-DS Bullet Track + optional clean vtable getter assist):
-/// 1) Writes 12-byte target bone point to `JNHPMNJDKEN.point` (+0x28) on `LastAimingInfoFromWeapon` (+0xf18)
-///    and `BDIDJEBPDHD` (+0xf20) continuously in `FFSilentBTWorkerMain` whenever triggered/firing.
-/// 2) Optionally redirects `LLKBKJNHFAO::AMLKJPOJPCL` ONLY when a clean non-IFix mode 1/2 gadget is verified
-///    (never mode=3 StaticFields, never IFix, and never touches +0x18/+0x20/+0x58/+0xf30 or FollowCamera).
+/// True Camera-Decoupled Silent Aim:
+/// 1) Redirects `LLKBKJNHFAO::AMLKJPOJPCL` (`weaponKlass + weaponAimVtableOffset`) to a verified 4-float getter
+///    gadget (Mode 1/2/3) so `LGBKKKEAOEF` bends the actual hitscan damage ray directly onto the target skull.
+/// 2) Continuously writes `JNHPMNJDKEN.point` (+0x28) on `LastAimingInfoFromWeapon` (+0xf18), `BDIDJEBPDHD` (+0xf20),
+///    and `MMEKAHLMNPB->+0x28` in parallel so client bullet tracers & sparks lock onto the same target bone.
+/// Never touches +0x18/+0x20/+0x58/+0xf30 or FollowCamera.
 static BOOL FFWriteSilentAimTarget(pid_t pid,
                                     uint64_t ufBase,
                                     uint64_t localPlayer,
@@ -2462,8 +2476,8 @@ static BOOL FFWriteSilentAimTarget(pid_t pid,
     }
 
     BOOL canBulletTrack = (off->playerLastAimInfoOffset != 0 && off->aimInfoPointOffset != 0);
-    BOOL canVtableGadget = (!canBulletTrack && FFIsUserPtr(localWeapon) && off->silentGadgetFn != 0 &&
-                            (off->silentGadgetMode == 1 || off->silentGadgetMode == 2) &&
+    BOOL canVtableGadget = (FFIsUserPtr(localWeapon) && off->silentGadgetFn != 0 &&
+                            (off->silentGadgetMode >= 1 && off->silentGadgetMode <= 3) &&
                             off->weaponAimVtableOffset != 0);
     if (!canBulletTrack && !canVtableGadget) {
         FFClearSilentAimTarget(pid, localPlayer, followCam, off);
@@ -2605,7 +2619,7 @@ static BOOL FFWriteSilentAimTarget(pid_t pid,
         return NO;
     }
 
-    // 2. Optional clean non-IFix mode 1/2 AMLKJPOJPCL vtable steer
+    // 2. Steer `LLKBKJNHFAO::AMLKJPOJPCL` vtable (`mode 1/2/3`) in parallel with Bullet Track
     BOOL vtableOK = NO;
     if (canVtableGadget) {
         FFQuat targetQ = FFLookRotationQuat(delta);
@@ -2622,6 +2636,21 @@ static BOOL FFWriteSilentAimTarget(pid_t pid,
                     if (FFProcReadU64Resilient(localWeapon + off->silentGadgetPtrOff, &subObj) &&
                         FFReadValidObjectKlass(subObj)) {
                         storageAddr = FFStripTBI(subObj) + off->silentGadgetVecOff;
+                    }
+                }
+            } else if (off->silentGadgetMode == 3 && off->silentGadgetStaticTiRVA != 0 && ufBase != 0) {
+                uint64_t clsPtr = 0;
+                uint32_t cctor = 0;
+                uint64_t sf = 0;
+                if (FFProcReadU64Resilient(ufBase + off->silentGadgetStaticTiRVA, &clsPtr)) {
+                    clsPtr = FFStripTBI(clsPtr);
+                    if (FFIsUserPtr(clsPtr) &&
+                        FFProcMemRead(clsPtr + 0xe0U, &cctor, sizeof(cctor)) && cctor != 0 &&
+                        FFProcReadU64Resilient(clsPtr + (off->il2cppClassStaticFieldsOffset ?: 0xb8U), &sf)) {
+                        sf = FFStripTBI(sf);
+                        if (FFIsUserPtr(sf)) {
+                            storageAddr = sf + off->silentGadgetVecOff;
+                        }
                     }
                 }
             }
@@ -3099,8 +3128,12 @@ static void FFRecoverLegChain(uint64_t tfAccess,
                               FFVec3 footPos,
                               FFVec3 *ioThighPos,
                               BOOL *ioThighValid,
+                              uint64_t *ioThighTfAccess,
+                              int32_t *ioThighTfIdx,
                               FFVec3 *ioKneePos,
-                              BOOL *ioKneeValid) {
+                              BOOL *ioKneeValid,
+                              uint64_t *ioKneeTfAccess,
+                              int32_t *ioKneeTfIdx) {
     if ((*ioThighValid && *ioKneeValid) || hipsIdx < 0 || footIdx < 0) return;
     int32_t rawChain[10];
     int rawLen = 0;
@@ -3118,6 +3151,7 @@ static void FFRecoverLegChain(uint64_t tfAccess,
 
     // Collect spatially distinct intermediate joints from bottom (near Foot) to top (near Hips)
     FFVec3 joints[10];
+    int32_t jIdx[10] = {0};
     int jCount = 0;
     FFVec3 prevPos = footPos;
     for (int k = 0; k < rawLen; ++k) {
@@ -3125,17 +3159,23 @@ static void FFRecoverLegChain(uint64_t tfAccess,
         if (!FFReadHierarchyIndexWorldPos(tfAccess, rawChain[k], &p)) continue;
         if (FFV3Dist(p, prevPos) < 0.03f) continue;
         if (FFV3Dist(p, hipsPos) < 0.03f) continue;
-        joints[jCount++] = p;
+        joints[jCount] = p;
+        jIdx[jCount] = rawChain[k];
+        jCount++;
         prevPos = p;
     }
     if (jCount >= 2) {
         if (!*ioKneeValid) {
             *ioKneePos = joints[0];
             *ioKneeValid = YES;
+            if (ioKneeTfAccess) *ioKneeTfAccess = tfAccess;
+            if (ioKneeTfIdx) *ioKneeTfIdx = jIdx[0];
         }
         if (!*ioThighValid) {
             *ioThighPos = joints[jCount - 1];
             *ioThighValid = YES;
+            if (ioThighTfAccess) *ioThighTfAccess = tfAccess;
+            if (ioThighTfIdx) *ioThighTfIdx = jIdx[jCount - 1];
         }
     } else if (jCount == 1) {
         float dHip = FFV3Dist(joints[0], hipsPos);
@@ -3143,9 +3183,13 @@ static void FFRecoverLegChain(uint64_t tfAccess,
         if (dHip < dFoot && !*ioThighValid) {
             *ioThighPos = joints[0];
             *ioThighValid = YES;
+            if (ioThighTfAccess) *ioThighTfAccess = tfAccess;
+            if (ioThighTfIdx) *ioThighTfIdx = jIdx[0];
         } else if (!*ioKneeValid) {
             *ioKneePos = joints[0];
             *ioKneeValid = YES;
+            if (ioKneeTfAccess) *ioKneeTfAccess = tfAccess;
+            if (ioKneeTfIdx) *ioKneeTfIdx = jIdx[0];
         }
     }
 }
@@ -3153,7 +3197,9 @@ static void FFRecoverLegChain(uint64_t tfAccess,
 static void FFRecoverSkeletonFromHierarchy(const FFGameOffsets *off,
                                          const uint64_t nodePtrs[FFBoneCount],
                                          FFVec3 ioPos[FFBoneCount],
-                                         BOOL ioValid[FFBoneCount]) {
+                                         BOOL ioValid[FFBoneCount],
+                                         uint64_t ioTfAccess[FFBoneCount],
+                                         int32_t ioTfIdx[FFBoneCount]) {
     BOOL needSpine = !ioValid[FFBoneSpine];
     BOOL needLeftLeg = (!ioValid[FFBoneLeftThigh] || !ioValid[FFBoneLeftKnee]);
     BOOL needRightLeg = (!ioValid[FFBoneRightThigh] || !ioValid[FFBoneRightKnee]);
@@ -3176,7 +3222,9 @@ static void FFRecoverSkeletonFromHierarchy(const FFGameOffsets *off,
                               hipsIdx, ioPos[FFBoneHips],
                               fIdx, ioPos[FFBoneLeftFoot],
                               &ioPos[FFBoneLeftThigh], &ioValid[FFBoneLeftThigh],
-                              &ioPos[FFBoneLeftKnee], &ioValid[FFBoneLeftKnee]);
+                              &ioTfAccess[FFBoneLeftThigh], &ioTfIdx[FFBoneLeftThigh],
+                              &ioPos[FFBoneLeftKnee], &ioValid[FFBoneLeftKnee],
+                              &ioTfAccess[FFBoneLeftKnee], &ioTfIdx[FFBoneLeftKnee]);
         }
     }
 
@@ -3188,7 +3236,9 @@ static void FFRecoverSkeletonFromHierarchy(const FFGameOffsets *off,
                               hipsIdx, ioPos[FFBoneHips],
                               fIdx, ioPos[FFBoneRightFoot],
                               &ioPos[FFBoneRightThigh], &ioValid[FFBoneRightThigh],
-                              &ioPos[FFBoneRightKnee], &ioValid[FFBoneRightKnee]);
+                              &ioTfAccess[FFBoneRightThigh], &ioTfIdx[FFBoneRightThigh],
+                              &ioPos[FFBoneRightKnee], &ioValid[FFBoneRightKnee],
+                              &ioTfAccess[FFBoneRightKnee], &ioTfIdx[FFBoneRightKnee]);
         }
     }
 
@@ -3211,16 +3261,22 @@ static void FFRecoverSkeletonFromHierarchy(const FFGameOffsets *off,
             }
             if (cur == hipsIdx && rawLen > 0) {
                 FFVec3 sPos[8];
+                int32_t sIdx[8] = {0};
                 int sCount = 0;
                 for (int k = 0; k < rawLen; ++k) {
                     FFVec3 p = {0};
                     if (!FFReadHierarchyIndexWorldPos(hipsTf, rawChain[k], &p)) continue;
                     if (FFV3Dist(p, ioPos[FFBoneNeck]) < 0.04f || FFV3Dist(p, ioPos[FFBoneHips]) < 0.04f) continue;
-                    sPos[sCount++] = p;
+                    sPos[sCount] = p;
+                    sIdx[sCount] = rawChain[k];
+                    sCount++;
                 }
                 if (sCount > 0) {
-                    ioPos[FFBoneSpine] = sPos[sCount / 2];
+                    int mid = sCount / 2;
+                    ioPos[FFBoneSpine] = sPos[mid];
                     ioValid[FFBoneSpine] = YES;
+                    ioTfAccess[FFBoneSpine] = hipsTf;
+                    ioTfIdx[FFBoneSpine] = sIdx[mid];
                 }
             }
         }
@@ -3245,8 +3301,12 @@ static void FFRecoverSkeletonFromHierarchy(const FFGameOffsets *off,
                      (FFV3Dist(lPos, ioPos[FFBoneNeck]) > 0.03f && FFV3Dist(rPos, ioPos[FFBoneNeck]) > 0.03f))) {
                     ioPos[FFBoneLeftShoulder] = lPos;
                     ioValid[FFBoneLeftShoulder] = YES;
+                    ioTfAccess[FFBoneLeftShoulder] = hipsTf;
+                    ioTfIdx[FFBoneLeftShoulder] = lParent;
                     ioPos[FFBoneRightShoulder] = rPos;
                     ioValid[FFBoneRightShoulder] = YES;
+                    ioTfAccess[FFBoneRightShoulder] = hipsTf;
+                    ioTfIdx[FFBoneRightShoulder] = rParent;
                 }
             }
         }
@@ -3607,7 +3667,22 @@ BOOL FFSceneReadFrame(const FFTargetProcessInfo *procInfo,
         sCachedNativeCam = 0;
     }
     uint64_t nativeCam = 0;
-    if (FFIsUserPtr(sCachedNativeCam) && FFScoreNativeCamera(sCachedNativeCam, off, YES) >= 1200) {
+    uint64_t ctrlLiveCam = 0;
+    uint64_t camCtrl = (FFIsUserPtr(matchGame) && off->matchGameCamControllerOffset)
+        ? FFProcReadU64(matchGame + off->matchGameCamControllerOffset) : 0;
+    if (FFIsUserPtr(camCtrl) && off->camControllerGameCameraOffset) {
+        uint64_t mgd1 = FFProcReadU64(camCtrl + off->camControllerGameCameraOffset);
+        if (FFIsUserPtr(mgd1)) {
+            uint64_t candCtrl = FFProcReadU64(mgd1 + 0x10);
+            if (FFIsUserPtr(candCtrl) && FFScoreNativeCamera(candCtrl, off, YES) >= 1200) {
+                ctrlLiveCam = candCtrl;
+            }
+        }
+    }
+    if (ctrlLiveCam) {
+        nativeCam = ctrlLiveCam;
+        sCachedNativeCam = ctrlLiveCam;
+    } else if (FFIsUserPtr(sCachedNativeCam) && FFScoreNativeCamera(sCachedNativeCam, off, YES) >= 1200) {
         nativeCam = sCachedNativeCam;
     } else {
         nativeCam = FFFindActiveNativeCamera(procInfo, off, matchGame, curGame);
@@ -3685,7 +3760,7 @@ BOOL FFSceneReadFrame(const FFTargetProcessInfo *procInfo,
         sLastGoodNativeCam = nativeCam;
         sLastGoodW2C = worldToCam;
         sLastGoodProj = projMat;
-        sLastGoodUntilSec = frameNowSec + 1.50;
+        sLastGoodUntilSec = frameNowSec + 0.08;
     }
     FFMat4 viewProj = FFMat4Mul(&projMat, &worldToCam);
 
@@ -3898,6 +3973,7 @@ BOOL FFSceneReadFrame(const FFTargetProcessInfo *procInfo,
             hasRoot = FFReadComponentWorldPos(p, off, &rootWorld);
         }
         BOOL hasRealHead = hasHead;
+        BOOL usedStaleRoot = NO;
         if (!hasRoot && !hasHead) {
             if (poseSlot && poseSlot->expiresAt > frameNowSec) {
                 rootWorld = poseSlot->rootWorld;
@@ -3905,12 +3981,16 @@ BOOL FFSceneReadFrame(const FFTargetProcessInfo *procInfo,
                 hasRoot = YES;
                 hasHead = poseSlot->hasRealHead;
                 hasRealHead = poseSlot->hasRealHead;
+                usedStaleRoot = YES;
             } else {
                 continue;
             }
         }
         if (!hasRoot) rootWorld = (FFVec3){headWorld.x, headWorld.y - 1.65f, headWorld.z};
         if (!hasHead) headWorld = (FFVec3){rootWorld.x, rootWorld.y + 1.65f, rootWorld.z};
+        if (tfCacheHot && poseSlot && !usedStaleRoot && FFV3Dist(rootWorld, poseSlot->rootWorld) > 2.5f) {
+            tfCacheHot = NO;
+        }
 
         float dist = FFV3Dist(camPos, rootWorld);
         if (dist > espMaxDist) continue;
@@ -3919,9 +3999,9 @@ BOOL FFSceneReadFrame(const FFTargetProcessInfo *procInfo,
         float quickHW = 0.0f, quickRW = 0.0f;
         BOOL projHead = FFProjectWorldToScreen(&viewProj, headWorld, screenPts, &quickHead, &quickHW);
         BOOL projRoot = FFProjectWorldToScreen(&viewProj, rootWorld, screenPts, &quickRoot, &quickRW);
-        BOOL enemyNearScreen = NO;
-        if (projHead || projRoot) {
-            CGFloat m = fmax(160.0, (CGFloat)baseFovRadius + 80.0);
+        BOOL enemyNearScreen = (dist <= 15.0f);
+        if (!enemyNearScreen && (projHead || projRoot)) {
+            CGFloat m = fmax(240.0, (CGFloat)baseFovRadius + 140.0);
             BOOL headOn = (projHead && quickHW > 0.20f &&
                            quickHead.x >= -m && quickHead.x <= screenPts.width + m &&
                            quickHead.y >= -m && quickHead.y <= screenPts.height + m);
@@ -3938,6 +4018,7 @@ BOOL FFSceneReadFrame(const FFTargetProcessInfo *procInfo,
         int32_t poseTfIdx[FFBoneCount];
         for (NSUInteger b = 0; b < FFBoneCount; ++b) poseTfIdx[b] = -1;
         BOOL poseValid[FFBoneCount] = {NO};
+        BOOL poseFresh[FFBoneCount] = {NO};
         BOOL wantAimOrSilent = (useAimbot || useSilent);
         BOOL needDictBones = (enemyNearScreen && settings &&
                               (settings->showSkeleton || (wantAimOrSilent && (settings->aimBone > 0 || settings->randomBoneEnabled))));
@@ -3949,42 +4030,61 @@ BOOL FFSceneReadFrame(const FFTargetProcessInfo *procInfo,
                     if (poseSlot->poseTfAccess[b] && poseSlot->poseTfIdx[b] >= 0 &&
                         FFReadHierarchyIndexWorldPos(poseSlot->poseTfAccess[b], poseSlot->poseTfIdx[b], &posePos[b])) {
                         poseValid[b] = YES;
+                        poseFresh[b] = YES;
                         poseNodePtrs[b] = poseSlot->poseNodePtrs[b];
                         poseTfAccess[b] = poseSlot->poseTfAccess[b];
                         poseTfIdx[b] = poseSlot->poseTfIdx[b];
                         validCachedBones++;
                     }
                 }
-                if (validCachedBones >= 6) usedCachedRefs = YES;
+                if (validCachedBones >= 6) {
+                    usedCachedRefs = YES;
+                    // Ensure recovered chains (Spine/Legs/Shoulders) also possess live TransformHierarchy refs
+                    if (!poseValid[FFBoneSpine] || !poseValid[FFBoneLeftThigh] || !poseValid[FFBoneLeftKnee] ||
+                        !poseValid[FFBoneRightThigh] || !poseValid[FFBoneRightKnee] ||
+                        (!poseValid[FFBoneLeftShoulder] && !poseValid[FFBoneRightShoulder])) {
+                        FFRecoverSkeletonFromHierarchy(off, poseNodePtrs, posePos, poseValid, poseTfAccess, poseTfIdx);
+                        for (NSUInteger b = 0; b < FFBoneRoot; ++b) {
+                            if (poseValid[b] && poseTfAccess[b] && poseTfIdx[b] >= 0) {
+                                poseFresh[b] = YES;
+                            } else if (!poseFresh[b]) {
+                                poseValid[b] = NO;
+                            }
+                        }
+                    }
+                } else {
+                    memset(poseValid, 0, sizeof(poseValid));
+                    memset(poseFresh, 0, sizeof(poseFresh));
+                    memset(poseTfAccess, 0, sizeof(poseTfAccess));
+                    for (NSUInteger b = 0; b < FFBoneCount; ++b) poseTfIdx[b] = -1;
+                }
             }
             if (!usedCachedRefs) {
                 FFGetPlayerBoneDictNodes(p, procInfo->pid, off, dictNodes);
                 for (NSUInteger b = 0; b < FFBoneRoot; ++b) {
                     poseValid[b] = FFReadPlayerBonePosAndNode(p, off, dictNodes, (FFBoneSlot)b,
                                                               &posePos[b], &poseNodePtrs[b]);
-                    if (poseValid[b] && poseNodePtrs[b]) {
-                        FFReadTransformHierarchyRef(poseNodePtrs[b], off, &poseTfAccess[b], &poseTfIdx[b]);
+                    if (poseValid[b]) {
+                        poseFresh[b] = YES;
+                        if (poseNodePtrs[b]) {
+                            FFReadTransformHierarchyRef(poseNodePtrs[b], off, &poseTfAccess[b], &poseTfIdx[b]);
+                        }
                     }
                 }
                 if (!poseValid[FFBoneHead] && hasRealHead) {
                     posePos[FFBoneHead] = headWorld;
                     poseValid[FFBoneHead] = YES;
+                    poseFresh[FFBoneHead] = YES;
                     poseNodePtrs[FFBoneHead] = headNodePtr;
                     poseTfAccess[FFBoneHead] = headTfAccess;
                     poseTfIdx[FFBoneHead] = headTfIdx;
                 }
-                FFRecoverSkeletonFromHierarchy(off, poseNodePtrs, posePos, poseValid);
-            }
-            if (poseSlot && poseSlot->expiresAt > frameNowSec &&
-                FFV3Dist(poseSlot->rootWorld, rootWorld) <= 0.35f) {
+                FFRecoverSkeletonFromHierarchy(off, poseNodePtrs, posePos, poseValid, poseTfAccess, poseTfIdx);
                 for (NSUInteger b = 0; b < FFBoneRoot; ++b) {
-                    if (!poseValid[b] && poseSlot->poseValid[b] &&
-                        FFV3Dist(poseSlot->posePos[b], rootWorld) <= 1.85f) {
-                        posePos[b] = poseSlot->posePos[b];
-                        poseValid[b] = YES;
-                    }
+                    if (poseValid[b]) poseFresh[b] = YES;
                 }
             }
+            // Never copy stale poseSlot->posePos into moving bots: stale world coords create trailing ghost lines.
             FFSanitizePoseBones(rootWorld, posePos, poseValid);
         }
         if (!poseSlot && emptyPoseSlot >= 0) {
@@ -3999,20 +4099,22 @@ BOOL FFSceneReadFrame(const FFTargetProcessInfo *procInfo,
                 for (NSUInteger b = 0; b < FFBoneCount; ++b) poseSlot->poseTfIdx[b] = -1;
             }
             poseSlot->playerPtr = p;
-            poseSlot->expiresAt = frameNowSec + 0.25;
+            if (!usedStaleRoot) {
+                poseSlot->expiresAt = frameNowSec + 0.08;
+                poseSlot->headWorld = headWorld;
+                poseSlot->rootWorld = rootWorld;
+                poseSlot->hasRealHead = hasRealHead;
+            }
             if (!tfCacheHot || freshSlot) {
                 poseSlot->tfRefExpiresAt = frameNowSec + 3.50;
             }
-            poseSlot->headWorld = headWorld;
-            poseSlot->rootWorld = rootWorld;
-            poseSlot->hasRealHead = hasRealHead;
             if (rootNodePtr) poseSlot->rootNodePtr = rootNodePtr;
             if (headNodePtr) poseSlot->headNodePtr = headNodePtr;
             if (rootTfAccess && rootTfIdx >= 0) { poseSlot->rootTfAccess = rootTfAccess; poseSlot->rootTfIdx = rootTfIdx; }
             if (headTfAccess && headTfIdx >= 0) { poseSlot->headTfAccess = headTfAccess; poseSlot->headTfIdx = headTfIdx; }
             if (needDictBones) {
                 for (NSUInteger b = 0; b < FFBoneRoot; ++b) {
-                    if (poseValid[b]) {
+                    if (poseFresh[b] && poseValid[b]) {
                         poseSlot->posePos[b] = posePos[b];
                         poseSlot->poseValid[b] = YES;
                         if (poseNodePtrs[b]) poseSlot->poseNodePtrs[b] = poseNodePtrs[b];
@@ -4020,7 +4122,7 @@ BOOL FFSceneReadFrame(const FFTargetProcessInfo *procInfo,
                             poseSlot->poseTfAccess[b] = poseTfAccess[b];
                             poseSlot->poseTfIdx[b] = poseTfIdx[b];
                         }
-                    } else if (!freshSlot) {
+                    } else {
                         poseSlot->poseValid[b] = NO;
                     }
                 }
@@ -4308,18 +4410,39 @@ BOOL FFSceneReadFrame(const FFTargetProcessInfo *procInfo,
         FFClearSilentAimTarget(procInfo->pid, localPlayer, followCam, off);
     }
 
-    // 7. Re-read native camera WorldToCamera + enemy root/head/skeleton transforms together right before 2D projection
+    // 7. Re-read native camera Proj + WorldToCamera AND enemy root/head/skeleton transforms together right before 2D projection
     if (pendingCount > 0) {
         FFTfBeginFrameCache();
-        FFMat4 freshW2C = {0};
-        if (FFProcMemRead(nativeCam + off->cameraWorldToCamOffset, &freshW2C, sizeof(freshW2C)) &&
-            isfinite(freshW2C.m[0]) && isfinite(freshW2C.m[12]) && isfinite(freshW2C.m[13]) && isfinite(freshW2C.m[14])) {
-            viewProj = FFMat4Mul(&projMat, &freshW2C);
+        FFMat4 freshW2C = {0}, freshProj = {0};
+        BOOL fw2cOK = FFProcMemRead(nativeCam + off->cameraWorldToCamOffset, &freshW2C, sizeof(freshW2C));
+        BOOL fprojOK = FFProcMemRead(nativeCam + off->cameraProjectionOffset, &freshProj, sizeof(freshProj));
+        if (!fw2cOK || !fprojOK) {
+            FFProcMemFlushTLB();
+            if (!fw2cOK) fw2cOK = FFProcMemRead(nativeCam + off->cameraWorldToCamOffset, &freshW2C, sizeof(freshW2C));
+            if (!fprojOK) fprojOK = FFProcMemRead(nativeCam + off->cameraProjectionOffset, &freshProj, sizeof(freshProj));
+        }
+        BOOL validFreshProj = (fprojOK && isfinite(freshProj.m[0]) && isfinite(freshProj.m[5]) &&
+                               fabsf(freshProj.m[0]) >= 0.05f && fabsf(freshProj.m[5]) >= 0.05f);
+        BOOL validFreshW2C = (fw2cOK && isfinite(freshW2C.m[0]) && isfinite(freshW2C.m[12]) &&
+                              isfinite(freshW2C.m[13]) && isfinite(freshW2C.m[14]));
+        if (validFreshProj) {
+            projMat = freshProj;
+            sLastGoodProj = freshProj;
+        }
+        if (validFreshW2C) {
+            worldToCam = freshW2C;
+            sLastGoodW2C = freshW2C;
             outScene->cameraPos = (FFVec3){
                 -(freshW2C.m[0] * freshW2C.m[12] + freshW2C.m[1] * freshW2C.m[13] + freshW2C.m[2] * freshW2C.m[14]),
                 -(freshW2C.m[4] * freshW2C.m[12] + freshW2C.m[5] * freshW2C.m[13] + freshW2C.m[6] * freshW2C.m[14]),
                 -(freshW2C.m[8] * freshW2C.m[12] + freshW2C.m[9] * freshW2C.m[13] + freshW2C.m[10] * freshW2C.m[14]),
             };
+        }
+        if (validFreshProj || validFreshW2C) {
+            viewProj = FFMat4Mul(&projMat, &worldToCam);
+            if (validFreshProj && validFreshW2C) {
+                sLastGoodUntilSec = FFNowSeconds() + 0.08;
+            }
         }
         int refreshCap = pendingCount;
         BOOL wantSkelRefresh = (settings && settings->showSkeleton);

@@ -1072,12 +1072,14 @@ static void AstraRunGameTickAsync(void) {
                                        gInMatchMetaAttempts < 6 &&
                                        gInMatchStagnantAttempts < 2 &&
                                        (nowMs - gLastInMatchMetaMs) >= 3000);
-            uint64_t retryIntervalMs = (sCombatProbeAttempts < 3) ? 3000ULL : 7000ULL;
+            uint64_t retryIntervalMs = (sCombatProbeAttempts < 3) ? 3000ULL : 6000ULL;
             BOOL wantCombatProbe = ((!offSnap.hasFullCombatTunings ||
+                                     offSnap.silentGadgetFn == 0 ||
+                                     offSnap.weaponOrigAimFn == 0 ||
                                      offSnap.attrShootNoReloadOffset == 0 ||
                                      offSnap.attrReloadScaleOffset == 0 ||
                                      (offSnap.reloadScaleIsFdiv == 0 && sCombatProbeAttempts < 2)) &&
-                                    (sCombatProbeAttempts < 3) &&
+                                    (sCombatProbeAttempts < 8) &&
                                     (nowMs - sLastCombatProbeMs >= retryIntervalMs));
 
             if ((wantInMatchUpgrade || wantCombatProbe) && !scene.localFiring && !atomic_load(&gLocalFiringNow) && gMetaQueue) {

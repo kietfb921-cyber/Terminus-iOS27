@@ -137,7 +137,7 @@ void HUDBuildVectorFrame(const FFSceneSnapshot *scene,
 
     CGPoint topCenter = CGPointMake(logicalW * 0.5, 0.0);
     CGRect screenRect = CGRectMake(0.0, 0.0, logicalW, logicalH);
-    CGRect boxCenterSafe = CGRectInset(screenRect, -4.0, -4.0);
+    CGRect boxCenterSafe = CGRectInset(screenRect, -4.0, -4.0); // overridden per box below for close foreground actors
 
     HUDCandEnemy cands[FF_MAX_PLAYERS];
     int candCount = 0;
@@ -151,11 +151,11 @@ void HUDBuildVectorFrame(const FFSceneSnapshot *scene,
                       isfinite(box.origin.x) && isfinite(box.origin.y) &&
                       isfinite(box.size.width) && isfinite(box.size.height) &&
                       box.size.width >= 2.0 && box.size.height >= 4.0 &&
-                      box.size.width < 1200.0 && box.size.height < 1400.0;
+                      box.size.width < 2400.0 && box.size.height < 2600.0;
         if (!hasBox && (p->hasHead || p->hasRoot)) {
             CGPoint anchor = p->hasHead ? p->headScreen : p->rootScreen;
             if (!HUDIsPointPlausible(anchor)) continue;
-            CGFloat estH = fmax(16.0, fmin(180.0, 260.0 / fmax(1.5, (double)p->distanceMeters)));
+            CGFloat estH = fmax(16.0, fmin(420.0, 260.0 / fmax(0.8, (double)p->distanceMeters)));
             CGFloat estW = estH * 0.54;
             box = CGRectMake(anchor.x - estW * 0.5,
                              p->hasHead ? anchor.y : (anchor.y - estH),
@@ -166,15 +166,19 @@ void HUDBuildVectorFrame(const FFSceneSnapshot *scene,
         if (!hasBox) continue;
 
         CGPoint boxCenter = CGPointMake(CGRectGetMidX(box), CGRectGetMidY(box));
+        CGRect perBoxCenterSafe = CGRectInset(screenRect,
+                                              -fmax(16.0, CGRectGetWidth(box) * 0.55),
+                                              -fmax(16.0, CGRectGetHeight(box) * 0.55));
+        (void)boxCenterSafe;
         BOOL boxInView = CGRectIntersectsRect(box, screenRect) &&
-                         HUDRectContainsPoint(boxCenterSafe, boxCenter);
+                         HUDRectContainsPoint(perBoxCenterSafe, boxCenter);
         if (!boxInView) continue;
 
         BOOL hasTracer = NO;
         CGPoint tp0 = CGPointZero, tp1 = CGPointZero;
         if (settings->showLine) {
             CGPoint targetTop = CGPointMake(CGRectGetMidX(box), CGRectGetMinY(box));
-            if (HUDIsPointPlausible(targetTop) && HUDRectContainsPoint(screenRect, targetTop)) {
+            if (HUDIsPointPlausible(targetTop)) {
                 tp0 = topCenter;
                 tp1 = targetTop;
                 if (HUDClipSegmentToRect(&tp0, &tp1, screenRect)) {
