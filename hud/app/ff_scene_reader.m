@@ -4410,40 +4410,10 @@ BOOL FFSceneReadFrame(const FFTargetProcessInfo *procInfo,
         FFClearSilentAimTarget(procInfo->pid, localPlayer, followCam, off);
     }
 
-    // 7. Re-read native camera Proj + WorldToCamera AND enemy root/head/skeleton transforms together right before 2D projection
+    // 7. Refresh enemy transforms FIRST, then read fresh Proj + WorldToCamera LAST right before 2D projection
+    // so fast camera panning has near-zero angular lag between matrix read and SpringBoard frame publish.
     if (pendingCount > 0) {
         FFTfBeginFrameCache();
-        FFMat4 freshW2C = {0}, freshProj = {0};
-        BOOL fw2cOK = FFProcMemRead(nativeCam + off->cameraWorldToCamOffset, &freshW2C, sizeof(freshW2C));
-        BOOL fprojOK = FFProcMemRead(nativeCam + off->cameraProjectionOffset, &freshProj, sizeof(freshProj));
-        if (!fw2cOK || !fprojOK) {
-            FFProcMemFlushTLB();
-            if (!fw2cOK) fw2cOK = FFProcMemRead(nativeCam + off->cameraWorldToCamOffset, &freshW2C, sizeof(freshW2C));
-            if (!fprojOK) fprojOK = FFProcMemRead(nativeCam + off->cameraProjectionOffset, &freshProj, sizeof(freshProj));
-        }
-        BOOL validFreshProj = (fprojOK && isfinite(freshProj.m[0]) && isfinite(freshProj.m[5]) &&
-                               fabsf(freshProj.m[0]) >= 0.05f && fabsf(freshProj.m[5]) >= 0.05f);
-        BOOL validFreshW2C = (fw2cOK && isfinite(freshW2C.m[0]) && isfinite(freshW2C.m[12]) &&
-                              isfinite(freshW2C.m[13]) && isfinite(freshW2C.m[14]));
-        if (validFreshProj) {
-            projMat = freshProj;
-            sLastGoodProj = freshProj;
-        }
-        if (validFreshW2C) {
-            worldToCam = freshW2C;
-            sLastGoodW2C = freshW2C;
-            outScene->cameraPos = (FFVec3){
-                -(freshW2C.m[0] * freshW2C.m[12] + freshW2C.m[1] * freshW2C.m[13] + freshW2C.m[2] * freshW2C.m[14]),
-                -(freshW2C.m[4] * freshW2C.m[12] + freshW2C.m[5] * freshW2C.m[13] + freshW2C.m[6] * freshW2C.m[14]),
-                -(freshW2C.m[8] * freshW2C.m[12] + freshW2C.m[9] * freshW2C.m[13] + freshW2C.m[10] * freshW2C.m[14]),
-            };
-        }
-        if (validFreshProj || validFreshW2C) {
-            viewProj = FFMat4Mul(&projMat, &worldToCam);
-            if (validFreshProj && validFreshW2C) {
-                sLastGoodUntilSec = FFNowSeconds() + 0.08;
-            }
-        }
         int refreshCap = pendingCount;
         BOOL wantSkelRefresh = (settings && settings->showSkeleton);
         for (int ri = 0; ri < refreshCap; ++ri) {
@@ -4474,6 +4444,38 @@ BOOL FFSceneReadFrame(const FFTargetProcessInfo *procInfo,
                     }
                 }
                 FFSanitizePoseBones(it->rootWorld, it->bonesWorld, it->boneValid);
+            }
+        }
+
+        FFMat4 freshW2C = {0}, freshProj = {0};
+        BOOL fw2cOK = FFProcMemRead(nativeCam + off->cameraWorldToCamOffset, &freshW2C, sizeof(freshW2C));
+        BOOL fprojOK = FFProcMemRead(nativeCam + off->cameraProjectionOffset, &freshProj, sizeof(freshProj));
+        if (!fw2cOK || !fprojOK) {
+            FFProcMemFlushTLB();
+            if (!fw2cOK) fw2cOK = FFProcMemRead(nativeCam + off->cameraWorldToCamOffset, &freshW2C, sizeof(freshW2C));
+            if (!fprojOK) fprojOK = FFProcMemRead(nativeCam + off->cameraProjectionOffset, &freshProj, sizeof(freshProj));
+        }
+        BOOL validFreshProj = (fprojOK && isfinite(freshProj.m[0]) && isfinite(freshProj.m[5]) &&
+                               fabsf(freshProj.m[0]) >= 0.05f && fabsf(freshProj.m[5]) >= 0.05f);
+        BOOL validFreshW2C = (fw2cOK && isfinite(freshW2C.m[0]) && isfinite(freshW2C.m[12]) &&
+                              isfinite(freshW2C.m[13]) && isfinite(freshW2C.m[14]));
+        if (validFreshProj) {
+            projMat = freshProj;
+            sLastGoodProj = freshProj;
+        }
+        if (validFreshW2C) {
+            worldToCam = freshW2C;
+            sLastGoodW2C = freshW2C;
+            outScene->cameraPos = (FFVec3){
+                -(freshW2C.m[0] * freshW2C.m[12] + freshW2C.m[1] * freshW2C.m[13] + freshW2C.m[2] * freshW2C.m[14]),
+                -(freshW2C.m[4] * freshW2C.m[12] + freshW2C.m[5] * freshW2C.m[13] + freshW2C.m[6] * freshW2C.m[14]),
+                -(freshW2C.m[8] * freshW2C.m[12] + freshW2C.m[9] * freshW2C.m[13] + freshW2C.m[10] * freshW2C.m[14]),
+            };
+        }
+        if (validFreshProj || validFreshW2C) {
+            viewProj = FFMat4Mul(&projMat, &worldToCam);
+            if (validFreshProj && validFreshW2C) {
+                sLastGoodUntilSec = FFNowSeconds() + 0.08;
             }
         }
     }

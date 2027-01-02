@@ -1280,7 +1280,7 @@ typedef struct {
     uint64_t assemblyCSharpMethodPtrs;
     uint32_t assemblyCSharpMethodCount;
     uint64_t acCodeGenModuleVA;
-    FFIL2CPPCgmEntry cgModules[64];
+    FFIL2CPPCgmEntry cgModules[256];
     uint32_t cgModuleCount;
 
     // Lazy 16KB VA-aligned metadata page caches (freed when FFResolveDynamicOffsets exits; 0=unqueried, 1=loaded, no negative poisoning)
@@ -1699,16 +1699,16 @@ static BOOL FFInitIL2CPPContext(const FFTargetProcessInfo *pi,
             if (!strstr(nm, ".dll") && strcmp(nm, "__main__") != 0) break;
             tblStart -= 8;
         }
-        uint32_t maxSlots = (ctx->imgCount > 0 && ctx->imgCount <= 256) ? ctx->imgCount : 128U;
-        for (uint32_t si = 0; si < maxSlots && tblStart + (uint64_t)si * 8ULL + 8 <= mr->dataConstEnd && ctx->cgModuleCount < 64U; ++si) {
+        uint32_t maxSlots = (ctx->imgCount > 0 && ctx->imgCount <= 256) ? ctx->imgCount : 256U;
+        for (uint32_t si = 0; si < maxSlots && tblStart + (uint64_t)si * 8ULL + 8 <= mr->dataConstEnd && ctx->cgModuleCount < 256U; ++si) {
             uint64_t mod = 0, nmPtr = 0, mptrs = 0;
             uint32_t mcnt = 0;
             if (!FFProcReadU64Retry(tblStart + (uint64_t)si * 8ULL, &mod) ||
                 mod < lowerDataBound || mod >= upperDataBound) break;
             if (!FFProcReadU64Retry(mod, &nmPtr) ||
-                nmPtr < mr->cstringStart || nmPtr >= mr->cstringEnd) break;
+                nmPtr < mr->cstringStart || nmPtr >= mr->cstringEnd) continue;
             char nm[64] = {0};
-            if (!FFProcReadCString(nmPtr, nm, sizeof(nm)) || nm[0] == '\0') break;
+            if (!FFProcReadCString(nmPtr, nm, sizeof(nm)) || nm[0] == '\0') continue;
             if (FFProcReadU32Retry(mod + 8, &mcnt) && FFProcReadU64Retry(mod + 16, &mptrs) &&
                 mcnt > 0 && mptrs >= mr->ufBase && mptrs < upperDataBound) {
                 FFIL2CPPCgmEntry *ce = &ctx->cgModules[ctx->cgModuleCount++];
@@ -3258,7 +3258,7 @@ static void FFResolveSilentAimAndAmmoOffsets(const FFIL2CPPContext *ctx,
         if (ftid == UINT32_MAX) continue;
         for (int imIdx = 0; imIdx < imgCnt && ioOffsets->silentGadgetFn == 0; ++imIdx) {
             const FFCodeGenImg *img = &imgs[imIdx];
-            if (ftid < img->typeStart || ftid >= img->typeEnd) continue;
+            if (!img->isCoreUnity || ftid < img->typeStart || ftid >= img->typeEnd) continue;
             fastImgHits++;
             uint32_t vu[24] = {0};
             if (!FFReadTypeDef(ctx, ftid, vu)) continue;

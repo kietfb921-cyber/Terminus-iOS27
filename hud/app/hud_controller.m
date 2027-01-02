@@ -922,7 +922,7 @@ static void AstraRunGameTickAsync(void) {
                             AstraEmitLog([NSString stringWithFormat:@"[Offsets] Sẵn sàng (%@)",
                                           snapOff.resolvedSourceSummary ?: (snapOff.fromDynamicResolver ? @"Động" : @"Baseline")]);
                         }
-                        if (hasMeta && gDidAutoDumpPID != gGameProc.pid) {
+                        if (hasMeta && gDidAutoDumpPID != gGameProc.pid && !atomic_load(&gLastInMatch)) {
                             gDidAutoDumpPID = gGameProc.pid;
                             AstraEmitLog(@"[RAM-DUMP] AUTO #1 (Sau khi lấy metadata động):");
                             FFSceneDumpRAM(&gGameProc, &snapOff, ^(NSString *line) {
