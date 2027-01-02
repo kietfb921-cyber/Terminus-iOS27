@@ -2125,6 +2125,7 @@ static BOOL FFTryDecodeVec4GetterGadget(uint64_t fnAddr,
     uint32_t rFlagReg = 31;
     uint32_t rFlagVal = 0;
     BOOL     rFlagReady = NO;
+    BOOL     rFlagIsMethodInit = NO;
 
     // Track 4 float lanes (v0..v31 x 4) and 32 SP spill slots (0..124B)
     uint8_t  sKind[32][4] = {{0}};
@@ -2454,6 +2455,7 @@ static BOOL FFTryDecodeVec4GetterGadget(uint64_t fnAddr,
                     rFlagReg = rt;
                     rFlagVal = 0;
                     rFlagReady = NO;
+                    rFlagIsMethodInit = NO;
                     if (FFProcMemReadRetry(rTI[rn], &clsPtr, sizeof(clsPtr))) {
                         clsPtr &= 0x0000ffffffffffffULL;
                         if (clsPtr >= 0x100000000ULL && clsPtr < 0x0000800000000000ULL &&
@@ -2469,10 +2471,12 @@ static BOOL FFTryDecodeVec4GetterGadget(uint64_t fnAddr,
                     rFlagReg = rt;
                     rFlagVal = 0;
                     rFlagReady = NO;
+                    rFlagIsMethodInit = NO;
                     if (flagAddr >= lowerData && flagAddr < upperData &&
                         FFProcMemReadRetry(flagAddr, &flagVal, isByte ? 1U : 4U)) {
                         rFlagVal = flagVal;
                         rFlagReady = YES;
+                        rFlagIsMethodInit = YES;
                     }
                 } else if (!isByte && (rKind[rn] == R_THIS || rKind[rn] == R_SUBPTR || rKind[rn] == R_SF)) {
                     wKind[rt] = (rKind[rn] == R_THIS) ? S_THIS : ((rKind[rn] == R_SUBPTR) ? S_SUBPTR : S_STATIC);
@@ -2492,8 +2496,9 @@ static BOOL FFTryDecodeVec4GetterGadget(uint64_t fnAddr,
             if (imm19 & 0x40000) imm19 -= 0x80000;
             int tgt = i + imm19;
             if (rt == rFlagReg && rFlagReady) {
-                BOOL taken = isNZ ? (rFlagVal != 0) : (rFlagVal == 0);
+                BOOL taken = rFlagIsMethodInit ? isNZ : (isNZ ? (rFlagVal != 0) : (rFlagVal == 0));
                 rFlagReady = NO;
+                rFlagIsMethodInit = NO;
                 if (taken) {
                     if (imm19 <= 0 || tgt >= maxReadInsns) return NO;
                     i = tgt - 1;
@@ -2513,8 +2518,9 @@ static BOOL FFTryDecodeVec4GetterGadget(uint64_t fnAddr,
             int tgt = i + imm14;
             if (rt == rFlagReg && rFlagReady && bit < 32U) {
                 uint32_t bval = (rFlagVal >> bit) & 1U;
-                BOOL taken = isNZ ? (bval != 0) : (bval == 0);
+                BOOL taken = (rFlagIsMethodInit && bit == 0U) ? isNZ : (isNZ ? (bval != 0) : (bval == 0));
                 rFlagReady = NO;
+                rFlagIsMethodInit = NO;
                 if (taken) {
                     if (imm14 <= 0 || tgt >= maxReadInsns) return NO;
                     i = tgt - 1;
@@ -2522,6 +2528,28 @@ static BOOL FFTryDecodeVec4GetterGadget(uint64_t fnAddr,
                 continue;
             }
             return NO;
+        }
+
+        // cmp wN, #0 (subs wzr, wN, #0) or tst wN, #1 (ands wzr, wN, #1) followed by b.eq / b.ne
+        if (((ins & 0xfffffc1fU) == 0x7100001fU || (ins & 0xfffffc1fU) == 0x7200001fU) &&
+            rFlagReady && ((ins >> 5) & 0x1fU) == rFlagReg && (i + 1) < maxReadInsns) {
+            uint32_t nxt = insns[i + 1];
+            if ((nxt & 0xff00001eU) == 0x54000000U) { // b.eq (0) or b.ne (1)
+                BOOL isNE = (nxt & 1U) != 0;
+                int32_t imm19 = (int32_t)((nxt >> 5) & 0x7ffffU);
+                if (imm19 & 0x40000) imm19 -= 0x80000;
+                int tgt = (i + 1) + imm19;
+                BOOL taken = rFlagIsMethodInit ? isNE : (isNE ? (rFlagVal != 0) : (rFlagVal == 0));
+                rFlagReady = NO;
+                rFlagIsMethodInit = NO;
+                if (taken) {
+                    if (imm19 <= 0 || tgt >= maxReadInsns) return NO;
+                    i = tgt - 1;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
         }
 
         // Helper compute base source for SIMD loads (rn != 31 handled after SP block above)
@@ -3221,6 +3249,7 @@ static void FFResolveSilentAimAndAmmoOffsets(const FFIL2CPPContext *ctx,
     }
 
     // 3b. Fast-path Silent Aim gadget (<0.2ms): UnityEngine.Vector4::get_negativeInfinity/positiveInfinity or Color::get_magenta/cyan/gray
+    int fastImgHits = 0, fastFnHits = 0, fastDecHits = 0;
     uint32_t fastTids[2] = {vec4Tid, colorTid};
     static const char *const kFastVec4Getters[2] = {"get_negativeInfinity", "get_positiveInfinity"};
     static const char *const kFastColorGetters[4] = {"get_magenta", "get_cyan", "get_gray", "get_grey"};
@@ -3230,6 +3259,7 @@ static void FFResolveSilentAimAndAmmoOffsets(const FFIL2CPPContext *ctx,
         for (int imIdx = 0; imIdx < imgCnt && ioOffsets->silentGadgetFn == 0; ++imIdx) {
             const FFCodeGenImg *img = &imgs[imIdx];
             if (ftid < img->typeStart || ftid >= img->typeEnd) continue;
+            fastImgHits++;
             uint32_t vu[24] = {0};
             if (!FFReadTypeDef(ctx, ftid, vu)) continue;
             uint32_t mStart = vu[9], mCnt = vu[16] & 0xffffU;
@@ -3249,9 +3279,11 @@ static void FFResolveSilentAimAndAmmoOffsets(const FFIL2CPPContext *ctx,
                     if (!FFProcReadU64Retry(img->methodPtrs + (uint64_t)(rid - 1) * 8ULL, &fn)) continue;
                     if (fn > 0 && fn < 0x10000000ULL) fn += mr->ufBase;
                     if (fn < mr->textStart || fn >= mr->textEnd) continue;
+                    fastFnHits++;
                     FFVec4GadgetInfo gi = {0};
                     if (FFTryDecodeVec4GetterGadget(fn, mr, isPatchedFn, &gi) &&
                         !gi.usedIFix && gi.mode == 3 && gi.staticTiRVA != 0 && gi.vecOff <= 0x2000U) {
+                        fastDecHits++;
                         uint64_t clsPtr = 0, sf = 0;
                         uint32_t cctor = 0;
                         uint64_t words[2] = {0, 0};
@@ -3624,8 +3656,8 @@ static void FFResolveSilentAimAndAmmoOffsets(const FFIL2CPPContext *ctx,
               ioOffsets->silentGadgetStaticTiRVA,
               pickedInfo.usedIFix ? 1 : 0);
     } else {
-        FFLog(logger, @"[SilentProbe-Dbg] imgs=%d 4f=%d dec=%d rej=(%d/%d/%d) isPatched=%#llx",
-              imgCnt, dbg4FCnt, dbgDecCnt, dbgRej1, dbgRej2, dbgRej3, isPatchedFn);
+        FFLog(logger, @"[SilentProbe-Dbg] imgs=%d fast=(%d/%d/%d) 4f=%d dec=%d rej=(%d/%d/%d) isPatched=%#llx",
+              imgCnt, fastImgHits, fastFnHits, fastDecHits, dbg4FCnt, dbgDecCnt, dbgRej1, dbgRej2, dbgRej3, isPatchedFn);
     }
 }
 
