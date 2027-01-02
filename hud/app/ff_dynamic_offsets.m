@@ -2092,10 +2092,16 @@ typedef struct {
     BOOL     usedIFix;
 } FFVec4GadgetInfo;
 
-static BOOL FFTryDecodeVec4GetterGadget(uint64_t fnAddr,
-                                        const FFMachORanges *mr,
-                                        uint64_t isPatchedFn,
-                                        FFVec4GadgetInfo *outInfo) {
+static BOOL FFTryDecodeVec4GetterGadgetEx(uint64_t fnAddr,
+                                          const FFMachORanges *mr,
+                                          uint64_t isPatchedFn,
+                                          uint64_t hintTiRVA,
+                                          uint64_t hintClsPtr,
+                                          uint32_t *outFailInsn,
+                                          int *outFailIdx,
+                                          FFVec4GadgetInfo *outInfo) {
+    if (outFailInsn) *outFailInsn = 0;
+    if (outFailIdx) *outFailIdx = -1;
     if (!fnAddr || !mr || !outInfo) return NO;
     memset(outInfo, 0, sizeof(*outInfo));
     enum { MAX_INSNS = 96 };
@@ -2122,10 +2128,15 @@ static BOOL FFTryDecodeVec4GetterGadget(uint64_t fnAddr,
     uint32_t wPtrOff[32] = {0};
     uint64_t wTI[32] = {0};
 
+    // Upper 32-bit float lane when a 64-bit load (`ldr xD` / `ldur xD` / `ldp x`) loads two contiguous floats
+    uint8_t  wHiKind[32] = {0};
+    int32_t  wHiOff[32] = {0};
+    uint32_t wHiPtrOff[32] = {0};
+    uint64_t wHiTI[32] = {0};
+
     uint32_t rFlagReg = 31;
     uint32_t rFlagVal = 0;
     BOOL     rFlagReady = NO;
-    BOOL     rFlagIsMethodInit = NO;
 
     // Track 4 float lanes (v0..v31 x 4) and 32 SP spill slots (0..124B)
     uint8_t  sKind[32][4] = {{0}};
@@ -2139,6 +2150,7 @@ static BOOL FFTryDecodeVec4GetterGadget(uint64_t fnAddr,
     uint64_t spTI[32][4] = {{0}};
 
     BOOL usedIFix = NO;
+    BOOL usedColdMetaInit = NO;
     int tailHops = 0;
     uint64_t curFnBase = fnAddr;
 
@@ -2147,28 +2159,34 @@ static BOOL FFTryDecodeVec4GetterGadget(uint64_t fnAddr,
         : (mr->dataStart ? mr->dataStart : mr->dataConstStart);
     uint64_t upperData = MAX(mr->dataEnd, mr->dataConstEnd);
 
+    #define FF_FAIL_VEC4(idx_, ins_) do { \
+        if (outFailIdx) *outFailIdx = (idx_); \
+        if (outFailInsn) *outFailInsn = (ins_); \
+        return NO; \
+    } while (0)
+
     for (int i = 0; i < maxReadInsns; ++i) {
         uint32_t ins = insns[i];
         uint64_t pc = curFnBase + (uint64_t)i * 4ULL;
-        if (ins == 0) return NO;
+        if (ins == 0) FF_FAIL_VEC4(i, ins);
 
         // ret / retaa / retab
         if (ins == 0xd65f03c0U || ins == 0xd65f0fffU || ins == 0xd65f0bffU) {
-            if (sKind[0][0] == S_NONE) return NO;
+            if (sKind[0][0] == S_NONE) FF_FAIL_VEC4(i, ins);
             for (int k = 1; k < 4; ++k) {
                 if (sKind[k][0] != sKind[0][0] || sPtrOff[k][0] != sPtrOff[0][0] || sTI[k][0] != sTI[0][0]) {
-                    return NO;
+                    FF_FAIL_VEC4(i, ins);
                 }
-                if (sOff[k][0] != sOff[0][0] + k * 4) return NO;
+                if (sOff[k][0] != sOff[0][0] + k * 4) FF_FAIL_VEC4(i, ins);
             }
             int32_t minVecOff = (sKind[0][0] == S_STATIC) ? 0 : 0x10;
-            if (sOff[0][0] < minVecOff || sOff[0][0] > 0x2000) return NO;
+            if (sOff[0][0] < minVecOff || sOff[0][0] > 0x2000) FF_FAIL_VEC4(i, ins);
             outInfo->mode = sKind[0][0];
             outInfo->ptrOff = sPtrOff[0][0];
             outInfo->vecOff = (uint32_t)sOff[0][0];
             outInfo->usedIFix = usedIFix;
             if (sKind[0][0] == S_STATIC) {
-                if (sTI[0][0] < mr->ufBase) return NO;
+                if (sTI[0][0] < mr->ufBase) FF_FAIL_VEC4(i, ins);
                 outInfo->staticTiRVA = sTI[0][0] - mr->ufBase;
             }
             return YES;
@@ -2184,16 +2202,16 @@ static BOOL FFTryDecodeVec4GetterGadget(uint64_t fnAddr,
             (ins & 0xff8003ffU) == 0x910003fdU) {
             continue;
         }
-        // GPR stp/ldp/str/ldr on SP
-        if (((ins & 0xffe00000U) == 0xa9800000U || (ins & 0xffe00000U) == 0xa9000000U ||
-             (ins & 0xffe00000U) == 0xa8c00000U || (ins & 0xffe00000U) == 0xa9400000U ||
+        // GPR stp/ldp/str/ldr on SP (use 0xffc00000U mask on stp/ldp so negative imm7 prologues match!)
+        if (((ins & 0xffc00000U) == 0xa9800000U || (ins & 0xffc00000U) == 0xa9000000U ||
+             (ins & 0xffc00000U) == 0xa8c00000U || (ins & 0xffc00000U) == 0xa9400000U ||
              (ins & 0xffc00000U) == 0xf9000000U || (ins & 0xffc00000U) == 0xf9400000U ||
              (ins & 0xffc00000U) == 0xb9000000U || (ins & 0xffc00000U) == 0xb9400000U) &&
             ((ins >> 5) & 0x1fU) == 31U) {
             continue;
         }
 
-        // SIMD spills/reloads on SP (rn == 31): str/ldr q/d/s and stp/ldp d
+        // SIMD spills/reloads on SP (rn == 31): str/ldr q/d/s and stp/ldp d/q
         if (((ins >> 5) & 0x1fU) == 31U) {
             if ((ins & 0xffc00000U) == 0x3d800000U) { // str qT, [sp, #uimm*16]
                 uint32_t rt = ins & 0x1fU, slot = ((ins >> 10) & 0xfffU) * 4U;
@@ -2260,12 +2278,14 @@ static BOOL FFTryDecodeVec4GetterGadget(uint64_t fnAddr,
                 continue;
             }
             if ((ins & 0xffc00000U) == 0x6d000000U || (ins & 0xffc00000U) == 0x6d800000U ||
-                (ins & 0xffc00000U) == 0x6cc00000U || (ins & 0xffc00000U) == 0x6d400000U) {
+                (ins & 0xffc00000U) == 0x6cc00000U || (ins & 0xffc00000U) == 0x6d400000U ||
+                (ins & 0xffc00000U) == 0xad000000U || (ins & 0xffc00000U) == 0xad800000U ||
+                (ins & 0xffc00000U) == 0xacc00000U || (ins & 0xffc00000U) == 0xad400000U) {
                 continue;
             }
         }
 
-        // Allow only verified IFix.IsPatched prologue: `bl IsPatched` + `cbz w0, body` / `tbz w0, #0, body`
+        // Allow only verified IFix.IsPatched prologue or known cold metadata-init (when hintClsPtr supplied)
         if ((ins & 0xfc000000U) == 0x94000000U) {
             uint64_t blTgt = 0;
             if (isPatchedFn && (i + 1) < maxReadInsns &&
@@ -2283,17 +2303,25 @@ static BOOL FFTryDecodeVec4GetterGadget(uint64_t fnAddr,
                 }
                 if (brTgt > (i + 1) && brTgt < maxReadInsns) {
                     usedIFix = YES;
-                    for (int r = 0; r <= 18; ++r) { rKind[r] = R_NONE; wKind[r] = S_NONE; }
+                    for (int r = 0; r <= 18; ++r) { rKind[r] = R_NONE; wKind[r] = S_NONE; wHiKind[r] = S_NONE; }
                     rFlagReady = NO;
                     i = brTgt - 1;
                     continue;
                 }
             }
-            return NO;
+            if (hintClsPtr != 0 && hintTiRVA != 0 && !usedColdMetaInit &&
+                rKind[0] == R_TI_ADDR && FFDecodeBL(pc, ins, &blTgt) &&
+                blTgt >= mr->textStart && blTgt < mr->textEnd) {
+                usedColdMetaInit = YES;
+                for (int r = 0; r <= 18; ++r) { rKind[r] = R_NONE; wKind[r] = S_NONE; wHiKind[r] = S_NONE; }
+                rFlagReady = NO;
+                continue;
+            }
+            FF_FAIL_VEC4(i, ins);
         }
         // Disallow any BLR / BR
         if ((ins & 0xfffffc1fU) == 0xd63f0000U || (ins & 0xfffffc1fU) == 0xd61f0000U) {
-            return NO;
+            FF_FAIL_VEC4(i, ins);
         }
 
         // Unconditional forward branch b #imm26 (or single tail-thunk hop at entry)
@@ -2318,7 +2346,17 @@ static BOOL FFTryDecodeVec4GetterGadget(uint64_t fnAddr,
                     continue;
                 }
             }
-            return NO;
+            FF_FAIL_VEC4(i, ins);
+        }
+
+        // movz wD/xD, #imm (clears register tracking; handles metadata index / init flag = 1)
+        if ((ins & 0x7f800000U) == 0x52800000U) {
+            uint32_t rd = ins & 0x1fU;
+            if (rd < 31) {
+                rKind[rd] = R_NONE; rOff[rd] = 0; rPtrOff[rd] = 0; rTI[rd] = 0;
+                wKind[rd] = S_NONE; wHiKind[rd] = S_NONE;
+            }
+            continue;
         }
 
         // adr xD, #imm21 (used for near static TypeInfo / s_Il2CppMethodInitialized)
@@ -2332,6 +2370,7 @@ static BOOL FFTryDecodeVec4GetterGadget(uint64_t fnAddr,
                 rOff[rd] = 0;
                 rPtrOff[rd] = 0;
                 wKind[rd] = S_NONE;
+                wHiKind[rd] = S_NONE;
             }
             continue;
         }
@@ -2347,6 +2386,7 @@ static BOOL FFTryDecodeVec4GetterGadget(uint64_t fnAddr,
                 rOff[rd] = 0;
                 rPtrOff[rd] = 0;
                 wKind[rd] = S_NONE;
+                wHiKind[rd] = S_NONE;
             }
             continue;
         }
@@ -2357,12 +2397,12 @@ static BOOL FFTryDecodeVec4GetterGadget(uint64_t fnAddr,
             uint32_t imm12 = (ins >> 10) & 0xfffU;
             if ((ins & (1U << 22)) != 0) imm12 <<= 12;
             if (rd < 31 && rn < 31) {
-                wKind[rd] = S_NONE;
+                wKind[rd] = S_NONE; wHiKind[rd] = S_NONE;
                 if (rKind[rn] == R_TI_ADDR) {
                     rKind[rd] = R_TI_ADDR;
                     rTI[rd] = rTI[rn] + imm12;
                     rOff[rd] = 0;
-                } else if (rKind[rn] == R_THIS || rKind[rn] == R_SF || rKind[rn] == R_SUBPTR) {
+                } else if (rKind[rn] == R_THIS || rKind[rn] == R_SF || rKind[rn] == R_SUBPTR || rKind[rn] == R_TI_CLS) {
                     rKind[rd] = rKind[rn];
                     rOff[rd] = rOff[rn] + (int32_t)imm12;
                     rPtrOff[rd] = rPtrOff[rn];
@@ -2381,9 +2421,11 @@ static BOOL FFTryDecodeVec4GetterGadget(uint64_t fnAddr,
                 if (rm < 31) {
                     rKind[rd] = rKind[rm]; rOff[rd] = rOff[rm]; rPtrOff[rd] = rPtrOff[rm]; rTI[rd] = rTI[rm];
                     wKind[rd] = wKind[rm]; wOff[rd] = wOff[rm]; wPtrOff[rd] = wPtrOff[rm]; wTI[rd] = wTI[rm];
+                    wHiKind[rd] = wHiKind[rm]; wHiOff[rd] = wHiOff[rm]; wHiPtrOff[rd] = wHiPtrOff[rm]; wHiTI[rd] = wHiTI[rm];
                 } else {
                     rKind[rd] = R_NONE;
                     wKind[rd] = S_NONE;
+                    wHiKind[rd] = S_NONE;
                 }
             }
             continue;
@@ -2394,6 +2436,7 @@ static BOOL FFTryDecodeVec4GetterGadget(uint64_t fnAddr,
             uint32_t rd = ins & 0x1fU, rm = (ins >> 16) & 0x1fU;
             if (rd < 31) {
                 rKind[rd] = R_NONE;
+                wHiKind[rd] = S_NONE;
                 if (rm < 31) {
                     wKind[rd] = wKind[rm]; wOff[rd] = wOff[rm]; wPtrOff[rd] = wPtrOff[rm]; wTI[rd] = wTI[rm];
                 } else {
@@ -2403,14 +2446,56 @@ static BOOL FFTryDecodeVec4GetterGadget(uint64_t fnAddr,
             continue;
         }
 
-        // ldr xD, [xN, #uimm*8]
-        if ((ins & 0xffc00000U) == 0xf9400000U) {
+        // lsr xD, xS, #32 / ubfx xD, xS, #32, #32 (extract upper 32-bit float from 64-bit load)
+        if ((ins & 0xfffffc00U) == 0xd360fc00U) {
+            uint32_t rd = ins & 0x1fU, rn = (ins >> 5) & 0x1fU;
+            if (rd < 31 && rn < 31) {
+                rKind[rd] = R_NONE;
+                wKind[rd] = wHiKind[rn]; wOff[rd] = wHiOff[rn]; wPtrOff[rd] = wHiPtrOff[rn]; wTI[rd] = wHiTI[rn];
+                wHiKind[rd] = S_NONE;
+            }
+            continue;
+        }
+
+        // ldp xT1, xT2, [xN, #simm7*8] (from R_THIS / R_SUBPTR / R_SF -> two 64-bit pairs of 32-bit floats)
+        if ((ins & 0xffc00000U) == 0xa9400000U) {
+            uint32_t rt1 = ins & 0x1fU, rn = (ins >> 5) & 0x1fU, rt2 = (ins >> 10) & 0x1fU;
+            int32_t simm7 = (int32_t)((ins >> 15) & 0x7fU);
+            if (simm7 & 0x40) simm7 -= 0x80;
+            int32_t off = simm7 * 8;
+            if (rn < 31 && (rKind[rn] == R_THIS || rKind[rn] == R_SUBPTR || rKind[rn] == R_SF)) {
+                uint8_t k = (rKind[rn] == R_THIS) ? S_THIS : ((rKind[rn] == R_SUBPTR) ? S_SUBPTR : S_STATIC);
+                if (rt1 < 31) {
+                    rKind[rt1] = R_NONE;
+                    wKind[rt1] = k; wPtrOff[rt1] = rPtrOff[rn]; wTI[rt1] = rTI[rn]; wOff[rt1] = rOff[rn] + off;
+                    wHiKind[rt1] = k; wHiPtrOff[rt1] = rPtrOff[rn]; wHiTI[rt1] = rTI[rn]; wHiOff[rt1] = rOff[rn] + off + 4;
+                }
+                if (rt2 < 31) {
+                    rKind[rt2] = R_NONE;
+                    wKind[rt2] = k; wPtrOff[rt2] = rPtrOff[rn]; wTI[rt2] = rTI[rn]; wOff[rt2] = rOff[rn] + off + 8;
+                    wHiKind[rt2] = k; wHiPtrOff[rt2] = rPtrOff[rn]; wHiTI[rt2] = rTI[rn]; wHiOff[rt2] = rOff[rn] + off + 12;
+                }
+                continue;
+            }
+            FF_FAIL_VEC4(i, ins);
+        }
+
+        // ldr xD, [xN, #uimm*8] OR ldur xD, [xN, #simm9]
+        if ((ins & 0xffc00000U) == 0xf9400000U || (ins & 0xffe00c00U) == 0xf8400000U) {
+            BOOL isUnscaled = ((ins & 0xffe00c00U) == 0xf8400000U);
             uint32_t rt = ins & 0x1fU, rn = (ins >> 5) & 0x1fU;
-            uint32_t imm = ((ins >> 10) & 0xfffU) * 8U;
+            int32_t imm = 0;
+            if (isUnscaled) {
+                imm = (int32_t)((ins >> 12) & 0x1ffU);
+                if (imm & 0x100) imm -= 0x200;
+            } else {
+                imm = (int32_t)(((ins >> 10) & 0xfffU) * 8U);
+            }
             if (rt < 31 && rn < 31) {
                 wKind[rt] = S_NONE;
-                if (rKind[rn] == R_TI_ADDR) {
-                    uint64_t slot = rTI[rn] + imm;
+                wHiKind[rt] = S_NONE;
+                if (rKind[rn] == R_TI_ADDR && imm >= 0) {
+                    uint64_t slot = rTI[rn] + (uint64_t)imm;
                     uint64_t clsPtr = 0;
                     if (slot >= lowerData && slot < upperData &&
                         FFProcMemReadRetry(slot, &clsPtr, sizeof(clsPtr))) {
@@ -2419,21 +2504,37 @@ static BOOL FFTryDecodeVec4GetterGadget(uint64_t fnAddr,
                             rKind[rt] = R_TI_CLS;
                             rTI[rt] = slot;
                             rOff[rt] = 0;
+                        } else if (usedColdMetaInit && hintClsPtr != 0 && hintTiRVA != 0) {
+                            rKind[rt] = R_TI_CLS;
+                            rTI[rt] = mr->ufBase + hintTiRVA;
+                            rOff[rt] = 0;
                         } else {
                             rKind[rt] = R_NONE;
                         }
                     } else {
                         rKind[rt] = R_NONE;
                     }
-                } else if (rKind[rn] == R_TI_CLS && imm == 0xb8U) {
+                } else if (rKind[rn] == R_TI_CLS && (uint32_t)(rOff[rn] + imm) == 0xb8U) {
                     rKind[rt] = R_SF;
                     rTI[rt] = rTI[rn];
                     rOff[rt] = 0;
-                } else if (rKind[rn] == R_THIS && (uint32_t)(rOff[rn] + (int32_t)imm) >= 0x10U &&
-                           (uint32_t)(rOff[rn] + (int32_t)imm) < 0x1000U) {
-                    rKind[rt] = R_SUBPTR;
-                    rPtrOff[rt] = (uint32_t)(rOff[rn] + (int32_t)imm);
-                    rOff[rt] = 0;
+                } else if (rKind[rn] == R_THIS) {
+                    int32_t eoff = rOff[rn] + imm;
+                    if (eoff >= 0x10 && eoff < 0x1000) {
+                        rKind[rt] = R_SUBPTR;
+                        rPtrOff[rt] = (uint32_t)eoff;
+                        rOff[rt] = 0;
+                    } else {
+                        rKind[rt] = R_NONE;
+                    }
+                    wKind[rt] = S_THIS; wPtrOff[rt] = 0; wTI[rt] = 0; wOff[rt] = eoff;
+                    wHiKind[rt] = S_THIS; wHiPtrOff[rt] = 0; wHiTI[rt] = 0; wHiOff[rt] = eoff + 4;
+                } else if (rKind[rn] == R_SUBPTR || rKind[rn] == R_SF) {
+                    uint8_t k = (rKind[rn] == R_SUBPTR) ? S_SUBPTR : S_STATIC;
+                    int32_t eoff = rOff[rn] + imm;
+                    rKind[rt] = R_NONE;
+                    wKind[rt] = k; wPtrOff[rt] = rPtrOff[rn]; wTI[rt] = rTI[rn]; wOff[rt] = eoff;
+                    wHiKind[rt] = k; wHiPtrOff[rt] = rPtrOff[rn]; wHiTI[rt] = rTI[rn]; wHiOff[rt] = eoff + 4;
                 } else {
                     rKind[rt] = R_NONE;
                 }
@@ -2441,54 +2542,67 @@ static BOOL FFTryDecodeVec4GetterGadget(uint64_t fnAddr,
             continue;
         }
 
-        // ldrb wD, [xN, #imm12] or ldr wD, [xN, #imm12*4]
-        if ((ins & 0xffc00000U) == 0x39400000U || (ins & 0xffc00000U) == 0xb9400000U) {
-            BOOL isByte = ((ins & 0xffc00000U) == 0x39400000U);
+        // ldrb/ldr wD, [xN, #imm] AND ldar/ldarb/ldapr/ldaprb wD, [xN]
+        if ((ins & 0xffc00000U) == 0x39400000U || (ins & 0xffc00000U) == 0xb9400000U ||
+            (ins & 0xfffffc00U) == 0x88dffc00U || (ins & 0xfffffc00U) == 0x08dffc00U ||
+            (ins & 0xfffffc00U) == 0xb8bfc000U || (ins & 0xfffffc00U) == 0x38bfc000U) {
+            BOOL isAcquire = ((ins & 0x3f000000U) == 0x08000000U || (ins & 0x3f000000U) == 0x38000000U) &&
+                             ((ins & 0xff000000U) != 0x39000000U && (ins & 0xff000000U) != 0xb9000000U);
+            BOOL isByte = isAcquire
+                ? (((ins >> 30) & 3U) == 0U)
+                : ((ins & 0xffc00000U) == 0x39400000U);
             uint32_t rt = ins & 0x1fU, rn = (ins >> 5) & 0x1fU;
-            uint32_t imm = ((ins >> 10) & 0xfffU) * (isByte ? 1U : 4U);
+            int32_t imm = isAcquire ? 0 : (int32_t)(((ins >> 10) & 0xfffU) * (isByte ? 1U : 4U));
             if (rt < 31 && rn < 31) {
                 rKind[rt] = R_NONE;
                 wKind[rt] = S_NONE;
-                if (rKind[rn] == R_TI_CLS && imm >= 0x80U && imm < 0x200U) {
+                wHiKind[rt] = S_NONE;
+                int32_t effImm = rOff[rn] + imm;
+                if (rKind[rn] == R_TI_CLS && effImm >= 0x80 && effImm < 0x200) {
                     uint64_t clsPtr = 0;
                     uint32_t flagVal = 0;
                     rFlagReg = rt;
                     rFlagVal = 0;
                     rFlagReady = NO;
-                    rFlagIsMethodInit = NO;
                     if (FFProcMemReadRetry(rTI[rn], &clsPtr, sizeof(clsPtr))) {
                         clsPtr &= 0x0000ffffffffffffULL;
                         if (clsPtr >= 0x100000000ULL && clsPtr < 0x0000800000000000ULL &&
-                            FFProcMemReadRetry(clsPtr + imm, &flagVal, isByte ? 1U : 4U)) {
+                            FFProcMemReadRetry(clsPtr + (uint64_t)effImm, &flagVal, isByte ? 1U : 4U)) {
                             rFlagVal = flagVal;
                             rFlagReady = YES;
                         }
                     }
-                } else if (rKind[rn] == R_TI_ADDR) {
+                } else if (rKind[rn] == R_TI_ADDR && imm >= 0) {
                     // IL2CPP `s_Il2CppMethodInitialized` guard (1B or 4B) before `bl il2cpp_codegen_initialize_runtime_metadata`
-                    uint64_t flagAddr = rTI[rn] + imm;
+                    uint64_t flagAddr = rTI[rn] + (uint64_t)imm;
                     uint32_t flagVal = 0;
                     rFlagReg = rt;
                     rFlagVal = 0;
                     rFlagReady = NO;
-                    rFlagIsMethodInit = NO;
                     if (flagAddr >= lowerData && flagAddr < upperData &&
                         FFProcMemReadRetry(flagAddr, &flagVal, isByte ? 1U : 4U)) {
                         rFlagVal = flagVal;
                         rFlagReady = YES;
-                        rFlagIsMethodInit = YES;
                     }
                 } else if (!isByte && (rKind[rn] == R_THIS || rKind[rn] == R_SUBPTR || rKind[rn] == R_SF)) {
                     wKind[rt] = (rKind[rn] == R_THIS) ? S_THIS : ((rKind[rn] == R_SUBPTR) ? S_SUBPTR : S_STATIC);
                     wPtrOff[rt] = rPtrOff[rn];
                     wTI[rt] = rTI[rn];
-                    wOff[rt] = rOff[rn] + (int32_t)imm;
+                    wOff[rt] = effImm;
                 }
             }
             continue;
         }
 
-        // cbz / cbnz wT, #imm19 (evaluate live TypeInfo init flags or method-init guard)
+        // Allow writing initialized flag byte back only when cold init fallback is active
+        if (usedColdMetaInit && ((ins & 0xffc00000U) == 0x39000000U || (ins & 0xfffffc00U) == 0x089ffc00U)) {
+            uint32_t rn = (ins >> 5) & 0x1fU;
+            if (rn < 31 && rKind[rn] == R_TI_ADDR) {
+                continue;
+            }
+        }
+
+        // cbz / cbnz wT, #imm19 (evaluate ACTUAL live TypeInfo init flags / method-init guard!)
         if ((ins & 0x7e000000U) == 0x34000000U) {
             uint32_t rt = ins & 0x1fU;
             BOOL isNZ = ((ins >> 24) & 1U) != 0;
@@ -2496,19 +2610,18 @@ static BOOL FFTryDecodeVec4GetterGadget(uint64_t fnAddr,
             if (imm19 & 0x40000) imm19 -= 0x80000;
             int tgt = i + imm19;
             if (rt == rFlagReg && rFlagReady) {
-                BOOL taken = rFlagIsMethodInit ? isNZ : (isNZ ? (rFlagVal != 0) : (rFlagVal == 0));
+                BOOL taken = isNZ ? (rFlagVal != 0) : (rFlagVal == 0);
                 rFlagReady = NO;
-                rFlagIsMethodInit = NO;
                 if (taken) {
-                    if (imm19 <= 0 || tgt >= maxReadInsns) return NO;
+                    if (imm19 <= 0 || tgt >= maxReadInsns) FF_FAIL_VEC4(i, ins);
                     i = tgt - 1;
                 }
                 continue;
             }
-            return NO;
+            FF_FAIL_VEC4(i, ins);
         }
 
-        // tbz / tbnz wT, #bit, #imm14 (evaluate live TypeInfo init bit or method-init guard)
+        // tbz / tbnz wT, #bit, #imm14 (evaluate ACTUAL live TypeInfo init bit / method-init guard!)
         if ((ins & 0x7e000000U) == 0x36000000U) {
             uint32_t rt = ins & 0x1fU;
             BOOL isNZ = ((ins >> 24) & 1U) != 0;
@@ -2518,16 +2631,15 @@ static BOOL FFTryDecodeVec4GetterGadget(uint64_t fnAddr,
             int tgt = i + imm14;
             if (rt == rFlagReg && rFlagReady && bit < 32U) {
                 uint32_t bval = (rFlagVal >> bit) & 1U;
-                BOOL taken = (rFlagIsMethodInit && bit == 0U) ? isNZ : (isNZ ? (bval != 0) : (bval == 0));
+                BOOL taken = isNZ ? (bval != 0) : (bval == 0);
                 rFlagReady = NO;
-                rFlagIsMethodInit = NO;
                 if (taken) {
-                    if (imm14 <= 0 || tgt >= maxReadInsns) return NO;
+                    if (imm14 <= 0 || tgt >= maxReadInsns) FF_FAIL_VEC4(i, ins);
                     i = tgt - 1;
                 }
                 continue;
             }
-            return NO;
+            FF_FAIL_VEC4(i, ins);
         }
 
         // cmp wN, #0 (subs wzr, wN, #0) or tst wN, #1 (ands wzr, wN, #1) followed by b.eq / b.ne
@@ -2539,11 +2651,10 @@ static BOOL FFTryDecodeVec4GetterGadget(uint64_t fnAddr,
                 int32_t imm19 = (int32_t)((nxt >> 5) & 0x7ffffU);
                 if (imm19 & 0x40000) imm19 -= 0x80000;
                 int tgt = (i + 1) + imm19;
-                BOOL taken = rFlagIsMethodInit ? isNE : (isNE ? (rFlagVal != 0) : (rFlagVal == 0));
+                BOOL taken = isNE ? (rFlagVal != 0) : (rFlagVal == 0);
                 rFlagReady = NO;
-                rFlagIsMethodInit = NO;
                 if (taken) {
-                    if (imm19 <= 0 || tgt >= maxReadInsns) return NO;
+                    if (imm19 <= 0 || tgt >= maxReadInsns) FF_FAIL_VEC4(i, ins);
                     i = tgt - 1;
                 } else {
                     i += 1;
@@ -2561,20 +2672,20 @@ static BOOL FFTryDecodeVec4GetterGadget(uint64_t fnAddr,
             uint32_t rt = ins & 0x1fU, rn = (ins >> 5) & 0x1fU;
             int32_t off = (int32_t)(((ins >> 10) & 0xfffU) * 16U);
             uint8_t k = FF_BASE_KIND(rn);
-            if (!k) return NO;
+            if (!k) FF_FAIL_VEC4(i, ins);
             for (int l = 0; l < 4; ++l) {
                 sKind[rt][l] = k; sPtrOff[rt][l] = rPtrOff[rn]; sTI[rt][l] = rTI[rn]; sOff[rt][l] = rOff[rn] + off + l * 4;
             }
             continue;
         }
 
-        // ldur qT, [xN, #simm9]
-        if ((ins & 0xffe00c00U) == 0x3c400000U) {
+        // ldur qT, [xN, #simm9] (0x3cc00000U exact encoding for 128-bit Q unscaled load!)
+        if ((ins & 0xffe00c00U) == 0x3cc00000U || (ins & 0xffe00c00U) == 0x3c400000U) {
             uint32_t rt = ins & 0x1fU, rn = (ins >> 5) & 0x1fU;
             int32_t simm9 = (int32_t)((ins >> 12) & 0x1ffU);
             if (simm9 & 0x100) simm9 -= 0x200;
             uint8_t k = FF_BASE_KIND(rn);
-            if (!k) return NO;
+            if (!k) FF_FAIL_VEC4(i, ins);
             for (int l = 0; l < 4; ++l) {
                 sKind[rt][l] = k; sPtrOff[rt][l] = rPtrOff[rn]; sTI[rt][l] = rTI[rn]; sOff[rt][l] = rOff[rn] + simm9 + l * 4;
             }
@@ -2586,7 +2697,7 @@ static BOOL FFTryDecodeVec4GetterGadget(uint64_t fnAddr,
             uint32_t rt = ins & 0x1fU, rn = (ins >> 5) & 0x1fU;
             int32_t off = (int32_t)(((ins >> 10) & 0xfffU) * 8U);
             uint8_t k = FF_BASE_KIND(rn);
-            if (!k) return NO;
+            if (!k) FF_FAIL_VEC4(i, ins);
             for (int l = 0; l < 2; ++l) {
                 sKind[rt][l] = k; sPtrOff[rt][l] = rPtrOff[rn]; sTI[rt][l] = rTI[rn]; sOff[rt][l] = rOff[rn] + off + l * 4;
             }
@@ -2600,7 +2711,7 @@ static BOOL FFTryDecodeVec4GetterGadget(uint64_t fnAddr,
             int32_t simm9 = (int32_t)((ins >> 12) & 0x1ffU);
             if (simm9 & 0x100) simm9 -= 0x200;
             uint8_t k = FF_BASE_KIND(rn);
-            if (!k) return NO;
+            if (!k) FF_FAIL_VEC4(i, ins);
             for (int l = 0; l < 2; ++l) {
                 sKind[rt][l] = k; sPtrOff[rt][l] = rPtrOff[rn]; sTI[rt][l] = rTI[rn]; sOff[rt][l] = rOff[rn] + simm9 + l * 4;
             }
@@ -2615,7 +2726,7 @@ static BOOL FFTryDecodeVec4GetterGadget(uint64_t fnAddr,
             if (simm7 & 0x40) simm7 -= 0x80;
             int32_t off = simm7 * 8;
             uint8_t k = FF_BASE_KIND(rn);
-            if (!k) return NO;
+            if (!k) FF_FAIL_VEC4(i, ins);
             for (int l = 0; l < 2; ++l) {
                 sKind[rt1][l] = k; sPtrOff[rt1][l] = rPtrOff[rn]; sTI[rt1][l] = rTI[rn]; sOff[rt1][l] = rOff[rn] + off + l * 4;
                 sKind[rt2][l] = k; sPtrOff[rt2][l] = rPtrOff[rn]; sTI[rt2][l] = rTI[rn]; sOff[rt2][l] = rOff[rn] + off + 8 + l * 4;
@@ -2634,14 +2745,16 @@ static BOOL FFTryDecodeVec4GetterGadget(uint64_t fnAddr,
             if (rn < 31 && (rKind[rn] == R_THIS || rKind[rn] == R_SUBPTR || rKind[rn] == R_SF)) {
                 uint8_t k = (rKind[rn] == R_THIS) ? S_THIS : ((rKind[rn] == R_SUBPTR) ? S_SUBPTR : S_STATIC);
                 if (rt1 < 31) {
-                    rKind[rt1] = R_NONE; wKind[rt1] = k; wPtrOff[rt1] = rPtrOff[rn]; wTI[rt1] = rTI[rn]; wOff[rt1] = rOff[rn] + off;
+                    rKind[rt1] = R_NONE; wHiKind[rt1] = S_NONE;
+                    wKind[rt1] = k; wPtrOff[rt1] = rPtrOff[rn]; wTI[rt1] = rTI[rn]; wOff[rt1] = rOff[rn] + off;
                 }
                 if (rt2 < 31) {
-                    rKind[rt2] = R_NONE; wKind[rt2] = k; wPtrOff[rt2] = rPtrOff[rn]; wTI[rt2] = rTI[rn]; wOff[rt2] = rOff[rn] + off + 4;
+                    rKind[rt2] = R_NONE; wHiKind[rt2] = S_NONE;
+                    wKind[rt2] = k; wPtrOff[rt2] = rPtrOff[rn]; wTI[rt2] = rTI[rn]; wOff[rt2] = rOff[rn] + off + 4;
                 }
                 continue;
             }
-            return NO;
+            FF_FAIL_VEC4(i, ins);
         }
 
         // ldp sT1, sT2, [xN, #simm7*4]
@@ -2651,7 +2764,7 @@ static BOOL FFTryDecodeVec4GetterGadget(uint64_t fnAddr,
             if (simm7 & 0x40) simm7 -= 0x80;
             int32_t off = simm7 * 4;
             uint8_t k = FF_BASE_KIND(rn);
-            if (!k) return NO;
+            if (!k) FF_FAIL_VEC4(i, ins);
             sKind[rt1][0] = k; sPtrOff[rt1][0] = rPtrOff[rn]; sTI[rt1][0] = rTI[rn]; sOff[rt1][0] = rOff[rn] + off;
             sKind[rt2][0] = k; sPtrOff[rt2][0] = rPtrOff[rn]; sTI[rt2][0] = rTI[rn]; sOff[rt2][0] = rOff[rn] + off + 4;
             for (int l = 1; l < 4; ++l) { sKind[rt1][l] = S_NONE; sKind[rt2][l] = S_NONE; }
@@ -2663,7 +2776,7 @@ static BOOL FFTryDecodeVec4GetterGadget(uint64_t fnAddr,
             uint32_t rt = ins & 0x1fU, rn = (ins >> 5) & 0x1fU;
             int32_t off = (int32_t)(((ins >> 10) & 0xfffU) * 4U);
             uint8_t k = FF_BASE_KIND(rn);
-            if (!k) return NO;
+            if (!k) FF_FAIL_VEC4(i, ins);
             sKind[rt][0] = k; sPtrOff[rt][0] = rPtrOff[rn]; sTI[rt][0] = rTI[rn]; sOff[rt][0] = rOff[rn] + off;
             sKind[rt][1] = sKind[rt][2] = sKind[rt][3] = S_NONE;
             continue;
@@ -2675,7 +2788,7 @@ static BOOL FFTryDecodeVec4GetterGadget(uint64_t fnAddr,
             int32_t simm9 = (int32_t)((ins >> 12) & 0x1ffU);
             if (simm9 & 0x100) simm9 -= 0x200;
             uint8_t k = FF_BASE_KIND(rn);
-            if (!k) return NO;
+            if (!k) FF_FAIL_VEC4(i, ins);
             sKind[rt][0] = k; sPtrOff[rt][0] = rPtrOff[rn]; sTI[rt][0] = rTI[rn]; sOff[rt][0] = rOff[rn] + simm9;
             sKind[rt][1] = sKind[rt][2] = sKind[rt][3] = S_NONE;
             continue;
@@ -2709,7 +2822,18 @@ static BOOL FFTryDecodeVec4GetterGadget(uint64_t fnAddr,
             continue;
         }
 
-        // ins vD.s[idx], wS
+        // fmov dD, xS (loads 2 packed floats from xS)
+        if ((ins & 0xfffffc00U) == 0x9e670000U) {
+            uint32_t rd = ins & 0x1fU, rn = (ins >> 5) & 0x1fU;
+            sKind[rd][0] = (rn < 31) ? wKind[rn] : S_NONE;
+            sPtrOff[rd][0] = wPtrOff[rn]; sTI[rd][0] = wTI[rn]; sOff[rd][0] = wOff[rn];
+            sKind[rd][1] = (rn < 31) ? wHiKind[rn] : S_NONE;
+            sPtrOff[rd][1] = wHiPtrOff[rn]; sTI[rd][1] = wHiTI[rn]; sOff[rd][1] = wHiOff[rn];
+            sKind[rd][2] = sKind[rd][3] = S_NONE;
+            continue;
+        }
+
+        // ins vD.s[idx], wS or ins vD.d[idx], xS
         if ((ins & 0xffe0fc00U) == 0x4e001c00U) {
             uint32_t imm5 = (ins >> 16) & 0x1fU;
             if ((imm5 & 7U) == 4U) {
@@ -2719,9 +2843,18 @@ static BOOL FFTryDecodeVec4GetterGadget(uint64_t fnAddr,
                 sPtrOff[rd][idx] = wPtrOff[rn]; sTI[rd][idx] = wTI[rn]; sOff[rd][idx] = wOff[rn];
                 continue;
             }
+            if ((imm5 & 0xfU) == 8U) {
+                uint32_t dIdx = (imm5 >> 4) & 1U;
+                uint32_t rd = ins & 0x1fU, rn = (ins >> 5) & 0x1fU;
+                sKind[rd][dIdx * 2] = (rn < 31) ? wKind[rn] : S_NONE;
+                sPtrOff[rd][dIdx * 2] = wPtrOff[rn]; sTI[rd][dIdx * 2] = wTI[rn]; sOff[rd][dIdx * 2] = wOff[rn];
+                sKind[rd][dIdx * 2 + 1] = (rn < 31) ? wHiKind[rn] : S_NONE;
+                sPtrOff[rd][dIdx * 2 + 1] = wHiPtrOff[rn]; sTI[rd][dIdx * 2 + 1] = wHiTI[rn]; sOff[rd][dIdx * 2 + 1] = wHiOff[rn];
+                continue;
+            }
         }
 
-        // ins vD.s[dstIdx], vM.s[srcIdx]
+        // ins vD.s[dstIdx], vM.s[srcIdx] or ins vD.d[dstIdx], vM.d[srcIdx]
         if ((ins & 0xffe08400U) == 0x6e000400U) {
             uint32_t imm5 = (ins >> 16) & 0x1fU;
             uint32_t imm4 = (ins >> 11) & 0xfU;
@@ -2731,6 +2864,18 @@ static BOOL FFTryDecodeVec4GetterGadget(uint64_t fnAddr,
                 uint32_t rd = ins & 0x1fU, rn = (ins >> 5) & 0x1fU;
                 sKind[rd][dIdx] = sKind[rn][sIdx]; sPtrOff[rd][dIdx] = sPtrOff[rn][sIdx];
                 sTI[rd][dIdx] = sTI[rn][sIdx]; sOff[rd][dIdx] = sOff[rn][sIdx];
+                continue;
+            }
+            if ((imm5 & 0xfU) == 8U && (imm4 & 7U) == 0U) {
+                uint32_t dIdx = (imm5 >> 4) & 1U;
+                uint32_t sIdx = (imm4 >> 3) & 1U;
+                uint32_t rd = ins & 0x1fU, rn = (ins >> 5) & 0x1fU;
+                for (uint32_t l = 0; l < 2; ++l) {
+                    sKind[rd][dIdx * 2 + l] = sKind[rn][sIdx * 2 + l];
+                    sPtrOff[rd][dIdx * 2 + l] = sPtrOff[rn][sIdx * 2 + l];
+                    sTI[rd][dIdx * 2 + l] = sTI[rn][sIdx * 2 + l];
+                    sOff[rd][dIdx * 2 + l] = sOff[rn][sIdx * 2 + l];
+                }
                 continue;
             }
         }
@@ -2786,15 +2931,18 @@ static BOOL FFTryDecodeVec4GetterGadget(uint64_t fnAddr,
             }
         }
 
-        // Reject any memory stores outside SP or complex logic
-        if ((ins & 0x3fc00000U) == 0x39000000U || (ins & 0x3fc00000U) == 0x3d000000U ||
-            (ins & 0x3fe00c00U) == 0x38000000U || (ins & 0x3fe00c00U) == 0x3c000000U) {
-            return NO;
-        }
-        // Strict whitelist: reject any unhandled opcode so control-flow / arithmetic / calls never leak false positives
-        return NO;
+        // Reject any memory stores outside SP/cold-init or unhandled opcodes
+        FF_FAIL_VEC4(i, ins);
     }
+    #undef FF_FAIL_VEC4
     return NO;
+}
+
+static BOOL FFTryDecodeVec4GetterGadget(uint64_t fnAddr,
+                                        const FFMachORanges *mr,
+                                        uint64_t isPatchedFn,
+                                        FFVec4GadgetInfo *outInfo) {
+    return FFTryDecodeVec4GetterGadgetEx(fnAddr, mr, isPatchedFn, 0, 0, NULL, NULL, outInfo);
 }
 
 static BOOL FFIsTypeRangePureScalarOrGap(const FFIL2CPPContext *ctx,
@@ -3248,11 +3396,61 @@ static void FFResolveSilentAimAndAmmoOffsets(const FFIL2CPPContext *ctx,
         }
     }
 
-    // 3b. Fast-path Silent Aim gadget (<0.2ms): UnityEngine.Vector4::get_negativeInfinity/positiveInfinity or Color::get_magenta/cyan/gray
+    // 3b. Fast-path Silent Aim gadget (<0.2ms): resolve live TypeInfo hints via initialized getters (e.g. Vector4.get_zero / Color.get_white)
+    //     then decode safe writable static getters (`Vector4::get_negativeInfinity/positiveInfinity`, `Color::get_magenta/cyan/gray/grey`).
     int fastImgHits = 0, fastFnHits = 0, fastDecHits = 0;
     uint32_t fastTids[2] = {vec4Tid, colorTid};
+    uint64_t hintTiRVAs[2] = {0, 0};
+    uint64_t hintClsPtrs[2] = {0, 0};
+    static const char *const kHintGetters[2] = {"get_zero", "get_white"};
     static const char *const kFastVec4Getters[2] = {"get_negativeInfinity", "get_positiveInfinity"};
     static const char *const kFastColorGetters[4] = {"get_magenta", "get_cyan", "get_gray", "get_grey"};
+    for (int fti = 0; fti < 2; ++fti) {
+        uint32_t ftid = fastTids[fti];
+        if (ftid == UINT32_MAX) continue;
+        for (int imIdx = 0; imIdx < imgCnt; ++imIdx) {
+            const FFCodeGenImg *img = &imgs[imIdx];
+            if (!img->isCoreUnity || ftid < img->typeStart || ftid >= img->typeEnd) continue;
+            uint32_t vu[24] = {0};
+            if (!FFReadTypeDef(ctx, ftid, vu)) continue;
+            uint32_t mStart = vu[9], mCnt = vu[16] & 0xffffU;
+            if (mStart == 0xffffffffU || mCnt == 0) continue;
+            char mnBuf[64] = {0};
+            for (uint32_t k = 0; k < mCnt; ++k) {
+                uint32_t m[10] = {0};
+                if (!FFReadMethodDef(ctx, mStart + k, m)) break;
+                if (((m[9] >> 16) & 0xffU) != 0 || (m[8] & 0x0010U) == 0) continue;
+                if (strcmp(FFMetaCStr(ctx, m[0], mnBuf, sizeof(mnBuf)), kHintGetters[fti]) != 0) continue;
+                uint32_t rid = m[7] & 0xffffffU;
+                if (rid < 1 || rid > img->methodCount) continue;
+                uint64_t fn = 0;
+                if (!FFProcReadU64Retry(img->methodPtrs + (uint64_t)(rid - 1) * 8ULL, &fn)) continue;
+                if (fn > 0 && fn < 0x10000000ULL) fn += mr->ufBase;
+                if (fn < mr->textStart || fn >= mr->textEnd) continue;
+                FFVec4GadgetInfo hgi = {0};
+                if (FFTryDecodeVec4GetterGadget(fn, mr, isPatchedFn, &hgi) &&
+                    !hgi.usedIFix && hgi.mode == 3 && hgi.staticTiRVA != 0) {
+                    uint64_t clsPtr = 0, sf = 0;
+                    uint32_t cctor = 0;
+                    if (FFProcReadU64Retry(mr->ufBase + hgi.staticTiRVA, &clsPtr)) {
+                        clsPtr &= 0x0000ffffffffffffULL;
+                        if (clsPtr >= 0x100000000ULL && clsPtr < 0x0000800000000000ULL &&
+                            FFProcReadU32Retry(clsPtr + 0xe0U, &cctor) && cctor != 0 &&
+                            FFProcReadU64Retry(clsPtr + 0xb8U, &sf) &&
+                            (sf & 0x0000ffffffffffffULL) >= 0x100000000ULL) {
+                            hintTiRVAs[fti] = hgi.staticTiRVA;
+                            hintClsPtrs[fti] = clsPtr;
+                        }
+                    }
+                }
+                break;
+            }
+            break;
+        }
+    }
+
+    uint32_t fastDbgInsn = 0;
+    int fastDbgIdx = -1;
     for (int fti = 0; fti < 2 && ioOffsets->silentGadgetFn == 0; ++fti) {
         uint32_t ftid = fastTids[fti];
         if (ftid == UINT32_MAX) continue;
@@ -3281,7 +3479,10 @@ static void FFResolveSilentAimAndAmmoOffsets(const FFIL2CPPContext *ctx,
                     if (fn < mr->textStart || fn >= mr->textEnd) continue;
                     fastFnHits++;
                     FFVec4GadgetInfo gi = {0};
-                    if (FFTryDecodeVec4GetterGadget(fn, mr, isPatchedFn, &gi) &&
+                    uint32_t failInsn = 0;
+                    int failIdx = -1;
+                    if (FFTryDecodeVec4GetterGadgetEx(fn, mr, isPatchedFn, hintTiRVAs[fti], hintClsPtrs[fti],
+                                                      &failInsn, &failIdx, &gi) &&
                         !gi.usedIFix && gi.mode == 3 && gi.staticTiRVA != 0 && gi.vecOff <= 0x2000U) {
                         fastDecHits++;
                         uint64_t clsPtr = 0, sf = 0;
@@ -3323,6 +3524,9 @@ static void FFResolveSilentAimAndAmmoOffsets(const FFIL2CPPContext *ctx,
                                 }
                             }
                         }
+                    } else if (fastDbgInsn == 0 && failInsn != 0) {
+                        fastDbgInsn = failInsn;
+                        fastDbgIdx = failIdx;
                     }
                 }
             }
@@ -3386,6 +3590,10 @@ static void FFResolveSilentAimAndAmmoOffsets(const FFIL2CPPContext *ctx,
     int bestScoreIFix1 = -1;
 
     int dbg4FCnt = 0, dbgDecCnt = 0, dbgRej1 = 0, dbgRej2 = 0, dbgRej3 = 0;
+    uint32_t dbgSampleFailInsn = 0;
+    int dbgSampleFailIdx = -1;
+    uint64_t dbgSampleRej1Tid = 0;
+    uint32_t dbgSampleRej1Off = 0;
 
     for (int imIdx = 0; imIdx < imgCnt; ++imIdx) {
         const FFCodeGenImg *img = &imgs[imIdx];
@@ -3436,7 +3644,18 @@ static void FFResolveSilentAimAndAmmoOffsets(const FFIL2CPPContext *ctx,
                 if (fn < mr->textStart || fn >= mr->textEnd) continue;
 
                 FFVec4GadgetInfo gi = {0};
-                if (!FFTryDecodeVec4GetterGadget(fn, mr, isPatchedFn, &gi)) continue;
+                uint32_t failInsn = 0;
+                int failIdx = -1;
+                uint64_t passHintTi = (tid == vec4Tid) ? hintTiRVAs[0] : ((tid == colorTid) ? hintTiRVAs[1] : 0);
+                uint64_t passHintCls = (tid == vec4Tid) ? hintClsPtrs[0] : ((tid == colorTid) ? hintClsPtrs[1] : 0);
+                if (!FFTryDecodeVec4GetterGadgetEx(fn, mr, isPatchedFn, passHintTi, passHintCls,
+                                                  &failInsn, &failIdx, &gi)) {
+                    if (dbgSampleFailInsn == 0 && failInsn != 0) {
+                        dbgSampleFailInsn = failInsn;
+                        dbgSampleFailIdx = failIdx;
+                    }
+                    continue;
+                }
                 dbgDecCnt++;
                 // Strictly reject IFix-wrapped gadgets; static methods cannot read `this` (mode 1/2), whereas mode 3 static getters are valid
                 if (gi.usedIFix || (isStatic && gi.mode != 3)) continue;
@@ -3465,16 +3684,21 @@ static void FFResolveSilentAimAndAmmoOffsets(const FFIL2CPPContext *ctx,
                         }
                     } else {
                         dbgRej1++;
+                        if (dbgSampleRej1Tid == 0) {
+                            dbgSampleRej1Tid = tid;
+                            dbgSampleRej1Off = gi.vecOff;
+                        }
                     }
                 } else if (gi.mode == 2 && (bestNoIFix[1] == 0 || bestIFix[1] == 0)) {
                     BOOL accepted2 = NO;
-                    // Verify ptrOff is a managed object field on LLKBKJNHFAO (exclude Player/MMEK/State/GunFeel/SubStat/AimAssist)
-                    if (gi.ptrOff >= 0x258U && gi.ptrOff < 0x840U &&
+                    // Verify ptrOff is a managed object field on LLKBKJNHFAO (exclude Player/MMEK/State/GunFeel/SubStat/HitInfo)
+                    if (gi.ptrOff >= 0x98U && gi.ptrOff < 0x840U &&
                         gi.ptrOff != ioOffsets->weaponMmekOffset &&
                         gi.ptrOff != ioOffsets->weaponStateObjOffset &&
                         gi.ptrOff != ioOffsets->weaponGunFeelOffset &&
                         gi.ptrOff != ioOffsets->weaponSubStatOffset &&
-                        gi.vecOff >= 0x10U && gi.vecOff <= 0x200U) {
+                        gi.ptrOff != ioOffsets->weaponHitInfoOffset &&
+                        gi.vecOff >= 0x10U && gi.vecOff <= 0x400U) {
                         uint32_t objTid = weaponTid;
                         uint32_t foundSubTid = UINT32_MAX;
                         for (int hop = 0; hop < 3 && objTid != UINT32_MAX; ++hop) {
@@ -3656,8 +3880,10 @@ static void FFResolveSilentAimAndAmmoOffsets(const FFIL2CPPContext *ctx,
               ioOffsets->silentGadgetStaticTiRVA,
               pickedInfo.usedIFix ? 1 : 0);
     } else {
-        FFLog(logger, @"[SilentProbe-Dbg] imgs=%d fast=(%d/%d/%d) 4f=%d dec=%d rej=(%d/%d/%d) isPatched=%#llx",
-              imgCnt, fastImgHits, fastFnHits, fastDecHits, dbg4FCnt, dbgDecCnt, dbgRej1, dbgRej2, dbgRej3, isPatchedFn);
+        FFLog(logger, @"[SilentProbe-Dbg] imgs=%d fast=(%d/%d/%d) 4f=%d dec=%d rej=(%d/%d/%d) f=%d:%#x d=%d:%#x r1=%llu:%#x isPatched=%#llx",
+              imgCnt, fastImgHits, fastFnHits, fastDecHits, dbg4FCnt, dbgDecCnt, dbgRej1, dbgRej2, dbgRej3,
+              fastDbgIdx, fastDbgInsn, dbgSampleFailIdx, dbgSampleFailInsn,
+              (unsigned long long)dbgSampleRej1Tid, dbgSampleRej1Off, isPatchedFn);
     }
 }
 
@@ -4732,7 +4958,7 @@ static NSString *FFCachePathForUUID(const uint8_t uuid[16]) {
     NSMutableString *hex = [NSMutableString stringWithCapacity:32];
     for (int i = 0; i < 16; ++i) [hex appendFormat:@"%02x", uuid[i]];
     NSString *docs = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents"];
-    return [docs stringByAppendingPathComponent:[NSString stringWithFormat:@"ff_offsets_v27_%@.plist", hex]];
+    return [docs stringByAppendingPathComponent:[NSString stringWithFormat:@"ff_offsets_v28_%@.plist", hex]];
 }
 
 static BOOL FFLoadCachedOffsets(const uint8_t uuid[16], uint64_t ufBase, FFGameOffsets *outOffsets) {
