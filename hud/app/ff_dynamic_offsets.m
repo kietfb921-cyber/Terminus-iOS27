@@ -4974,7 +4974,22 @@ static void FFResolveSilentAimAndAmmoOffsets(const FFIL2CPPContext *ctx,
         ioOffsets->silentGadgetPtrOff = pickedInfo.ptrOff;
         ioOffsets->silentGadgetVecOff = pickedInfo.vecOff;
         ioOffsets->silentGadgetStaticTiRVA = pickedInfo.staticTiRVA;
-        FFLog(logger, @"[SilentProbe] voff=%#x orig=%#llx -> gadget=%#llx mode=%u ptr=%#x vec=%#x tiRVA=%#llx ifix=%d id=%u",
+        char clsNm[48] = "";
+        if (pickedInfo.mode == 3 && pickedInfo.staticTiRVA != 0) {
+            uint64_t cp = 0, np = 0;
+            if (FFProcReadU64Retry(mr->ufBase + pickedInfo.staticTiRVA, &cp)) {
+                cp &= 0x0000ffffffffffffULL;
+                if (cp >= 0x100000000ULL && cp < 0x0000800000000000ULL &&
+                    FFProcReadU64Retry(cp + 0x10U, &np)) {
+                    np &= 0x0000ffffffffffffULL;
+                    if (np >= 0x100000000ULL && np < 0x0000800000000000ULL) {
+                        FFProcMemRead(np, clsNm, sizeof(clsNm) - 1U);
+                        clsNm[sizeof(clsNm) - 1U] = '\0';
+                    }
+                }
+            }
+        }
+        FFLog(logger, @"[SilentProbe] voff=%#x orig=%#llx -> gadget=%#llx mode=%u ptr=%#x vec=%#x tiRVA=%#llx cls=%s ifix=%d id=%u",
               ioOffsets->weaponAimVtableOffset,
               ioOffsets->weaponOrigAimFn,
               ioOffsets->silentGadgetFn,
@@ -4982,6 +4997,7 @@ static void FFResolveSilentAimAndAmmoOffsets(const FFIL2CPPContext *ctx,
               ioOffsets->silentGadgetPtrOff,
               ioOffsets->silentGadgetVecOff,
               ioOffsets->silentGadgetStaticTiRVA,
+              clsNm[0] ? clsNm : "-",
               pickedInfo.usedIFix ? 1 : 0,
               pickedInfo.ifixId);
     } else {

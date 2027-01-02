@@ -357,8 +357,6 @@ static BOOL AstraMergeResolvedOffsets(FFGameOffsets *dst, const FFGameOffsets *s
     ASTRA_MERGE_U32(weaponScatterVtableOffset);
     ASTRA_MERGE_U32(weaponScatterKglVtableOffset);
     ASTRA_MERGE_U32(weaponScatterLoejVtableOffset);
-    ASTRA_MERGE_U32(silentGadgetPtrOff);
-    ASTRA_MERGE_U32(silentGadgetVecOff);
     ASTRA_MERGE_U32(attrReloadScaleOffset);
 
     ASTRA_MERGE_U32(springPosMagOffset);
@@ -422,7 +420,6 @@ static BOOL AstraMergeResolvedOffsets(FFGameOffsets *dst, const FFGameOffsets *s
     ASTRA_MERGE_FN(fnWpnSetCurAmmo);
     ASTRA_MERGE_FN(weaponOrigAimFn);
     ASTRA_MERGE_FN(weaponLgbkFn);
-    ASTRA_MERGE_FN(silentGadgetFn);
     ASTRA_MERGE_FN(weaponOrigScatterFn);
     ASTRA_MERGE_FN(weaponOrigScatterKglFn);
     ASTRA_MERGE_FN(weaponOrigScatterLoejFn);
@@ -431,20 +428,38 @@ static BOOL AstraMergeResolvedOffsets(FFGameOffsets *dst, const FFGameOffsets *s
     ASTRA_MERGE_FN(fnPlayerReloadWeapon);
 #undef ASTRA_MERGE_FN
 
-    BOOL invalidateSrcVec1 = (src->silentGadgetMode == 1 &&
-                              src->silentGadgetVecOff >= 0x568U && src->silentGadgetVecOff < 0x5a8U);
-    if (src->silentGadgetFn != 0 && !invalidateSrcVec1 &&
-        (ufBaseChanged || m.silentGadgetFn == 0 || m.silentGadgetMode == 1)) {
+    // Merge the 5 silentGadget fields atomically so silentGadgetFn can never separate from silentGadgetMode/staticTiRVA
+    if (ufBaseChanged) {
+        m.silentGadgetFn = 0;
+        m.silentGadgetMode = 0;
+        m.silentGadgetPtrOff = 0;
+        m.silentGadgetVecOff = 0;
+        m.silentGadgetStaticTiRVA = 0;
+    }
+    BOOL srcGadgetValid = (src->silentGadgetFn != 0 &&
+                           src->silentGadgetMode >= 1 && src->silentGadgetMode <= 3 &&
+                           !(src->silentGadgetMode == 1 &&
+                             src->silentGadgetVecOff >= 0x568U && src->silentGadgetVecOff < 0x5a8U) &&
+                           (src->silentGadgetMode != 3 || src->silentGadgetStaticTiRVA != 0));
+    BOOL curGadgetValid = (m.silentGadgetFn != 0 &&
+                           m.silentGadgetMode >= 1 && m.silentGadgetMode <= 3 &&
+                           !(m.silentGadgetMode == 1 &&
+                             m.silentGadgetVecOff >= 0x568U && m.silentGadgetVecOff < 0x5a8U) &&
+                           (m.silentGadgetMode != 3 || m.silentGadgetStaticTiRVA != 0));
+    if (!curGadgetValid) {
+        m.silentGadgetFn = 0;
+        m.silentGadgetMode = 0;
+        m.silentGadgetPtrOff = 0;
+        m.silentGadgetVecOff = 0;
+        m.silentGadgetStaticTiRVA = 0;
+    }
+    if (srcGadgetValid &&
+        (!curGadgetValid || (m.silentGadgetMode == 1 && src->silentGadgetMode == 3))) {
         m.silentGadgetFn = src->silentGadgetFn;
         m.silentGadgetMode = src->silentGadgetMode;
         m.silentGadgetPtrOff = src->silentGadgetPtrOff;
         m.silentGadgetVecOff = src->silentGadgetVecOff;
         m.silentGadgetStaticTiRVA = src->silentGadgetStaticTiRVA;
-    }
-    if (m.silentGadgetMode == 1 && m.silentGadgetVecOff >= 0x568U && m.silentGadgetVecOff < 0x5a8U) {
-        m.silentGadgetFn = 0;
-        m.silentGadgetMode = 0;
-        m.silentGadgetVecOff = 0;
     }
     if (src->reloadScaleIsFdiv != 0 && (takeCore || m.reloadScaleIsFdiv == 0)) {
         m.reloadScaleIsFdiv = src->reloadScaleIsFdiv;
@@ -568,6 +583,7 @@ static BOOL AstraMergeResolvedOffsets(FFGameOffsets *dst, const FFGameOffsets *s
         (m.weaponOrigScatterLoejFn != 0 && before.weaponOrigScatterLoejFn == 0) ||
         (m.weaponOrigAimFn != 0 && before.weaponOrigAimFn == 0) ||
         (m.silentGadgetFn != 0 && before.silentGadgetFn == 0) ||
+        (m.silentGadgetMode != 0 && before.silentGadgetMode == 0) ||
         (m.zeroFloatGadgetFn != 0 && before.zeroFloatGadgetFn == 0) ||
         (m.voidRetGadgetFn != 0 && before.voidRetGadgetFn == 0) ||
         (m.mmekOrigScatterFn1 != 0 && before.mmekOrigScatterFn1 == 0) ||
@@ -878,72 +894,121 @@ static void AstraRunGameTickAsync(void) {
                 BOOL retryLobbyMeta = (!inMatchCached && hasMeta && !gHasCompleteDynamicOffsets &&
                                        gLobbyMetaAttempts < 10 && (nowMs - gLastLobbyMetaMs) >= 3000);
                 if (!atomic_load(&gHasValidOffsets) || uuidChanged || upgradedMeta || retryLobbyMeta) {
-                    AstraEmitLog([NSString stringWithFormat:@"[Game] Modules: UF=%#llx meta=%#llx",
-                                  candidate.unityFrameworkBase, candidate.globalMetadataAddr]);
-                    if (candidate.hasUUID) memcpy(gResolvedUUID, candidate.unityFrameworkUUID, 16);
-                    if (hasMeta) {
-                        gLobbyMetaAttempts++;
-                        gLastLobbyMetaMs = nowMs;
-                    }
-                    NSString *offErr = nil;
-                    FFGameOffsets nextOff;
-                    FFPopulateBaselineOffsets(&nextOff);
-                    if (FFResolveDynamicOffsets(&gGameProc, &nextOff, ^(NSString *line) {
-                        AstraEmitLog(line);
-                    }, &offErr)) {
-                        pthread_mutex_lock(&gOffsetsLock);
-                        BOOL samePidValid = (gOffsetsPID == gGameProc.pid && gGameOffsets.valid && !uuidChanged);
-                        BOOL ufBaseChanged = (samePidValid && gOffsetsUFBase != 0 &&
-                                              gOffsetsUFBase != gGameProc.unityFrameworkBase);
-                        BOOL didImprove = YES;
-                        if (samePidValid) {
-                            didImprove = AstraMergeResolvedOffsets(&gGameOffsets, &nextOff, ufBaseChanged);
-                            gLobbyStagnantAttempts = didImprove ? 0 : (gLobbyStagnantAttempts + 1);
-                        } else {
-                            gGameOffsets = nextOff;
-                            gLobbyStagnantAttempts = 0;
-                        }
-                        gOffsetsPID = gGameProc.pid;
-                        gOffsetsUFBase = gGameProc.unityFrameworkBase;
-                        FFGameOffsets snapOff = gGameOffsets;
-                        pthread_mutex_unlock(&gOffsetsLock);
-                        atomic_store(&gHasValidOffsets, true);
-                        gHasMetadataOffsets = snapOff.fromDynamicResolver ? YES : NO;
-                        gHasCompleteDynamicOffsets = snapOff.completeDynamic ? YES : NO;
-                        if (!gHasMetadataOffsets) gMetaWaitCount++;
-                        if (hasMeta) {
-                            gLastLobbyMetaMs = (uint64_t)([[NSDate date] timeIntervalSince1970] * 1000.0);
-                        }
-                        if (!samePidValid || didImprove) {
-                            AstraEmitLog([NSString stringWithFormat:@"[Offsets] Sẵn sàng (%@)",
-                                          snapOff.resolvedSourceSummary ?: (snapOff.fromDynamicResolver ? @"Động" : @"Baseline")]);
-                        }
-                        if (hasMeta && gDidAutoDumpPID != gGameProc.pid && !atomic_load(&gLastInMatch)) {
-                            gDidAutoDumpPID = gGameProc.pid;
-                            AstraEmitLog(@"[RAM-DUMP] AUTO #1 (Sau khi lấy metadata động):");
-                            FFSceneDumpRAM(&gGameProc, &snapOff, ^(NSString *line) {
-                                AstraEmitLog(line);
+                    BOOL canRunAsyncMeta = (atomic_load(&gHasValidOffsets) && !uuidChanged && gMetaQueue != NULL);
+                    if (canRunAsyncMeta) {
+                        if (!atomic_exchange(&gMetaProbeBusy, true)) {
+                            AstraEmitLog([NSString stringWithFormat:@"[Game] Modules: UF=%#llx meta=%#llx",
+                                          candidate.unityFrameworkBase, candidate.globalMetadataAddr]);
+                            if (candidate.hasUUID) memcpy(gResolvedUUID, candidate.unityFrameworkUUID, 16);
+                            if (hasMeta) {
+                                gLobbyMetaAttempts++;
+                                gLastLobbyMetaMs = nowMs;
+                            }
+                            uint32_t epochSnap = atomic_load(&gMetaEpoch);
+                            FFTargetProcessInfo pWork = gGameProc;
+                            dispatch_async(gMetaQueue, ^{
+                                if (atomic_load(&gMetaEpoch) == epochSnap && !atomic_load(&gLocalFiringNow)) {
+                                    NSString *offErr = nil;
+                                    FFGameOffsets nextOff;
+                                    FFPopulateBaselineOffsets(&nextOff);
+                                    if (FFResolveDynamicOffsets(&pWork, &nextOff, ^(NSString *line) {
+                                        AstraEmitLog(line);
+                                    }, &offErr) && nextOff.valid && atomic_load(&gMetaEpoch) == epochSnap) {
+                                        pthread_mutex_lock(&gOffsetsLock);
+                                        BOOL samePidValid = (gOffsetsPID == pWork.pid && gGameOffsets.valid);
+                                        BOOL ufBaseChanged = (samePidValid && gOffsetsUFBase != 0 &&
+                                                              gOffsetsUFBase != pWork.unityFrameworkBase);
+                                        BOOL didImprove = YES;
+                                        if (samePidValid) {
+                                            didImprove = AstraMergeResolvedOffsets(&gGameOffsets, &nextOff, ufBaseChanged);
+                                            gLobbyStagnantAttempts = didImprove ? 0 : (gLobbyStagnantAttempts + 1);
+                                        } else {
+                                            gGameOffsets = nextOff;
+                                            gLobbyStagnantAttempts = 0;
+                                        }
+                                        gOffsetsPID = pWork.pid;
+                                        gOffsetsUFBase = pWork.unityFrameworkBase;
+                                        FFGameOffsets snapOff = gGameOffsets;
+                                        pthread_mutex_unlock(&gOffsetsLock);
+                                        atomic_store(&gHasValidOffsets, true);
+                                        gHasMetadataOffsets = snapOff.fromDynamicResolver ? YES : NO;
+                                        gHasCompleteDynamicOffsets = snapOff.completeDynamic ? YES : NO;
+                                        if (!gHasMetadataOffsets) gMetaWaitCount++;
+                                        if (hasMeta) {
+                                            gLastLobbyMetaMs = (uint64_t)([[NSDate date] timeIntervalSince1970] * 1000.0);
+                                        }
+                                        if (!samePidValid || didImprove) {
+                                            AstraEmitLog([NSString stringWithFormat:@"[Offsets] Sẵn sàng (%@)",
+                                                          snapOff.resolvedSourceSummary ?: (snapOff.fromDynamicResolver ? @"Động" : @"Baseline")]);
+                                        }
+                                    } else if (hasMeta) {
+                                        gLastLobbyMetaMs = (uint64_t)([[NSDate date] timeIntervalSince1970] * 1000.0);
+                                    }
+                                }
+                                atomic_store(&gMetaProbeBusy, false);
                             });
                         }
                     } else {
+                        AstraEmitLog([NSString stringWithFormat:@"[Game] Modules: UF=%#llx meta=%#llx",
+                                      candidate.unityFrameworkBase, candidate.globalMetadataAddr]);
+                        if (candidate.hasUUID) memcpy(gResolvedUUID, candidate.unityFrameworkUUID, 16);
                         if (hasMeta) {
-                            gLastLobbyMetaMs = (uint64_t)([[NSDate date] timeIntervalSince1970] * 1000.0);
+                            gLobbyMetaAttempts++;
+                            gLastLobbyMetaMs = nowMs;
                         }
-                        if (gOffsetsPID == gGameProc.pid && gGameOffsets.valid && !uuidChanged) {
-                            // Keep existing merged/baseline offsets (e.g. gf(12/12)) intact across partial retries
+                        NSString *offErr = nil;
+                        FFGameOffsets nextOff;
+                        FFPopulateBaselineOffsets(&nextOff);
+                        if (FFResolveDynamicOffsets(&gGameProc, &nextOff, ^(NSString *line) {
+                            AstraEmitLog(line);
+                        }, &offErr)) {
+                            pthread_mutex_lock(&gOffsetsLock);
+                            BOOL samePidValid = (gOffsetsPID == gGameProc.pid && gGameOffsets.valid && !uuidChanged);
+                            BOOL ufBaseChanged = (samePidValid && gOffsetsUFBase != 0 &&
+                                                  gOffsetsUFBase != gGameProc.unityFrameworkBase);
+                            BOOL didImprove = YES;
+                            if (samePidValid) {
+                                didImprove = AstraMergeResolvedOffsets(&gGameOffsets, &nextOff, ufBaseChanged);
+                                gLobbyStagnantAttempts = didImprove ? 0 : (gLobbyStagnantAttempts + 1);
+                            } else {
+                                gGameOffsets = nextOff;
+                                gLobbyStagnantAttempts = 0;
+                            }
+                            gOffsetsPID = gGameProc.pid;
+                            gOffsetsUFBase = gGameProc.unityFrameworkBase;
+                            FFGameOffsets snapOff = gGameOffsets;
+                            pthread_mutex_unlock(&gOffsetsLock);
                             atomic_store(&gHasValidOffsets, true);
-                            if (offErr.length > 0) {
-                                AstraEmitLog([NSString stringWithFormat:@"[Offsets] Retry giữ cache cũ (%@)", offErr]);
+                            gHasMetadataOffsets = snapOff.fromDynamicResolver ? YES : NO;
+                            gHasCompleteDynamicOffsets = snapOff.completeDynamic ? YES : NO;
+                            if (!gHasMetadataOffsets) gMetaWaitCount++;
+                            if (hasMeta) {
+                                gLastLobbyMetaMs = (uint64_t)([[NSDate date] timeIntervalSince1970] * 1000.0);
+                            }
+                            if (!samePidValid || didImprove) {
+                                AstraEmitLog([NSString stringWithFormat:@"[Offsets] Sẵn sàng (%@)",
+                                              snapOff.resolvedSourceSummary ?: (snapOff.fromDynamicResolver ? @"Động" : @"Baseline")]);
                             }
                         } else {
-                            FFProcMemResetModules();
-                            gGameProc.unityFrameworkBase = 0;
-                            gGameProc.globalMetadataAddr = 0;
-                            atomic_store(&gHasValidOffsets, false);
-                            gHasMetadataOffsets = NO;
-                            gMetaWaitCount = 0;
-                            if (offErr.length > 0) {
-                                AstraEmitLog([NSString stringWithFormat:@"[Offsets] Lỗi (%@) -> quét lại UnityFramework...", offErr]);
+                            if (hasMeta) {
+                                gLastLobbyMetaMs = (uint64_t)([[NSDate date] timeIntervalSince1970] * 1000.0);
+                            }
+                            if (gOffsetsPID == gGameProc.pid && gGameOffsets.valid && !uuidChanged) {
+                                // Keep existing merged/baseline offsets (e.g. gf(12/12)) intact across partial retries
+                                atomic_store(&gHasValidOffsets, true);
+                                if (offErr.length > 0) {
+                                    AstraEmitLog([NSString stringWithFormat:@"[Offsets] Retry giữ cache cũ (%@)", offErr]);
+                                }
+                            } else {
+                                FFProcMemResetModules();
+                                gGameProc.unityFrameworkBase = 0;
+                                gGameProc.globalMetadataAddr = 0;
+                                atomic_store(&gHasValidOffsets, false);
+                                gHasMetadataOffsets = NO;
+                                gMetaWaitCount = 0;
+                                if (offErr.length > 0) {
+                                    AstraEmitLog([NSString stringWithFormat:@"[Offsets] Lỗi (%@) -> quét lại UnityFramework...", offErr]);
+                                }
                             }
                         }
                     }
@@ -1064,20 +1129,24 @@ static void AstraRunGameTickAsync(void) {
             }
             sPrevProbeInMatch = scene.inMatch;
 
-            BOOL wantInMatchUpgrade = (!gHasCompleteDynamicOffsets &&
+            BOOL matchGracePassed = (sMatchEnterMs == 0 || (nowMs - sMatchEnterMs) >= 2500ULL);
+            BOOL wantInMatchUpgrade = (matchGracePassed &&
+                                       !gHasCompleteDynamicOffsets &&
                                        gInMatchMetaAttempts < 6 &&
                                        gInMatchStagnantAttempts < 2 &&
-                                       (nowMs - gLastInMatchMetaMs) >= 3000);
-            uint64_t retryIntervalMs = (sCombatProbeAttempts < 3) ? 3500ULL : ((sCombatProbeAttempts < 14) ? 6500ULL : 12000ULL);
-            BOOL needGadgetRetry = (offSnap.silentGadgetFn == 0 &&
+                                       (nowMs - gLastInMatchMetaMs) >= 3500ULL);
+            uint64_t retryIntervalMs = (sCombatProbeAttempts < 3) ? 4000ULL : ((sCombatProbeAttempts < 14) ? 7500ULL : 12000ULL);
+            BOOL missingSilentGadget = (offSnap.silentGadgetFn == 0 || offSnap.silentGadgetMode == 0);
+            BOOL needGadgetRetry = (missingSilentGadget &&
                                     (sCombatProbeAttempts < 14 || settingsSnap.silentAimEnabled));
-            BOOL wantCombatProbe = ((!offSnap.hasFullCombatTunings ||
-                                     offSnap.silentGadgetFn == 0 ||
+            BOOL wantCombatProbe = (matchGracePassed &&
+                                    (missingSilentGadget ||
                                      offSnap.weaponOrigAimFn == 0 ||
+                                     !offSnap.hasMatchCollections ||
                                      offSnap.attrShootNoReloadOffset == 0 ||
                                      offSnap.attrReloadScaleOffset == 0 ||
                                      (offSnap.reloadScaleIsFdiv == 0 && sCombatProbeAttempts < 2)) &&
-                                    ((sCombatProbeAttempts < 8) || needGadgetRetry) &&
+                                    ((sCombatProbeAttempts < 6) || needGadgetRetry) &&
                                     (nowMs - sLastCombatProbeMs >= retryIntervalMs));
 
             if ((wantInMatchUpgrade || wantCombatProbe) && !scene.localFiring && !atomic_load(&gLocalFiringNow) && gMetaQueue) {
@@ -1150,18 +1219,8 @@ static void AstraRunGameTickAsync(void) {
                     });
                 }
             }
-            if ((sMatchEnterMs > 0 && (nowMs - sMatchEnterMs) >= 3500) ||
-                strcmp(scene.debugReason, "nocam") == 0) {
-                BOOL diagnosticNeeded = (scene.rawPlayerCount == 0 || strcmp(scene.debugReason, "nocam") == 0);
-                if (strcmp(scene.debugReason, "nocam") == 0) {
-                    FFProcMemFlushTLB();
-                }
-                if (!atomic_exchange(&gDidAutoDumpZeroEnemies, true) && diagnosticNeeded) {
-                    AstraEmitLog(@"[RAM-DUMP] AUTO #3 (Chẩn đoán trong trận):");
-                    FFSceneDumpRAM(&procSnap, &offSnap, ^(NSString *line) {
-                        AstraEmitLog(line);
-                    });
-                }
+            if (strcmp(scene.debugReason, "nocam") == 0) {
+                FFProcMemFlushTLB();
             }
 
             BOOL needOverlayDraw = (settingsSnap.espEnabled ||
