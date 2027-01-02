@@ -1581,32 +1581,25 @@ static BOOL FFValidateCodeGenModule(uint64_t cgm,
         uint64_t methodPtrs;
     } rec = {0};
     if (!FFProcMemReadRetry(cgm, &rec, sizeof(rec))) return NO;
-    if (rec.pad0 != 0U || rec.methodCount == 0U || rec.methodCount > 300000U) return NO;
-    if (rec.methodPtrs < mr->ufBase || rec.methodPtrs >= upperBound) return NO;
-    if ((upperBound - rec.methodPtrs) < (uint64_t)rec.methodCount * 8ULL) return NO;
+    // Assembly-CSharp in Free Fire has 308,384+ methods; allow up to 1,000,000 while rejecting corrupt 485M counts
+    if (rec.pad0 != 0U || rec.methodCount == 0U || rec.methodCount > 1000000U) return NO;
+    uint64_t mptrs = rec.methodPtrs & 0x0000ffffffffffffULL;
+    if (mptrs < mr->ufBase || mptrs >= upperBound) return NO;
+    if ((upperBound - mptrs) < (uint64_t)rec.methodCount * 8ULL) return NO;
 
-    uint32_t sampleN = (rec.methodCount < 16U) ? rec.methodCount : 16U;
-    uint64_t sample[16] = {0};
-    if (!FFProcMemReadRetry(rec.methodPtrs, sample, (size_t)sampleN * sizeof(uint64_t))) return NO;
-    uint32_t validCode = 0;
-    for (uint32_t i = 0; i < sampleN; ++i) {
-        uint64_t fn = sample[i] & 0x0000ffffffffffffULL;
-        if (fn == 0ULL) continue;
-        if (fn < 0x10000000ULL) fn += mr->ufBase;
-        if (fn < mr->textStart || fn >= mr->textEnd) return NO;
-        validCode++;
-    }
-    if (validCode == 0U && rec.methodCount > 16U) {
-        uint64_t midFn = 0;
-        if (FFProcReadU64Retry(rec.methodPtrs + (uint64_t)(rec.methodCount / 2U) * 8ULL, &midFn)) {
-            midFn &= 0x0000ffffffffffffULL;
-            if (midFn > 0ULL && midFn < 0x10000000ULL) midFn += mr->ufBase;
-            if (midFn >= mr->textStart && midFn < mr->textEnd) validCode = 1U;
+    // Optional sanity check on leading entries when resident: reject only if a non-zero slot points outside __text
+    uint32_t sampleN = (rec.methodCount < 8U) ? rec.methodCount : 8U;
+    uint64_t sample[8] = {0};
+    if (FFProcMemRead(mptrs, sample, (size_t)sampleN * sizeof(uint64_t))) {
+        for (uint32_t i = 0; i < sampleN; ++i) {
+            uint64_t fn = sample[i] & 0x0000ffffffffffffULL;
+            if (fn == 0ULL) continue;
+            if (fn < 0x10000000ULL) fn += mr->ufBase;
+            if (fn < mr->textStart || fn >= mr->textEnd) return NO;
         }
     }
-    if (validCode == 0U) return NO;
     if (outCnt) *outCnt = rec.methodCount;
-    if (outPtrs) *outPtrs = rec.methodPtrs;
+    if (outPtrs) *outPtrs = mptrs;
     return YES;
 }
 
@@ -4320,7 +4313,7 @@ static void FFResolveSilentAimAndAmmoOffsets(const FFIL2CPPContext *ctx,
                         }
                     }
                 }
-                if (mcnt > 10U && mcnt <= 300000U && mptrs >= mr->ufBase && mptrs < upperBound) {
+                if (mcnt > 10U && mcnt <= 1000000U && mptrs >= mr->ufBase && mptrs < upperBound) {
                     BOOL dup = NO;
                     for (int di = 0; di < imgCnt; ++di) {
                         if (imgs[di].methodPtrs == mptrs) { dup = YES; break; }
@@ -4344,7 +4337,7 @@ static void FFResolveSilentAimAndAmmoOffsets(const FFIL2CPPContext *ctx,
         }
     }
     if (!acCovered && ctx->assemblyCSharpMethodPtrs &&
-        ctx->assemblyCSharpMethodCount > 0 && ctx->assemblyCSharpMethodCount <= 300000U &&
+        ctx->assemblyCSharpMethodCount > 0 && ctx->assemblyCSharpMethodCount <= 1000000U &&
         imgCnt < MAX_CG_IMGS) {
         imgs[imgCnt].typeStart = 0;
         imgs[imgCnt].typeEnd = ctx->tdCount;
