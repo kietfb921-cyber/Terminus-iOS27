@@ -92,6 +92,9 @@ void FFSceneResetState(void);
 /// High-frequency Bullet Track micro-pulse after frame render/push while firing.
 void FFSilentAimPostRenderPulse(const FFGameOffsets * _Nullable off, BOOL silentEnabled, BOOL aimEnabled);
 
+/// Reports live vtable gadget patch state (`YES` if weapon vtable+0xd88 is actively redirected) and short status text.
+BOOL FFGetSilentVtableStatus(char * _Nullable outReason, size_t outReasonSize);
+
 /// Dumps live Free Fire classes (CurrentGame, CurrentMatchGame, m_Match, nativeCam)
 /// and counts/first elements of all collections on m_Match + m_ReplicationEntitis to log.
 void FFSceneDumpRAM(const FFTargetProcessInfo *procInfo,

@@ -1202,11 +1202,17 @@ static void AstraRunGameTickAsync(void) {
             } else if (scene.silentAimLocked && settingsSnap.silentAimEnabled && !settingsSnap.aimEnabled) {
                 static pid_t sLoggedSilentPID = -1;
                 static uint8_t sLoggedSilentMode = 255;
-                if (sLoggedSilentPID != procSnap.pid || sLoggedSilentMode != offSnap.silentGadgetMode) {
+                static BOOL sLoggedSilentVt = NO;
+                char vtDiag[96] = {0};
+                BOOL vtOn = FFGetSilentVtableStatus(vtDiag, sizeof(vtDiag));
+                if (sLoggedSilentPID != procSnap.pid || sLoggedSilentMode != offSnap.silentGadgetMode ||
+                    sLoggedSilentVt != vtOn) {
                     sLoggedSilentPID = procSnap.pid;
                     sLoggedSilentMode = offSnap.silentGadgetMode;
-                    AstraEmitLog([NSString stringWithFormat:@"[Silent] Bẻ đạn không rung tâm đã kích hoạt (bone=%d, mode=%d, bt=%d)",
+                    sLoggedSilentVt = vtOn;
+                    AstraEmitLog([NSString stringWithFormat:@"[Silent] Bẻ đạn không rung tâm đã kích hoạt (bone=%d, mode=%d, vt=%d:%s, bt=%d)",
                                   (int)settingsSnap.aimBone, (int)offSnap.silentGadgetMode,
+                                  vtOn ? 1 : 0, vtDiag,
                                   (offSnap.playerLastAimInfoOffset && offSnap.aimInfoPointOffset) ? 1 : 0]);
                 }
             }

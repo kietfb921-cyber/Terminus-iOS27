@@ -1568,6 +1568,48 @@ static BOOL FFVerifyLiveTypeInfoExact(uint64_t ufBase,
     return YES;
 }
 
+static BOOL FFValidateCodeGenModule(uint64_t cgm,
+                                    const FFMachORanges *mr,
+                                    uint64_t upperBound,
+                                    uint32_t *outCnt,
+                                    uint64_t *outPtrs) {
+    if (!cgm || !mr) return NO;
+    struct __attribute__((packed)) {
+        uint64_t namePtr;
+        uint32_t methodCount;
+        uint32_t pad0;
+        uint64_t methodPtrs;
+    } rec = {0};
+    if (!FFProcMemReadRetry(cgm, &rec, sizeof(rec))) return NO;
+    if (rec.pad0 != 0U || rec.methodCount == 0U || rec.methodCount > 300000U) return NO;
+    if (rec.methodPtrs < mr->ufBase || rec.methodPtrs >= upperBound) return NO;
+    if ((upperBound - rec.methodPtrs) < (uint64_t)rec.methodCount * 8ULL) return NO;
+
+    uint32_t sampleN = (rec.methodCount < 16U) ? rec.methodCount : 16U;
+    uint64_t sample[16] = {0};
+    if (!FFProcMemReadRetry(rec.methodPtrs, sample, (size_t)sampleN * sizeof(uint64_t))) return NO;
+    uint32_t validCode = 0;
+    for (uint32_t i = 0; i < sampleN; ++i) {
+        uint64_t fn = sample[i] & 0x0000ffffffffffffULL;
+        if (fn == 0ULL) continue;
+        if (fn < 0x10000000ULL) fn += mr->ufBase;
+        if (fn < mr->textStart || fn >= mr->textEnd) return NO;
+        validCode++;
+    }
+    if (validCode == 0U && rec.methodCount > 16U) {
+        uint64_t midFn = 0;
+        if (FFProcReadU64Retry(rec.methodPtrs + (uint64_t)(rec.methodCount / 2U) * 8ULL, &midFn)) {
+            midFn &= 0x0000ffffffffffffULL;
+            if (midFn > 0ULL && midFn < 0x10000000ULL) midFn += mr->ufBase;
+            if (midFn >= mr->textStart && midFn < mr->textEnd) validCode = 1U;
+        }
+    }
+    if (validCode == 0U) return NO;
+    if (outCnt) *outCnt = rec.methodCount;
+    if (outPtrs) *outPtrs = rec.methodPtrs;
+    return YES;
+}
+
 static BOOL FFInitIL2CPPContext(const FFTargetProcessInfo *pi,
                                 const FFMachORanges *mr,
                                 FFIL2CPPContext *ctx,
@@ -1625,9 +1667,7 @@ static BOOL FFInitIL2CPPContext(const FFTargetProcessInfo *pi,
                 if (!hit) break;
                 uint32_t mcnt = 0;
                 uint64_t mptrs = 0;
-                if (FFProcReadU32Retry(hit + 8, &mcnt) &&
-                    FFProcReadU64Retry(hit + 16, &mptrs) &&
-                    mcnt > 1000 && mptrs >= mr->ufBase && mptrs < upperDataBound) {
+                if (FFValidateCodeGenModule(hit, mr, upperDataBound, &mcnt, &mptrs) && mcnt > 1000U) {
                     ctx->assemblyCSharpMethodCount = mcnt;
                     ctx->assemblyCSharpMethodPtrs = mptrs;
                     ctx->acCodeGenModuleVA = hit;
@@ -1656,8 +1696,26 @@ static BOOL FFInitIL2CPPContext(const FFTargetProcessInfo *pi,
                     memcpy(&v, pageBuf + i, 8);
                     if (ctx->acCodeGenModuleVA && !acArrSlotVA && v == ctx->acCodeGenModuleVA) {
                         uint64_t slot = cur + i;
-                        if (slot >= mr->dataConstStart + 8) {
-                            acArrSlotVA = slot;
+                        if (slot >= mr->dataConstStart + 8 && slot + 16 <= mr->dataConstEnd) {
+                            // Confirm this slot sits inside g_CodeGenModules[] (adjacent entry is also a valid .dll CodeGenModule)
+                            uint64_t adj[2] = {0, 0};
+                            BOOL hasAdj = NO;
+                            FFProcReadU64Retry(slot - 8, &adj[0]);
+                            FFProcReadU64Retry(slot + 8, &adj[1]);
+                            for (int ai = 0; ai < 2; ++ai) {
+                                uint64_t am = adj[ai];
+                                uint64_t anp = 0;
+                                uint32_t amc = 0;
+                                uint64_t amp = 0;
+                                if (am >= lowerDataBound && am < upperDataBound &&
+                                    FFProcReadU64Retry(am, &anp) &&
+                                    anp >= mr->cstringStart && anp < mr->cstringEnd &&
+                                    FFValidateCodeGenModule(am, mr, upperDataBound, &amc, &amp)) {
+                                    hasAdj = YES;
+                                    break;
+                                }
+                            }
+                            if (hasAdj) acArrSlotVA = slot;
                         }
                     }
                     if ((!ctx->fieldOffsetsTable || !ctx->typesTable) && v == (uint64_t)ctx->tdCount) {
@@ -1709,8 +1767,7 @@ static BOOL FFInitIL2CPPContext(const FFTargetProcessInfo *pi,
                 nmPtr < mr->cstringStart || nmPtr >= mr->cstringEnd) continue;
             char nm[64] = {0};
             if (!FFProcReadCString(nmPtr, nm, sizeof(nm)) || nm[0] == '\0') continue;
-            if (FFProcReadU32Retry(mod + 8, &mcnt) && FFProcReadU64Retry(mod + 16, &mptrs) &&
-                mcnt > 0 && mptrs >= mr->ufBase && mptrs < upperDataBound) {
+            if (FFValidateCodeGenModule(mod, mr, upperDataBound, &mcnt, &mptrs)) {
                 FFIL2CPPCgmEntry *ce = &ctx->cgModules[ctx->cgModuleCount++];
                 strlcpy(ce->name, nm, sizeof(ce->name));
                 ce->methodCount = mcnt;
@@ -2090,7 +2147,31 @@ typedef struct {
     uint32_t vecOff;
     uint64_t staticTiRVA;
     BOOL     usedIFix;
+    uint32_t ifixId;
+    BOOL     hasIfixId;
 } FFVec4GadgetInfo;
+
+static BOOL FFIsMethodInitStubSpan(const uint32_t *insns, int startIdx, int endIdx) {
+    if (!insns || startIdx < 0 || endIdx <= startIdx + 1 || (endIdx - startIdx) > 28) return NO;
+    uint32_t last = insns[endIdx - 1];
+    BOOL lastIsFlagStore = ((last & 0xffc00000U) == 0x39000000U || // strb
+                            (last & 0xfffffc00U) == 0x089ffc00U || // stlrb
+                            (last & 0xffc00000U) == 0xb9000000U);  // str w
+    if (!lastIsFlagStore) return NO;
+    BOOL sawBL = NO;
+    for (int k = startIdx; k < endIdx - 1; ++k) {
+        uint32_t w = insns[k];
+        if ((w & 0xfc000000U) == 0x94000000U) { sawBL = YES; continue; } // bl
+        if ((w & 0x9f000000U) == 0x90000000U || (w & 0x9f000000U) == 0x10000000U) continue; // adrp / adr
+        if ((w & 0x7f800000U) == 0x11000000U) continue; // add w/x, #imm12
+        if ((w & 0x7f800000U) == 0x52800000U || (w & 0x7f800000U) == 0x72800000U) continue; // movz / movk
+        if ((w & 0x7fe0ffe0U) == 0x2a0003e0U) continue; // mov w/x
+        if ((w & 0xffc00000U) == 0x39000000U || (w & 0xfffffc00U) == 0x089ffc00U) continue; // strb / stlrb
+        if (w == 0xd503201fU) continue; // nop
+        return NO;
+    }
+    return sawBL;
+}
 
 static BOOL FFTryDecodeVec4GetterGadgetEx(uint64_t fnAddr,
                                           const FFMachORanges *mr,
@@ -2137,6 +2218,10 @@ static BOOL FFTryDecodeVec4GetterGadgetEx(uint64_t fnAddr,
     uint32_t rFlagReg = 31;
     uint32_t rFlagVal = 0;
     BOOL     rFlagReady = NO;
+    BOOL     rFlagIsMethodInit = NO;
+
+    uint8_t  wImmValid[32] = {0};
+    uint32_t wImmVal[32] = {0};
 
     // Track 4 float lanes (v0..v31 x 4) and 32 SP spill slots (0..124B)
     uint8_t  sKind[32][4] = {{0}};
@@ -2150,6 +2235,8 @@ static BOOL FFTryDecodeVec4GetterGadgetEx(uint64_t fnAddr,
     uint64_t spTI[32][4] = {{0}};
 
     BOOL usedIFix = NO;
+    uint32_t ifixId = 0;
+    BOOL hasIfixId = NO;
     BOOL usedColdMetaInit = NO;
     int tailHops = 0;
     uint64_t curFnBase = fnAddr;
@@ -2185,6 +2272,8 @@ static BOOL FFTryDecodeVec4GetterGadgetEx(uint64_t fnAddr,
             outInfo->ptrOff = sPtrOff[0][0];
             outInfo->vecOff = (uint32_t)sOff[0][0];
             outInfo->usedIFix = usedIFix;
+            outInfo->ifixId = ifixId;
+            outInfo->hasIfixId = hasIfixId;
             if (sKind[0][0] == S_STATIC) {
                 if (sTI[0][0] < mr->ufBase) FF_FAIL_VEC4(i, ins);
                 outInfo->staticTiRVA = sTI[0][0] - mr->ufBase;
@@ -2303,8 +2392,13 @@ static BOOL FFTryDecodeVec4GetterGadgetEx(uint64_t fnAddr,
                 }
                 if (brTgt > (i + 1) && brTgt < maxReadInsns) {
                     usedIFix = YES;
-                    for (int r = 0; r <= 18; ++r) { rKind[r] = R_NONE; wKind[r] = S_NONE; wHiKind[r] = S_NONE; }
+                    if (wImmValid[0]) {
+                        ifixId = wImmVal[0];
+                        hasIfixId = YES;
+                    }
+                    for (int r = 0; r <= 18; ++r) { rKind[r] = R_NONE; wKind[r] = S_NONE; wHiKind[r] = S_NONE; wImmValid[r] = 0; }
                     rFlagReady = NO;
+                    rFlagIsMethodInit = NO;
                     i = brTgt - 1;
                     continue;
                 }
@@ -2313,8 +2407,9 @@ static BOOL FFTryDecodeVec4GetterGadgetEx(uint64_t fnAddr,
                 rKind[0] == R_TI_ADDR && FFDecodeBL(pc, ins, &blTgt) &&
                 blTgt >= mr->textStart && blTgt < mr->textEnd) {
                 usedColdMetaInit = YES;
-                for (int r = 0; r <= 18; ++r) { rKind[r] = R_NONE; wKind[r] = S_NONE; wHiKind[r] = S_NONE; }
+                for (int r = 0; r <= 18; ++r) { rKind[r] = R_NONE; wKind[r] = S_NONE; wHiKind[r] = S_NONE; wImmValid[r] = 0; }
                 rFlagReady = NO;
+                rFlagIsMethodInit = NO;
                 continue;
             }
             FF_FAIL_VEC4(i, ins);
@@ -2349,14 +2444,50 @@ static BOOL FFTryDecodeVec4GetterGadgetEx(uint64_t fnAddr,
             FF_FAIL_VEC4(i, ins);
         }
 
-        // movz / movk / movn wD/xD, #imm (clears register tracking; handles IFix IDs > 65535 & bitmasks)
+        // movz / movk / movn wD/xD, #imm (tracks constant 32-bit IFix IDs > 65535)
         if ((ins & 0x7f800000U) == 0x52800000U ||
             (ins & 0x7f800000U) == 0x72800000U ||
             (ins & 0x7f800000U) == 0x12800000U) {
             uint32_t rd = ins & 0x1fU;
             if (rd < 31) {
+                uint32_t imm16 = (ins >> 5) & 0xffffU;
+                uint32_t hw = (ins >> 21) & 3U;
+                uint32_t op = ins & 0x7f800000U;
+                if (op == 0x52800000U) { // movz
+                    wImmValid[rd] = (hw <= 1U) ? 1U : 0U;
+                    wImmVal[rd] = (hw <= 1U) ? (imm16 << (hw * 16U)) : 0U;
+                } else if (op == 0x72800000U) { // movk
+                    if (wImmValid[rd] && hw <= 1U) {
+                        uint32_t shift = hw * 16U;
+                        wImmVal[rd] = (wImmVal[rd] & ~(0xffffU << shift)) | (imm16 << shift);
+                    } else if (hw > 1U) {
+                        wImmValid[rd] = 0U;
+                    }
+                } else { // movn
+                    wImmValid[rd] = (hw <= 1U) ? 1U : 0U;
+                    wImmVal[rd] = (hw <= 1U) ? ~(imm16 << (hw * 16U)) : 0U;
+                }
                 rKind[rd] = R_NONE; rOff[rd] = 0; rPtrOff[rd] = 0; rTI[rd] = 0;
                 wKind[rd] = S_NONE; wHiKind[rd] = S_NONE;
+            }
+            continue;
+        }
+
+        // 32-bit add/sub wD, wN, #imm12 (compiler-folded IFix ID offsets e.g. `add w0, w20, #6`)
+        if ((ins & 0xff800000U) == 0x11000000U || (ins & 0xff800000U) == 0x51000000U) {
+            uint32_t rd = ins & 0x1fU, rn = (ins >> 5) & 0x1fU;
+            uint32_t imm12 = (ins >> 10) & 0xfffU;
+            if ((ins & (1U << 22)) != 0) imm12 <<= 12;
+            BOOL isSub = ((ins & 0xff800000U) == 0x51000000U);
+            if (rd < 31U) {
+                rKind[rd] = R_NONE; rOff[rd] = 0; rPtrOff[rd] = 0; rTI[rd] = 0;
+                wKind[rd] = S_NONE; wHiKind[rd] = S_NONE;
+                if (rn < 31U && wImmValid[rn]) {
+                    wImmValid[rd] = 1U;
+                    wImmVal[rd] = isSub ? (wImmVal[rn] - imm12) : (wImmVal[rn] + imm12);
+                } else {
+                    wImmValid[rd] = 0U;
+                }
             }
             continue;
         }
@@ -2441,8 +2572,10 @@ static BOOL FFTryDecodeVec4GetterGadgetEx(uint64_t fnAddr,
                 wHiKind[rd] = S_NONE;
                 if (rm < 31) {
                     wKind[rd] = wKind[rm]; wOff[rd] = wOff[rm]; wPtrOff[rd] = wPtrOff[rm]; wTI[rd] = wTI[rm];
+                    wImmValid[rd] = wImmValid[rm]; wImmVal[rd] = wImmVal[rm];
                 } else {
                     wKind[rd] = S_NONE;
+                    wImmValid[rd] = 1U; wImmVal[rd] = 0U;
                 }
             }
             continue;
@@ -2566,6 +2699,7 @@ static BOOL FFTryDecodeVec4GetterGadgetEx(uint64_t fnAddr,
                     rFlagReg = rt;
                     rFlagVal = 0;
                     rFlagReady = NO;
+                    rFlagIsMethodInit = NO;
                     if (FFProcMemReadRetry(rTI[rn], &clsPtr, sizeof(clsPtr))) {
                         clsPtr &= 0x0000ffffffffffffULL;
                         if (clsPtr >= 0x100000000ULL && clsPtr < 0x0000800000000000ULL &&
@@ -2581,6 +2715,7 @@ static BOOL FFTryDecodeVec4GetterGadgetEx(uint64_t fnAddr,
                     rFlagReg = rt;
                     rFlagVal = 0;
                     rFlagReady = NO;
+                    rFlagIsMethodInit = YES;
                     if (flagAddr >= lowerData && flagAddr < upperData &&
                         FFProcMemReadRetry(flagAddr, &flagVal, isByte ? 1U : 4U)) {
                         rFlagVal = flagVal;
@@ -2592,6 +2727,7 @@ static BOOL FFTryDecodeVec4GetterGadgetEx(uint64_t fnAddr,
                     wTI[rt] = rTI[rn];
                     wOff[rt] = effImm;
                 }
+                wImmValid[rt] = 0U;
             }
             continue;
         }
@@ -2604,26 +2740,44 @@ static BOOL FFTryDecodeVec4GetterGadgetEx(uint64_t fnAddr,
             }
         }
 
-        // cbz / cbnz wT, #imm19 (evaluate ACTUAL live TypeInfo init flags / method-init guard!)
+        // cbz / cbnz wT/xT, #imm19 (evaluate live TypeInfo/method-init flags & 64-bit non-null object guards!)
         if ((ins & 0x7e000000U) == 0x34000000U) {
             uint32_t rt = ins & 0x1fU;
+            BOOL is64 = ((ins & 0x80000000U) != 0);
             BOOL isNZ = ((ins >> 24) & 1U) != 0;
             int32_t imm19 = (int32_t)((ins >> 5) & 0x7ffffU);
             if (imm19 & 0x40000) imm19 -= 0x80000;
             int tgt = i + imm19;
             if (rt == rFlagReg && rFlagReady) {
                 BOOL taken = isNZ ? (rFlagVal != 0) : (rFlagVal == 0);
+                // Cold per-method s_Il2CppMethodInitialized==0 guard: skip pure init stub so already-initialized class TypeInfo still decodes
+                if (!taken && isNZ && rFlagIsMethodInit && imm19 > 1 && tgt < maxReadInsns &&
+                    FFIsMethodInitStubSpan(insns, i + 1, tgt)) {
+                    taken = YES;
+                }
                 rFlagReady = NO;
+                rFlagIsMethodInit = NO;
                 if (taken) {
                     if (imm19 <= 0 || tgt >= maxReadInsns) FF_FAIL_VEC4(i, ins);
                     i = tgt - 1;
                 }
                 continue;
             }
+            if (is64 && rt < 31U &&
+                (rKind[rt] == R_THIS || rKind[rt] == R_SUBPTR || rKind[rt] == R_SF || rKind[rt] == R_TI_CLS)) {
+                if (!isNZ) {
+                    // cbz xPtr, throw_nre -> pointer is verified non-null at runtime -> fall through
+                    continue;
+                } else if (imm19 > 0 && tgt < maxReadInsns) {
+                    // cbnz xPtr, body -> pointer is verified non-null at runtime -> branch to body
+                    i = tgt - 1;
+                    continue;
+                }
+            }
             FF_FAIL_VEC4(i, ins);
         }
 
-        // tbz / tbnz wT, #bit, #imm14 (evaluate ACTUAL live TypeInfo init bit / method-init guard!)
+        // tbz / tbnz wT, #bit, #imm14 (evaluate live TypeInfo/method-init bit guard!)
         if ((ins & 0x7e000000U) == 0x36000000U) {
             uint32_t rt = ins & 0x1fU;
             BOOL isNZ = ((ins >> 24) & 1U) != 0;
@@ -2634,7 +2788,12 @@ static BOOL FFTryDecodeVec4GetterGadgetEx(uint64_t fnAddr,
             if (rt == rFlagReg && rFlagReady && bit < 32U) {
                 uint32_t bval = (rFlagVal >> bit) & 1U;
                 BOOL taken = isNZ ? (bval != 0) : (bval == 0);
+                if (!taken && isNZ && bit == 0U && rFlagIsMethodInit && imm14 > 1 && tgt < maxReadInsns &&
+                    FFIsMethodInitStubSpan(insns, i + 1, tgt)) {
+                    taken = YES;
+                }
                 rFlagReady = NO;
+                rFlagIsMethodInit = NO;
                 if (taken) {
                     if (imm14 <= 0 || tgt >= maxReadInsns) FF_FAIL_VEC4(i, ins);
                     i = tgt - 1;
@@ -2952,13 +3111,19 @@ static BOOL FFIsTypeRangePureScalarOrGap(const FFIL2CPPContext *ctx,
                                         int tidCount,
                                         uint32_t rangeStart,
                                         uint32_t rangeSize,
+                                        uint32_t maxSafeEnd,
                                         const FFGameOffsets *off,
                                         int *outScore) {
-    if (!ctx || !tids || rangeStart < 0x338U || rangeStart + rangeSize > 0x840U) return NO;
+    if (!ctx || !tids || rangeStart < 0x338U || rangeStart + rangeSize > maxSafeEnd) return NO;
+    if (rangeStart < 0x5a8U && (rangeStart + rangeSize) > 0x568U) return NO;
     if ((off->weaponCurAmmoOffset && !(rangeStart + rangeSize <= off->weaponCurAmmoOffset || rangeStart >= off->weaponCurAmmoOffset + 4U)) ||
         (off->weaponIsSightingOffset && !(rangeStart + rangeSize <= off->weaponIsSightingOffset || rangeStart >= off->weaponIsSightingOffset + 4U)) ||
         (off->weaponTssFireIntervalOffset && !(rangeStart + rangeSize <= off->weaponTssFireIntervalOffset || rangeStart >= off->weaponTssFireIntervalOffset + 8U)) ||
-        (off->weaponTssScatterOffset && !(rangeStart + rangeSize <= off->weaponTssScatterOffset || rangeStart >= off->weaponTssScatterOffset + 8U))) {
+        (off->weaponTssScatterOffset && !(rangeStart + rangeSize <= off->weaponTssScatterOffset || rangeStart >= off->weaponTssScatterOffset + 8U)) ||
+        (off->weaponGunFeelOffset && !(rangeStart + rangeSize <= off->weaponGunFeelOffset || rangeStart >= off->weaponGunFeelOffset + 8U)) ||
+        (off->weaponSubStatOffset && !(rangeStart + rangeSize <= off->weaponSubStatOffset || rangeStart >= off->weaponSubStatOffset + 8U)) ||
+        (off->weaponHitInfoOffset && !(rangeStart + rangeSize <= off->weaponHitInfoOffset || rangeStart >= off->weaponHitInfoOffset + 8U)) ||
+        (off->bmpiUseLastAimOffset && !(rangeStart + rangeSize <= off->bmpiUseLastAimOffset || rangeStart >= off->bmpiUseLastAimOffset + 4U))) {
         return NO;
     }
     for (uint32_t i = 0; i < off->weaponFireIntervalCount && i < FF_MAX_TUNING_OFFSETS; ++i) {
@@ -2973,20 +3138,26 @@ static BOOL FFIsTypeRangePureScalarOrGap(const FFIL2CPPContext *ctx,
     int score = 10;
     int overlapCount = 0;
     uint32_t rangeEnd = rangeStart + rangeSize;
+    int verifiedTypes = 0;
     for (int ti = 0; ti < tidCount; ++ti) {
         uint32_t curTid = tids[ti];
+        if (curTid == UINT32_MAX || curTid >= ctx->tdCount) continue;
         for (int hop = 0; hop < 4 && curTid != UINT32_MAX && curTid < ctx->tdCount; ++hop) {
             uint32_t u[24] = {0};
-            if (!FFReadTypeDef(ctx, curTid, u)) break;
+            if (!FFReadTypeDef(ctx, curTid, u)) return NO;
+            verifiedTypes++;
             uint32_t fStart = u[8], fCnt = u[17] & 0xffffU;
             uint64_t foArr = 0;
-            if (fStart != 0xffffffffU && fCnt > 0 &&
-                FFProcReadU64Retry(ctx->fieldOffsetsTable + (uint64_t)curTid * 8ULL, &foArr) && foArr) {
+            if (fStart != 0xffffffffU && fCnt > 0) {
+                if (!FFProcReadU64Retry(ctx->fieldOffsetsTable + (uint64_t)curTid * 8ULL, &foArr) || !foArr) {
+                    return NO;
+                }
                 for (uint32_t k = 0; k < fCnt; ++k) {
                     uint32_t f[3] = {0};
-                    if (!FFReadFieldDef(ctx, fStart + k, f)) break;
+                    if (!FFReadFieldDef(ctx, fStart + k, f)) return NO;
                     uint32_t foff = 0;
-                    if (!FFProcReadU32Retry(foArr + (uint64_t)k * 4ULL, &foff) || foff < 0x10U) continue;
+                    if (!FFProcReadU32Retry(foArr + (uint64_t)k * 4ULL, &foff)) return NO;
+                    if (foff < 0x10U) continue;
                     uint32_t tt = 0, subTid = UINT32_MAX;
                     if (!FFReadIl2CppTypeInfo(ctx, f[1], &tt, &subTid)) return NO;
                     uint32_t fsz = 8;
@@ -2997,14 +3168,12 @@ static BOOL FFIsTypeRangePureScalarOrGap(const FFIL2CPPContext *ctx,
                     if (foff < rangeEnd && (foff + fsz) > rangeStart) {
                         overlapCount++;
                         if (tt == 2 || tt == 8 || tt == 9 || tt == 12) {
-                            // Prefer uint / resource / unused floats over active gameplay floats
                             if (tt == 9) score += 2;
                         } else if (tt == 17 && subTid != UINT32_MAX) {
                             char sn[64] = {0};
                             uint32_t su[24] = {0};
                             if (FFReadTypeDef(ctx, subTid, su) &&
                                 strcmp(FFMetaCStr(ctx, su[0], sn, sizeof(sn)), "ResourceID") == 0) {
-                                // 4-byte uint ResourceID
                                 if ((foff + 4U) > rangeStart) score += 1;
                             } else {
                                 return NO;
@@ -3020,12 +3189,192 @@ static BOOL FFIsTypeRangePureScalarOrGap(const FFIL2CPPContext *ctx,
             curTid = FFResolveTypeDefIndexFromIl2CppType(ctx, parentIdx);
         }
     }
+    if (verifiedTypes == 0) return NO;
     if (overlapCount == 0) score += 100;
     else if (rangeStart >= 0x4d0U && rangeEnd <= 0x4e8U) score += 40;
     else if (rangeStart >= 0x38cU && rangeEnd <= 0x39cU) score += 35;
     else if (rangeStart >= 0x338U && rangeEnd <= 0x348U) score += 30;
     if (outScore) *outScore = score;
     return YES;
+}
+
+/// Inspects `IFix.WrappersManagerImpl.IsPatched(int id)` in live RAM:
+/// returns `1` = verified unpatched, `0` = unknown layout, `-1` = patched.
+static int FFCheckIFixMethodUnpatched(uint64_t isPatchedFn,
+                                      const FFMachORanges *mr,
+                                      uint32_t ifixId,
+                                      BOOL hasIfixId,
+                                      void (^logger)(NSString *)) {
+    if (!isPatchedFn || !mr) return 0;
+
+    static uint64_t sParsedFn = 0;
+    static int sParseMode = 0; // 0=unknown, 1=alwaysZero, 2=cctorZero, 3=arrayNull, 4=arrayCheck
+    static uint64_t sArrPtr = 0;
+    static uint32_t sArrLen = 0;
+    static uint32_t sElemKind = 0; // 1=byte, 4=u32, 8=u64, 9=bitset
+    static BOOL sLoggedOnce = NO;
+
+    if (sParsedFn != isPatchedFn) {
+        sParsedFn = isPatchedFn;
+        sParseMode = 0;
+        sArrPtr = 0;
+        sArrLen = 0;
+        sElemKind = 0;
+        sLoggedOnce = NO;
+
+        uint32_t ins[48] = {0};
+        if (FFProcMemReadRetry(isPatchedFn, ins, 32 * sizeof(uint32_t))) {
+            int nIns = FFProcMemReadRetry(isPatchedFn + 32 * sizeof(uint32_t), ins + 32, 16 * sizeof(uint32_t)) ? 48 : 32;
+            // Trivial `mov w0, #0; ret`
+            if ((ins[0] == 0x52800000U || ins[0] == 0x2a1f03e0U) && ins[1] == 0xd65f03c0U) {
+                sParseMode = 1;
+            } else {
+                uint64_t lowerData = (mr->dataStart && mr->dataConstStart)
+                    ? MIN(mr->dataStart, mr->dataConstStart)
+                    : (mr->dataStart ? mr->dataStart : mr->dataConstStart);
+                uint64_t upperData = MAX(mr->dataEnd, mr->dataConstEnd);
+
+                enum { IK_NONE = 0, IK_ADDR, IK_CLS, IK_SF, IK_OBJ };
+                uint8_t k[32] = {0};
+                uint64_t val[32] = {0};
+                uint64_t tiSlotFound = 0, clsFound = 0, sfFound = 0, ptrFound = 0;
+                uint32_t detectedElem = 0;
+                BOOL sawShift3 = NO;
+
+                for (int i = 0; i < nIns; ++i) {
+                    uint32_t w = ins[i];
+                    uint64_t pc = isPatchedFn + (uint64_t)i * 4ULL;
+                    if (w == 0xd65f03c0U) break;
+                    if ((w & 0x9f000000U) == 0x90000000U || (w & 0x9f000000U) == 0x10000000U) {
+                        uint32_t rd = w & 0x1fU;
+                        int64_t imm = (int64_t)(((uint64_t)((w >> 5) & 0x7ffffU) << 2) | ((w >> 29) & 0x3U));
+                        if (imm & (1LL << 20)) imm -= (1LL << 21);
+                        if (rd < 31U) {
+                            k[rd] = IK_ADDR;
+                            val[rd] = ((w & 0x80000000U) != 0)
+                                ? ((pc & ~0xfffULL) + (uint64_t)(imm << 12))
+                                : (uint64_t)((int64_t)pc + imm);
+                        }
+                    } else if ((w & 0xff800000U) == 0x91000000U) {
+                        uint32_t rd = w & 0x1fU, rn = (w >> 5) & 0x1fU;
+                        uint32_t imm12 = (w >> 10) & 0xfffU;
+                        if ((w & (1U << 22)) != 0) imm12 <<= 12;
+                        if (rd < 31U && rn < 31U && k[rn] == IK_ADDR) {
+                            k[rd] = IK_ADDR; val[rd] = val[rn] + imm12;
+                        }
+                    } else if ((w & 0xffc00000U) == 0xf9400000U) {
+                        uint32_t rd = w & 0x1fU, rn = (w >> 5) & 0x1fU;
+                        uint32_t imm = ((w >> 10) & 0xfffU) * 8U;
+                        if (rd < 31U && rn < 31U) {
+                            if (k[rn] == IK_ADDR) {
+                                uint64_t slot = val[rn] + imm;
+                                uint64_t cp = 0;
+                                if (slot >= lowerData && slot < upperData && FFProcReadU64Retry(slot, &cp)) {
+                                    cp &= 0x0000ffffffffffffULL;
+                                    if (cp >= 0x100000000ULL && cp < 0x0000800000000000ULL) {
+                                        tiSlotFound = slot;
+                                        clsFound = cp;
+                                        k[rd] = IK_CLS; val[rd] = cp;
+                                    } else {
+                                        k[rd] = IK_NONE;
+                                    }
+                                }
+                            } else if (k[rn] == IK_CLS && imm == 0xb8U) {
+                                uint64_t sf = 0;
+                                if (FFProcReadU64Retry(val[rn] + 0xb8U, &sf)) {
+                                    sf &= 0x0000ffffffffffffULL;
+                                    sfFound = sf;
+                                    if (sf >= 0x100000000ULL && sf < 0x0000800000000000ULL) {
+                                        k[rd] = IK_SF; val[rd] = sf;
+                                    } else {
+                                        k[rd] = IK_NONE;
+                                    }
+                                }
+                            } else if (k[rn] == IK_SF || k[rn] == IK_OBJ) {
+                                uint64_t obj = 0;
+                                if (FFProcReadU64Retry(val[rn] + imm, &obj)) {
+                                    obj &= 0x0000ffffffffffffULL;
+                                    ptrFound = obj;
+                                    if (obj >= 0x100000000ULL && obj < 0x0000800000000000ULL) {
+                                        k[rd] = IK_OBJ; val[rd] = obj;
+                                    } else {
+                                        k[rd] = IK_NONE;
+                                    }
+                                }
+                            } else {
+                                k[rd] = IK_NONE;
+                            }
+                        }
+                    } else if ((w & 0xffe00c00U) == 0xf8600800U) { // ldr xD, [xN, wM/xM, ext/lsl #3]
+                        detectedElem = 8U;
+                    } else if ((w & 0xffe00c00U) == 0xb8600800U) { // ldr wD, [xN, wM/xM, ext/lsl #2]
+                        detectedElem = 4U;
+                    } else if ((w & 0xffe00c00U) == 0x38600800U) { // ldrb wD, [xN, wM/xM]
+                        detectedElem = sawShift3 ? 9U : 1U;
+                    } else if ((w & 0xffe00000U) == 0x8b200000U || (w & 0xff200000U) == 0x8b000000U) {
+                        // add xD, xN, wM/xM, {uxtw,sxtw,lsl} #shift followed by ldr/ldrb [xD, #0x20]
+                        uint32_t sh = ((w & 0xffe00000U) == 0x8b200000U) ? ((w >> 10) & 7U) : ((w >> 10) & 0x3fU);
+                        if (sh == 3U) detectedElem = 8U;
+                        else if (sh == 2U) detectedElem = 4U;
+                        else if (sh == 0U && detectedElem == 0U) detectedElem = sawShift3 ? 9U : 1U;
+                    } else if ((w & 0x7ffffc00U) == 0x53037c00U || (w & 0x7ffffc00U) == 0x13037c00U) { // lsr/asr #3
+                        sawShift3 = YES;
+                    }
+                }
+
+                if (clsFound) {
+                    uint32_t cctor = 0;
+                    if (FFProcReadU32Retry(clsFound + 0xe0U, &cctor) && cctor == 0U) {
+                        sParseMode = 2;
+                    } else if (sfFound == 0ULL || ptrFound == 0ULL) {
+                        sParseMode = 3;
+                    } else if (ptrFound >= 0x100000000ULL && ptrFound < 0x0000800000000000ULL) {
+                        uint32_t len = 0;
+                        if (FFProcReadU32Retry(ptrFound + 0x18U, &len) && len <= 500000U && detectedElem != 0U) {
+                            sParseMode = 4;
+                            sArrPtr = ptrFound;
+                            sArrLen = len;
+                            sElemKind = detectedElem;
+                        }
+                    }
+                }
+                if (!sLoggedOnce) {
+                    sLoggedOnce = YES;
+                    FFLog(logger, @"[IFixProbe] fn=%#llx mode=%d ti=%#llx sf=%#llx arr=%#llx len=%u elem=%u",
+                          isPatchedFn, sParseMode, tiSlotFound ? (tiSlotFound - mr->ufBase) : 0ULL,
+                          sfFound, ptrFound, sArrLen, sElemKind);
+                }
+            }
+        }
+    }
+
+    if (sParseMode == 1 || sParseMode == 2 || sParseMode == 3) return 1;
+    if (sParseMode == 4 && hasIfixId) {
+        if (sElemKind == 9U) {
+            uint32_t byteIdx = ifixId >> 3;
+            if (byteIdx >= sArrLen) return 1;
+            uint8_t b = 0;
+            if (!FFProcMemRead(sArrPtr + 0x20ULL + byteIdx, &b, 1)) return 0;
+            return ((b & (1U << (ifixId & 7U))) == 0U) ? 1 : -1;
+        }
+        if (ifixId >= sArrLen) return 1;
+        if (sElemKind == 1U) {
+            uint8_t b = 0;
+            if (!FFProcMemRead(sArrPtr + 0x20ULL + ifixId, &b, 1)) return 0;
+            return (b == 0U) ? 1 : -1;
+        }
+        if (sElemKind == 4U) {
+            uint32_t v = 0;
+            if (!FFProcMemRead(sArrPtr + 0x20ULL + (uint64_t)ifixId * 4ULL, &v, 4)) return 0;
+            return (v == 0U) ? 1 : -1;
+        }
+        if (sElemKind == 8U) {
+            uint64_t v = 0;
+            if (!FFProcMemRead(sArrPtr + 0x20ULL + (uint64_t)ifixId * 8ULL, &v, 8)) return 0;
+            return (v == 0ULL) ? 1 : -1;
+        }
+    }
+    return 0;
 }
 
 static uint64_t FFInferIsPatchedFnFromCodePtr(uint64_t fnAddr, const FFMachORanges *mr) {
@@ -3167,16 +3516,20 @@ static BOOL FFTryDecodeSimpleStaticVec4Q(const uint32_t *insns,
         if ((ins & 0xfff80000U) == 0x37000000U || (ins & 0xff000000U) == 0x35000000U) {
             uint32_t rt = ins & 0x1fU;
             if (rt < 31U && (flagReady[rt] || cctorReady[rt])) {
-                if (flagReady[rt]) {
-                    uint8_t flagVal = 0;
-                    if (!FFProcMemRead(flagAddrVal[rt], &flagVal, 1) || (flagVal & 1U) == 0U) return NO;
-                }
                 int32_t disp = ((ins & 0xff000000U) == 0x37000000U)
                     ? (int32_t)((ins >> 5) & 0x3fffU) : (int32_t)((ins >> 5) & 0x7ffffU);
                 int32_t signBit = ((ins & 0xff000000U) == 0x37000000U) ? 0x2000 : 0x40000;
                 if (disp & signBit) disp -= (signBit << 1);
                 int tgt = i + disp;
-                if (disp > 0 && tgt < limit) { i = tgt - 1; continue; }
+                if (disp > 0 && tgt < limit) {
+                    if (flagReady[rt]) {
+                        uint8_t flagVal = 0;
+                        BOOL liveInit = (FFProcMemRead(flagAddrVal[rt], &flagVal, 1) && (flagVal & 1U) != 0U);
+                        if (!liveInit && !FFIsMethodInitStubSpan(insns, i + 1, tgt)) return NO;
+                    }
+                    i = tgt - 1;
+                    continue;
+                }
             }
             return NO;
         }
@@ -3390,9 +3743,11 @@ static BOOL FFTryDecodeSimpleStaticVec4Q(const uint32_t *insns,
 
 static BOOL FFIsLiveStatic4FSafe(uint64_t ufBase,
                                  const FFVec4GadgetInfo *gi,
+                                 BOOL allowIFix,
                                  BOOL *outTier1) {
     if (outTier1) *outTier1 = NO;
-    if (!ufBase || !gi || gi->mode != 3 || gi->staticTiRVA == 0 || gi->usedIFix) return NO;
+    if (!ufBase || !gi || gi->mode != 3 || gi->staticTiRVA == 0) return NO;
+    if (gi->usedIFix && !allowIFix) return NO;
     uint64_t clsPtr = 0;
     if (!FFProcMemRead(ufBase + gi->staticTiRVA, &clsPtr, sizeof(clsPtr))) return NO;
     clsPtr &= 0x0000ffffffffffffULL;
@@ -3615,25 +3970,32 @@ static void FFProbeResidentGadgetsViaImgs(const FFMachORanges *mr,
                         if (!decOK) {
                             decOK = FFTryDecodeSimpleStaticVec4Q(hdr, 32, fn, mr, &gi);
                         }
-                        if (decOK && gi.mode == 3 && !gi.usedIFix && gi.staticTiRVA != 0) {
-                            decodedStatic++;
-                            BOOL isTier1 = NO;
-                            if (FFIsLiveStatic4FSafe(mr->ufBase, &gi, &isTier1)) {
-                                if (isTier1) {
-                                    ioOffsets->silentGadgetFn = fn;
-                                    ioOffsets->silentGadgetMode = gi.mode;
-                                    ioOffsets->silentGadgetPtrOff = gi.ptrOff;
-                                    ioOffsets->silentGadgetVecOff = gi.vecOff;
-                                    ioOffsets->silentGadgetStaticTiRVA = gi.staticTiRVA;
-                                    FFLog(logger, @"[SilentProbe-Res1] voff=%#x orig=%#llx -> gadget=%#llx vec=%#x tiRVA=%#llx",
-                                          ioOffsets->weaponAimVtableOffset, ioOffsets->weaponOrigAimFn,
-                                          fn, gi.vecOff, (unsigned long long)gi.staticTiRVA);
-                                } else if (!sResTier2Fn) {
-                                    sResTier2Fn = fn;
-                                    sResTier2Info = gi;
+                        if (decOK && gi.mode == 3 && gi.staticTiRVA != 0) {
+                            BOOL ifixOK = !gi.usedIFix;
+                            if (gi.usedIFix && isPatchedFn != 0) {
+                                int uStat = FFCheckIFixMethodUnpatched(isPatchedFn, mr, gi.ifixId, gi.hasIfixId, logger);
+                                ifixOK = (uStat >= 0);
+                            }
+                            if (ifixOK) {
+                                decodedStatic++;
+                                BOOL isTier1 = NO;
+                                if (FFIsLiveStatic4FSafe(mr->ufBase, &gi, gi.usedIFix, &isTier1)) {
+                                    if (isTier1 && !gi.usedIFix) {
+                                        ioOffsets->silentGadgetFn = fn;
+                                        ioOffsets->silentGadgetMode = gi.mode;
+                                        ioOffsets->silentGadgetPtrOff = gi.ptrOff;
+                                        ioOffsets->silentGadgetVecOff = gi.vecOff;
+                                        ioOffsets->silentGadgetStaticTiRVA = gi.staticTiRVA;
+                                        FFLog(logger, @"[SilentProbe-Res1] voff=%#x orig=%#llx -> gadget=%#llx vec=%#x tiRVA=%#llx ifix=0",
+                                              ioOffsets->weaponAimVtableOffset, ioOffsets->weaponOrigAimFn,
+                                              fn, gi.vecOff, (unsigned long long)gi.staticTiRVA);
+                                    } else if (!sResTier2Fn || (sResTier2Info.usedIFix && !gi.usedIFix)) {
+                                        sResTier2Fn = fn;
+                                        sResTier2Info = gi;
+                                    }
+                                } else {
+                                    rejStatic++;
                                 }
-                            } else {
-                                rejStatic++;
                             }
                         }
                     }
@@ -3852,30 +4214,41 @@ static void FFResolveSilentAimAndAmmoOffsets(const FFIL2CPPContext *ctx,
 
     if (ioOffsets->silentGadgetFn != 0 && ioOffsets->zeroFloatGadgetFn != 0 && ioOffsets->voidRetGadgetFn != 0) return;
 
-    // 3. Locate UnityEngine / Assembly-CSharp codegen image ranges for gadget discovery
+    // 3. Locate UnityEngine / third-party / Assembly-CSharp codegen image ranges for gadget discovery
     uint32_t quatTid  = FFFindTypeDef(ctx, "UnityEngine", "Quaternion");
     uint32_t vec4Tid  = FFFindTypeDef(ctx, "UnityEngine", "Vector4");
     uint32_t colorTid = FFFindTypeDef(ctx, "UnityEngine", "Color");
     uint32_t rectTid  = FFFindTypeDef(ctx, "UnityEngine", "Rect");
+    uint32_t planeTid = FFFindTypeDef(ctx, "UnityEngine", "Plane");
+    uint32_t f4Tid    = FFFindTypeDef(ctx, "Unity.Mathematics", "float4");
+    uint32_t mqTid    = FFFindTypeDef(ctx, "Unity.Mathematics", "quaternion");
+    uint32_t snv4Tid  = FFFindTypeDef(ctx, "System.Numerics", "Vector4");
+    uint32_t snqTid   = FFFindTypeDef(ctx, "System.Numerics", "Quaternion");
 
-    static FFCodeGenImg sCachedImgs[16] = {0};
+    enum { MAX_CG_IMGS = 64 };
+    static FFCodeGenImg sCachedImgs[MAX_CG_IMGS] = {0};
     static int sCachedImgCnt = 0;
     static uint64_t sCachedImgUFBase = 0;
     static uint64_t sCachedIsPatchedFn = 0;
     static uint64_t sCachedIsPatchedUFBase = 0;
 
-    FFCodeGenImg imgs[16] = {0};
+    FFCodeGenImg imgs[MAX_CG_IMGS] = {0};
     int imgCnt = 0;
     uint32_t playerTid = FFFindTypeDef(ctx, "COW.GamePlay", "Player");
-    static const char *const kTargetImgs[] = {
-        "Assembly-CSharp.dll",
+    static const char *const kPriorityImgs[] = {
         "UnityEngine.CoreModule.dll",
         "UnityEngine.UI.dll",
         "UnityEngine.UIModule.dll",
         "Unity.TextMeshPro.dll",
-        "GCommon.dll",
+        "UnityEngine.IMGUIModule.dll",
+        "UnityEngine.AnimationModule.dll",
+        "UnityEngine.ParticleSystemModule.dll",
+        "UnityEngine.TextRenderingModule.dll",
         "UnityEngine.PhysicsModule.dll",
-        "UnityEngine.dll"
+        "UnityEngine.dll",
+        "GCommon.dll",
+        "Assembly-CSharp-firstpass.dll",
+        "Assembly-CSharp.dll"
     };
     uint64_t upperBound = MAX(mr->dataEnd, mr->dataConstEnd);
     BOOL acCovered = NO;
@@ -3884,73 +4257,84 @@ static void FFResolveSilentAimAndAmmoOffsets(const FFIL2CPPContext *ctx,
         memcpy(imgs, sCachedImgs, (size_t)imgCnt * sizeof(FFCodeGenImg));
         acCovered = YES;
     } else if (ctx->imgOff && ctx->imgCount > 0 && ctx->imgCount <= 512) {
-        for (uint32_t ii = 0; ii < ctx->imgCount && imgCnt < 16; ++ii) {
-            uint32_t im[10] = {0};
-            if (!FFProcMemReadRetry(ctx->metaBase + ctx->imgOff + (uint64_t)ii * 40ULL, im, sizeof(im))) break;
-            char iname[128] = {0};
-            const char *nm = FFMetaCStr(ctx, im[0], iname, sizeof(iname));
-            BOOL want = NO;
-            BOOL isCore = NO;
-            for (int ti = 0; ti < 8; ++ti) {
-                if (strcmp(nm, kTargetImgs[ti]) == 0) {
-                    want = YES;
-                    isCore = (ti >= 1);
-                    break;
-                }
-            }
-            if (!want || im[3] == 0 || im[2] + im[3] > ctx->tdCount) continue;
-            if (strcmp(nm, "Assembly-CSharp.dll") == 0 && playerTid != UINT32_MAX &&
-                (playerTid < im[2] || playerTid >= im[2] + im[3])) {
-                continue;
-            }
-            uint32_t mcnt = 0;
-            uint64_t mptrs = 0;
-            for (uint32_t ci = 0; ci < ctx->cgModuleCount; ++ci) {
-                if (strcmp(ctx->cgModules[ci].name, nm) == 0) {
-                    mcnt = ctx->cgModules[ci].methodCount;
-                    mptrs = ctx->cgModules[ci].methodPtrs;
-                    break;
-                }
-            }
-            if (mcnt == 0 || mptrs == 0) {
-                uint64_t sPtr = FFFindCStringInRange(mr->cstringStart, mr->cstringEnd, nm);
-                if (!sPtr) {
-                    FFProcMemFlushTLB();
-                    sPtr = FFFindCStringInRange(mr->cstringStart, mr->cstringEnd, nm);
-                }
-                while (sPtr && mcnt == 0) {
-                    uint64_t ranges[2][2] = {{mr->dataConstStart, mr->dataConstEnd}, {mr->dataStart, mr->dataEnd}};
-                    for (int ri = 0; ri < 2 && mcnt == 0; ++ri) {
-                        uint64_t sc = ranges[ri][0], se = ranges[ri][1];
-                        while (sc && sc + 8 <= se) {
-                            uint64_t cgm = FFFindU64InRange(sc, se, sPtr, 8);
-                            if (!cgm) break;
-                            uint32_t cCnt = 0;
-                            uint64_t cPtrs = 0;
-                            if (FFProcReadU32Retry(cgm + 8, &cCnt) && FFProcReadU64Retry(cgm + 16, &cPtrs) &&
-                                cCnt > 10 && cPtrs >= mr->ufBase && cPtrs < upperBound) {
-                                mcnt = cCnt;
-                                mptrs = cPtrs;
-                                break;
-                            }
-                            sc = cgm + 8;
-                        }
-                    }
-                    if (mcnt == 0 && sPtr + strlen(nm) + 1 < mr->cstringEnd) {
-                        sPtr = FFFindCStringInRange(sPtr + 1, mr->cstringEnd, nm);
-                    } else {
+        // Two passes: pass 0 adds priority Unity/UI/TMP/GCommon/AC modules first; pass 1 adds any other validated cgModules
+        for (int imgPass = 0; imgPass < 2 && imgCnt < MAX_CG_IMGS; ++imgPass) {
+            for (uint32_t ii = 0; ii < ctx->imgCount && imgCnt < MAX_CG_IMGS; ++ii) {
+                uint32_t im[10] = {0};
+                if (!FFProcMemReadRetry(ctx->metaBase + ctx->imgOff + (uint64_t)ii * 40ULL, im, sizeof(im))) break;
+                if (im[3] == 0 || im[2] + im[3] > ctx->tdCount) continue;
+                char iname[128] = {0};
+                const char *nm = FFMetaCStr(ctx, im[0], iname, sizeof(iname));
+                if (!nm[0]) continue;
+                BOOL isPriority = NO;
+                BOOL isAC = (strcmp(nm, "Assembly-CSharp.dll") == 0);
+                for (size_t ti = 0; ti < sizeof(kPriorityImgs) / sizeof(kPriorityImgs[0]); ++ti) {
+                    if (strcmp(nm, kPriorityImgs[ti]) == 0) {
+                        isPriority = YES;
                         break;
                     }
                 }
-            }
-            if (mcnt > 10 && mptrs >= mr->ufBase) {
-                imgs[imgCnt].typeStart = im[2];
-                imgs[imgCnt].typeEnd = im[2] + im[3];
-                imgs[imgCnt].methodPtrs = mptrs;
-                imgs[imgCnt].methodCount = mcnt;
-                imgs[imgCnt].isCoreUnity = isCore;
-                if (strcmp(nm, "Assembly-CSharp.dll") == 0) acCovered = YES;
-                imgCnt++;
+                if ((imgPass == 0 && !isPriority) || (imgPass == 1 && isPriority)) continue;
+                if (isAC && playerTid != UINT32_MAX && (playerTid < im[2] || playerTid >= im[2] + im[3])) {
+                    continue;
+                }
+                BOOL isCore = (!isAC && (strncmp(nm, "Unity", 5) == 0 || strcmp(nm, "GCommon.dll") == 0 ||
+                                         strcmp(nm, "Assembly-CSharp-firstpass.dll") == 0));
+
+                uint32_t mcnt = 0;
+                uint64_t mptrs = 0;
+                for (uint32_t ci = 0; ci < ctx->cgModuleCount; ++ci) {
+                    if (strcmp(ctx->cgModules[ci].name, nm) == 0) {
+                        mcnt = ctx->cgModules[ci].methodCount;
+                        mptrs = ctx->cgModules[ci].methodPtrs;
+                        break;
+                    }
+                }
+                if ((mcnt == 0 || mptrs == 0) && isPriority) {
+                    uint64_t sPtr = FFFindCStringInRange(mr->cstringStart, mr->cstringEnd, nm);
+                    if (!sPtr) {
+                        FFProcMemFlushTLB();
+                        sPtr = FFFindCStringInRange(mr->cstringStart, mr->cstringEnd, nm);
+                    }
+                    while (sPtr && mcnt == 0) {
+                        uint64_t ranges[2][2] = {{mr->dataConstStart, mr->dataConstEnd}, {mr->dataStart, mr->dataEnd}};
+                        for (int ri = 0; ri < 2 && mcnt == 0; ++ri) {
+                            uint64_t sc = ranges[ri][0], se = ranges[ri][1];
+                            while (sc && sc + 8 <= se) {
+                                uint64_t cgm = FFFindU64InRange(sc, se, sPtr, 8);
+                                if (!cgm) break;
+                                uint32_t cCnt = 0;
+                                uint64_t cPtrs = 0;
+                                if (FFValidateCodeGenModule(cgm, mr, upperBound, &cCnt, &cPtrs) && cCnt > 10U) {
+                                    mcnt = cCnt;
+                                    mptrs = cPtrs;
+                                    break;
+                                }
+                                sc = cgm + 8;
+                            }
+                        }
+                        if (mcnt == 0 && sPtr + strlen(nm) + 1 < mr->cstringEnd) {
+                            sPtr = FFFindCStringInRange(sPtr + 1, mr->cstringEnd, nm);
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                if (mcnt > 10U && mcnt <= 300000U && mptrs >= mr->ufBase && mptrs < upperBound) {
+                    BOOL dup = NO;
+                    for (int di = 0; di < imgCnt; ++di) {
+                        if (imgs[di].methodPtrs == mptrs) { dup = YES; break; }
+                    }
+                    if (!dup) {
+                        imgs[imgCnt].typeStart = im[2];
+                        imgs[imgCnt].typeEnd = im[2] + im[3];
+                        imgs[imgCnt].methodPtrs = mptrs;
+                        imgs[imgCnt].methodCount = mcnt;
+                        imgs[imgCnt].isCoreUnity = isCore;
+                        if (isAC) acCovered = YES;
+                        imgCnt++;
+                    }
+                }
             }
         }
         if (imgCnt >= 3) {
@@ -3959,7 +4343,9 @@ static void FFResolveSilentAimAndAmmoOffsets(const FFIL2CPPContext *ctx,
             memcpy(sCachedImgs, imgs, (size_t)imgCnt * sizeof(FFCodeGenImg));
         }
     }
-    if (!acCovered && ctx->assemblyCSharpMethodPtrs && ctx->assemblyCSharpMethodCount > 0 && imgCnt < 16) {
+    if (!acCovered && ctx->assemblyCSharpMethodPtrs &&
+        ctx->assemblyCSharpMethodCount > 0 && ctx->assemblyCSharpMethodCount <= 300000U &&
+        imgCnt < MAX_CG_IMGS) {
         imgs[imgCnt].typeStart = 0;
         imgs[imgCnt].typeEnd = ctx->tdCount;
         imgs[imgCnt].methodPtrs = ctx->assemblyCSharpMethodPtrs;
@@ -4017,10 +4403,10 @@ static void FFResolveSilentAimAndAmmoOffsets(const FFIL2CPPContext *ctx,
         }
     }
 
-    uint64_t resModPtrs[16] = {0};
-    uint32_t resModCnts[16] = {0};
-    BOOL resModCore[16] = {0};
-    int resModN = (imgCnt < 16) ? imgCnt : 16;
+    uint64_t resModPtrs[MAX_CG_IMGS] = {0};
+    uint32_t resModCnts[MAX_CG_IMGS] = {0};
+    BOOL resModCore[MAX_CG_IMGS] = {0};
+    int resModN = (imgCnt < MAX_CG_IMGS) ? imgCnt : MAX_CG_IMGS;
     for (int i = 0; i < resModN; ++i) {
         resModPtrs[i] = imgs[i].methodPtrs;
         resModCnts[i] = imgs[i].methodCount;
@@ -4052,7 +4438,9 @@ static void FFResolveSilentAimAndAmmoOffsets(const FFIL2CPPContext *ctx,
         }
         return;
     }
-    if (quatTid == UINT32_MAX && vec4Tid == UINT32_MAX && colorTid == UINT32_MAX && rectTid == UINT32_MAX) {
+    if (quatTid == UINT32_MAX && vec4Tid == UINT32_MAX && colorTid == UINT32_MAX &&
+        rectTid == UINT32_MAX && planeTid == UINT32_MAX && f4Tid == UINT32_MAX &&
+        mqTid == UINT32_MAX && snv4Tid == UINT32_MAX && snqTid == UINT32_MAX) {
         FFProbeResidentGadgetsViaImgs(mr, isPatchedFn, resModPtrs, resModCnts, resModCore, resModN, ioOffsets, logger);
         return;
     }
@@ -4244,6 +4632,26 @@ static void FFResolveSilentAimAndAmmoOffsets(const FFIL2CPPContext *ctx,
         parentWalk = pTid;
     }
 
+    uint32_t llkbSafeMaxEnd = 0x740U;
+    if (weaponTid != UINT32_MAX && weaponTid < ctx->tdCount) {
+        uint32_t wu[24] = {0};
+        if (FFReadTypeDef(ctx, weaponTid, wu)) {
+            uint32_t wfStart = wu[8], wfCnt = wu[17] & 0xffffU;
+            uint64_t wfoArr = 0;
+            if (wfStart != 0xffffffffU && wfCnt > 0 &&
+                FFProcReadU64Retry(ctx->fieldOffsetsTable + (uint64_t)weaponTid * 8ULL, &wfoArr) && wfoArr) {
+                uint32_t maxOff = 0;
+                for (uint32_t k = 0; k < wfCnt; ++k) {
+                    uint32_t foff = 0;
+                    if (FFProcReadU32Retry(wfoArr + (uint64_t)k * 4ULL, &foff) && foff >= 0x10U && foff < 0x1000U) {
+                        if (foff > maxOff) maxOff = foff;
+                    }
+                }
+                if (maxOff >= 0x500U && maxOff <= 0x900U) llkbSafeMaxEnd = maxOff;
+            }
+        }
+    }
+
     uint64_t bestNoIFix[3] = {0, 0, 0};
     FFVec4GadgetInfo bestInfoNoIFix[3] = {0};
     int bestScoreNoIFix1 = -1;
@@ -4253,10 +4661,12 @@ static void FFResolveSilentAimAndAmmoOffsets(const FFIL2CPPContext *ctx,
     int bestScoreIFix1 = -1;
 
     int dbg4FCnt = 0, dbgDecCnt = 0, dbgRej1 = 0, dbgRej2 = 0, dbgRej3 = 0;
+    int dbgIfixTot = 0, dbgIfixM1 = 0, dbgIfixM2 = 0, dbgIfixM3 = 0;
     uint32_t dbgSampleFailInsn = 0;
     int dbgSampleFailIdx = -1;
     uint64_t dbgSampleRej1Tid = 0;
     uint32_t dbgSampleRej1Off = 0;
+    uint32_t dbgMaxRej1Off = 0;
 
     for (int imIdx = 0; imIdx < imgCnt; ++imIdx) {
         const FFCodeGenImg *img = &imgs[imIdx];
@@ -4294,7 +4704,9 @@ static void FFResolveSilentAimAndAmmoOffsets(const FFIL2CPPContext *ctx,
                 if (rc == 0) {
                     uint32_t tt = 0, subTid = UINT32_MAX;
                     BOOL is4F = (FFReadIl2CppTypeInfo(ctx, retType, &tt, &subTid) && tt == 0x11U && subTid != UINT32_MAX &&
-                                 (subTid == quatTid || subTid == vec4Tid || subTid == colorTid || subTid == rectTid));
+                                 (subTid == quatTid || subTid == vec4Tid || subTid == colorTid || subTid == rectTid ||
+                                  subTid == planeTid || subTid == f4Tid || subTid == mqTid ||
+                                  subTid == snv4Tid || subTid == snqTid));
                     rc = is4F ? 2 : 1;
                     retCache[retType] = rc;
                 }
@@ -4320,26 +4732,27 @@ static void FFResolveSilentAimAndAmmoOffsets(const FFIL2CPPContext *ctx,
                     continue;
                 }
                 dbgDecCnt++;
-                // Strictly reject IFix-wrapped gadgets; static methods cannot read `this` (mode 1/2), whereas mode 3 static getters are valid
-                if (gi.usedIFix || (isStatic && gi.mode != 3)) continue;
+                if (isStatic && gi.mode != 3) continue;
+                if (gi.usedIFix) {
+                    dbgIfixTot++;
+                    if (gi.mode == 1) dbgIfixM1++;
+                    else if (gi.mode == 2) dbgIfixM2++;
+                    else if (gi.mode == 3) dbgIfixM3++;
+                    int ifixStat = FFCheckIFixMethodUnpatched(isPatchedFn, mr, gi.ifixId, gi.hasIfixId, logger);
+                    if (ifixStat < 0) continue; // hotfix-patched method -> never use
+                    // Require verified unpatched (ifixStat == 1) for instance modes; allow mode 3 unless proven patched
+                    if (gi.mode != 3 && ifixStat != 1) continue;
+                }
 
                 if (gi.mode == 1) {
-                    BOOL isWeaponTid = NO;
-                    for (int ti = 0; ti < wpnTidCnt; ++ti) {
-                        if (wpnCheckTids[ti] != UINT32_MAX && tid == wpnCheckTids[ti]) {
-                            isWeaponTid = YES;
-                            break;
-                        }
-                    }
+                    // Pure leaf `ldr [x0 + vecOff]` does not inspect `this` klass; require guaranteed unmapped gap inside LLKBKJNHFAO base allocation!
                     int score = 0;
-                    if (isWeaponTid &&
-                        FFIsTypeRangePureScalarOrGap(ctx, wpnCheckTids, wpnTidCnt, gi.vecOff, 16, ioOffsets, &score) &&
+                    if (FFIsTypeRangePureScalarOrGap(ctx, wpnCheckTids, wpnTidCnt, gi.vecOff, 16, llkbSafeMaxEnd, ioOffsets, &score) &&
                         score >= 110) {
                         if (!gi.usedIFix && score > bestScoreNoIFix1) {
                             bestScoreNoIFix1 = score;
                             bestNoIFix[0] = fn;
                             bestInfoNoIFix[0] = gi;
-                            if (score >= 110) break;
                         } else if (gi.usedIFix && score > bestScoreIFix1) {
                             bestScoreIFix1 = score;
                             bestIFix[0] = fn;
@@ -4347,6 +4760,7 @@ static void FFResolveSilentAimAndAmmoOffsets(const FFIL2CPPContext *ctx,
                         }
                     } else {
                         dbgRej1++;
+                        if (gi.vecOff > dbgMaxRej1Off) dbgMaxRej1Off = gi.vecOff;
                         if (dbgSampleRej1Tid == 0) {
                             dbgSampleRej1Tid = tid;
                             dbgSampleRej1Off = gi.vecOff;
@@ -4422,7 +4836,7 @@ static void FFResolveSilentAimAndAmmoOffsets(const FFIL2CPPContext *ctx,
                         }
                     }
                     if (!accepted2) dbgRej2++;
-                } else if (gi.mode == 3 && bestNoIFix[2] == 0) {
+                } else if (gi.mode == 3 && ((!gi.usedIFix && bestNoIFix[2] == 0) || (gi.usedIFix && bestIFix[2] == 0))) {
                     char nsBuf[96] = {0}, clBuf[96] = {0}, mnBuf[96] = {0};
                     const char *tns = FFMetaCStr(ctx, u[1], nsBuf, sizeof(nsBuf));
                     const char *tnm = FFMetaCStr(ctx, u[0], clBuf, sizeof(clBuf));
@@ -4509,7 +4923,9 @@ static void FFResolveSilentAimAndAmmoOffsets(const FFIL2CPPContext *ctx,
                                                 if (sfoff < gi.vecOff + 16U && sfoff + 8U > gi.vecOff) {
                                                     BOOL scalarField = (stt == 2 || stt == 4 || stt == 5 || stt == 6 || stt == 7 || stt == 8 || stt == 9 || stt == 12);
                                                     BOOL vec4Struct = (stt == 0x11U && sSubTid != UINT32_MAX &&
-                                                                       (sSubTid == quatTid || sSubTid == vec4Tid || sSubTid == colorTid || sSubTid == rectTid));
+                                                                       (sSubTid == quatTid || sSubTid == vec4Tid || sSubTid == colorTid || sSubTid == rectTid ||
+                                                                        sSubTid == planeTid || sSubTid == f4Tid || sSubTid == mqTid ||
+                                                                        sSubTid == snv4Tid || sSubTid == snqTid));
                                                     if (!scalarField && !vec4Struct) {
                                                         metaOk = NO;
                                                         break;
@@ -4524,34 +4940,40 @@ static void FFResolveSilentAimAndAmmoOffsets(const FFIL2CPPContext *ctx,
                         }
                     }
                     if (liveOk) {
-                        bestNoIFix[2] = fn;
-                        bestInfoNoIFix[2] = gi;
+                        if (!gi.usedIFix && bestNoIFix[2] == 0) {
+                            bestNoIFix[2] = fn;
+                            bestInfoNoIFix[2] = gi;
+                        } else if (gi.usedIFix && bestIFix[2] == 0) {
+                            bestIFix[2] = fn;
+                            bestInfoIFix[2] = gi;
+                        }
                     } else {
                         dbgRej3++;
                     }
                 }
             }
-            if (bestScoreNoIFix1 >= 110) break;
+            if (bestNoIFix[2] != 0) break;
         }
-        if (bestScoreNoIFix1 >= 110) break;
+        if (bestNoIFix[2] != 0) break;
     }
 
     free(retCache);
 
-    (void)bestIFix;
-    (void)bestInfoIFix;
-    (void)bestScoreIFix1;
-
     uint64_t pickedFn = 0;
     FFVec4GadgetInfo pickedInfo = {0};
-    if (bestNoIFix[0] != 0 && bestScoreNoIFix1 >= 110) {
-        pickedFn = bestNoIFix[0]; pickedInfo = bestInfoNoIFix[0];
-    } else if (bestNoIFix[2] != 0) {
+    // Priority: Non-IFix Mode 3 > Non-IFix Mode 1 (gap) > Non-IFix Mode 2 > Verified-Unpatched IFix Mode 3 > IFix Mode 1 (gap) > IFix Mode 2
+    if (bestNoIFix[2] != 0) {
         pickedFn = bestNoIFix[2]; pickedInfo = bestInfoNoIFix[2];
+    } else if (bestNoIFix[0] != 0 && bestScoreNoIFix1 >= 110) {
+        pickedFn = bestNoIFix[0]; pickedInfo = bestInfoNoIFix[0];
     } else if (bestNoIFix[1] != 0) {
         pickedFn = bestNoIFix[1]; pickedInfo = bestInfoNoIFix[1];
-    } else if (bestNoIFix[0] != 0) {
-        pickedFn = bestNoIFix[0]; pickedInfo = bestInfoNoIFix[0];
+    } else if (bestIFix[2] != 0) {
+        pickedFn = bestIFix[2]; pickedInfo = bestInfoIFix[2];
+    } else if (bestIFix[0] != 0 && bestScoreIFix1 >= 110) {
+        pickedFn = bestIFix[0]; pickedInfo = bestInfoIFix[0];
+    } else if (bestIFix[1] != 0) {
+        pickedFn = bestIFix[1]; pickedInfo = bestInfoIFix[1];
     }
     if (pickedFn) {
         ioOffsets->silentGadgetFn = pickedFn;
@@ -4559,7 +4981,7 @@ static void FFResolveSilentAimAndAmmoOffsets(const FFIL2CPPContext *ctx,
         ioOffsets->silentGadgetPtrOff = pickedInfo.ptrOff;
         ioOffsets->silentGadgetVecOff = pickedInfo.vecOff;
         ioOffsets->silentGadgetStaticTiRVA = pickedInfo.staticTiRVA;
-        FFLog(logger, @"[SilentProbe] voff=%#x orig=%#llx -> gadget=%#llx mode=%u ptr=%#x vec=%#x tiRVA=%#llx ifix=%d",
+        FFLog(logger, @"[SilentProbe] voff=%#x orig=%#llx -> gadget=%#llx mode=%u ptr=%#x vec=%#x tiRVA=%#llx ifix=%d id=%u",
               ioOffsets->weaponAimVtableOffset,
               ioOffsets->weaponOrigAimFn,
               ioOffsets->silentGadgetFn,
@@ -4567,14 +4989,17 @@ static void FFResolveSilentAimAndAmmoOffsets(const FFIL2CPPContext *ctx,
               ioOffsets->silentGadgetPtrOff,
               ioOffsets->silentGadgetVecOff,
               ioOffsets->silentGadgetStaticTiRVA,
-              pickedInfo.usedIFix ? 1 : 0);
+              pickedInfo.usedIFix ? 1 : 0,
+              pickedInfo.ifixId);
     } else {
         FFProbeResidentGadgetsViaImgs(mr, isPatchedFn, resModPtrs, resModCnts, resModCore, resModN, ioOffsets, logger);
         if (ioOffsets->silentGadgetFn == 0) {
-            FFLog(logger, @"[SilentProbe-Dbg] imgs=%d fast=(%d/%d/%d) 4f=%d dec=%d rej=(%d/%d/%d) f=%d:%#x d=%d:%#x r1=%llu:%#x isPatched=%#llx",
-                  imgCnt, fastImgHits, fastFnHits, fastDecHits, dbg4FCnt, dbgDecCnt, dbgRej1, dbgRej2, dbgRej3,
+            FFLog(logger, @"[SilentProbe-Dbg] imgs=%d cg=%u fast=(%d/%d/%d) 4f=%d dec=%d ifix=(%d:%d/%d/%d) rej=(%d/%d/%d) f=%d:%#x d=%d:%#x r1=%llu:%#x..%#x isPatched=%#llx",
+                  imgCnt, ctx->cgModuleCount, fastImgHits, fastFnHits, fastDecHits, dbg4FCnt, dbgDecCnt,
+                  dbgIfixTot, dbgIfixM1, dbgIfixM2, dbgIfixM3,
+                  dbgRej1, dbgRej2, dbgRej3,
                   fastDbgIdx, fastDbgInsn, dbgSampleFailIdx, dbgSampleFailInsn,
-                  (unsigned long long)dbgSampleRej1Tid, dbgSampleRej1Off, isPatchedFn);
+                  (unsigned long long)dbgSampleRej1Tid, dbgSampleRej1Off, dbgMaxRej1Off, isPatchedFn);
         }
     }
     if (ioOffsets->zeroFloatGadgetFn == 0) {
@@ -5653,7 +6078,7 @@ static NSString *FFCachePathForUUID(const uint8_t uuid[16]) {
     NSMutableString *hex = [NSMutableString stringWithCapacity:32];
     for (int i = 0; i < 16; ++i) [hex appendFormat:@"%02x", uuid[i]];
     NSString *docs = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents"];
-    return [docs stringByAppendingPathComponent:[NSString stringWithFormat:@"ff_offsets_v29_%@.plist", hex]];
+    return [docs stringByAppendingPathComponent:[NSString stringWithFormat:@"ff_offsets_v30_%@.plist", hex]];
 }
 
 static BOOL FFLoadCachedOffsets(const uint8_t uuid[16], uint64_t ufBase, FFGameOffsets *outOffsets) {

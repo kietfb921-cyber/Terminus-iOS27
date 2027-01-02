@@ -2068,6 +2068,8 @@ static struct {
 } gSilentPatch;
 static pthread_mutex_t gSilentPatchLock = PTHREAD_MUTEX_INITIALIZER;
 static atomic_bool gSilentPatchActiveAtomic = false;
+static atomic_uint_least64_t gSilentWorkerFireUntilMs = 0;
+static char gSilentPatchLastDiag[96] = "idle";
 
 typedef struct {
     BOOL active;
@@ -2091,7 +2093,7 @@ typedef struct {
     uint64_t silentGadgetFn;
     uint32_t silentGadgetPtrOff;
     uint32_t silentGadgetVecOff;
-    uint32_t silentGadgetStaticTiRVA;
+    uint64_t silentGadgetStaticTiRVA;
     uint32_t staticFieldsOff;
     uint32_t weaponAimVtableOffset;
     uint64_t weaponOrigAimFn;
@@ -2320,7 +2322,7 @@ static BOOL FFApplySilentVtableQuatPatch(pid_t pid,
                                          uint64_t silentGadgetFn,
                                          uint32_t silentGadgetPtrOff,
                                          uint32_t silentGadgetVecOff,
-                                         uint32_t silentGadgetStaticTiRVA,
+                                         uint64_t silentGadgetStaticTiRVA,
                                          uint32_t staticFieldsOff,
                                          uint32_t weaponAimVtableOffset,
                                          uint64_t weaponOrigAimFn,
@@ -2387,24 +2389,42 @@ static BOOL FFApplySilentVtableQuatPatch(pid_t pid,
         uint64_t sf = 0;
         if (FFProcReadU64Resilient(ufBase + silentGadgetStaticTiRVA, &clsPtr)) {
             clsPtr = FFStripTBI(clsPtr);
-            if (FFIsUserPtr(clsPtr) &&
-                FFProcMemRead(clsPtr + 0xe0U, &cctor, sizeof(cctor)) && cctor != 0 &&
-                FFProcReadU64Resilient(clsPtr + (staticFieldsOff ?: 0xb8U), &sf)) {
-                sf = FFStripTBI(sf);
-                if (FFIsUserPtr(sf)) {
-                    storageAddr = sf + silentGadgetVecOff;
+            if (FFIsUserPtr(clsPtr)) {
+                BOOL cctorOK = FFProcMemRead(clsPtr + 0xe0U, &cctor, sizeof(cctor));
+                if (!cctorOK) {
+                    FFProcMemFlushTLB();
+                    cctorOK = FFProcMemRead(clsPtr + 0xe0U, &cctor, sizeof(cctor));
+                }
+                if (cctorOK && cctor != 0 &&
+                    FFProcReadU64Resilient(clsPtr + (staticFieldsOff ?: 0xb8U), &sf)) {
+                    sf = FFStripTBI(sf);
+                    if (FFIsUserPtr(sf)) {
+                        storageAddr = sf + silentGadgetVecOff;
+                    }
                 }
             }
         }
     }
 
     uint64_t weaponKlass = FFReadValidObjectKlass(localWeapon);
+    if (!weaponKlass) {
+        snprintf(gSilentPatchLastDiag, sizeof(gSilentPatchLastDiag), "badWpnCls");
+    } else if (!FFIsUserPtr(storageAddr)) {
+        snprintf(gSilentPatchLastDiag, sizeof(gSilentPatchLastDiag), "noStorage(m=%u)", (unsigned)silentGadgetMode);
+    }
     if (weaponKlass && FFIsUserPtr(storageAddr)) {
         if (gSilentPatch.active && (gSilentPatch.patchedKlass != weaponKlass || gSilentPatch.storageAddr != storageAddr)) {
             FFClearSilentVtablePatchLocked(pid);
         }
         uint64_t slotPair[2] = {0, 0};
-        if (FFProcMemRead(weaponKlass + weaponAimVtableOffset, slotPair, sizeof(slotPair))) {
+        BOOL slotReadOK = FFProcMemRead(weaponKlass + weaponAimVtableOffset, slotPair, sizeof(slotPair));
+        if (!slotReadOK) {
+            FFProcMemFlushTLB();
+            slotReadOK = FFProcMemRead(weaponKlass + weaponAimVtableOffset, slotPair, sizeof(slotPair));
+        }
+        if (!slotReadOK) {
+            snprintf(gSilentPatchLastDiag, sizeof(gSilentPatchLastDiag), "slotReadFail");
+        } else {
             uint64_t curSlotFn = FFStripTBI(slotPair[0]);
             uint64_t curMethodInfo = FFStripTBI(slotPair[1]);
             uint64_t recoveredOrigFn = 0;
@@ -2435,10 +2455,18 @@ static BOOL FFApplySilentVtableQuatPatch(pid_t pid,
                     }
                 }
             }
-            if (recoveredOrigFn) {
+            if (!recoveredOrigFn) {
+                snprintf(gSilentPatchLastDiag, sizeof(gSilentPatchLastDiag), "slotMismatch(%#llx)",
+                         (unsigned long long)curSlotFn);
+            } else {
                 if (!gSilentPatch.active) {
                     uint64_t curWords[2] = {0, 0};
-                    if (FFProcMemRead(storageAddr, curWords, sizeof(curWords)) &&
+                    BOOL curReadOK = FFProcMemRead(storageAddr, curWords, sizeof(curWords));
+                    if (!curReadOK) {
+                        FFProcMemFlushTLB();
+                        curReadOK = FFProcMemRead(storageAddr, curWords, sizeof(curWords));
+                    }
+                    if (curReadOK &&
                         FFReadValidObjectKlass(curWords[0]) == 0 && FFReadValidObjectKlass(curWords[1]) == 0) {
                         gSilentPatch.active = YES;
                         gSilentPatch.activePID = pid;
@@ -2453,6 +2481,8 @@ static BOOL FFApplySilentVtableQuatPatch(pid_t pid,
                         memcpy(gSilentPatch.origStorage, curWords, sizeof(gSilentPatch.origStorage));
                         gSilentPatch.hasSavedStorage = YES;
                         atomic_store(&gSilentPatchActiveAtomic, true);
+                    } else {
+                        snprintf(gSilentPatchLastDiag, sizeof(gSilentPatchLastDiag), curReadOK ? "storObjPtr" : "storReadFail");
                     }
                 }
                 if (gSilentPatch.active) {
@@ -2469,6 +2499,7 @@ static BOOL FFApplySilentVtableQuatPatch(pid_t pid,
                             gSilentPatch.lastQuat = targetQ;
                             gSilentPatch.hasLastQuat = YES;
                         } else {
+                            snprintf(gSilentPatchLastDiag, sizeof(gSilentPatchLastDiag), "qWriteFail");
                             FFClearSilentVtablePatchLocked(pid);
                         }
                     }
@@ -2477,11 +2508,20 @@ static BOOL FFApplySilentVtableQuatPatch(pid_t pid,
                             uint64_t gadgetFn = silentGadgetFn;
                             if (FFProcMemWrite(weaponKlass + weaponAimVtableOffset, &gadgetFn, sizeof(gadgetFn))) {
                                 vtableOK = YES;
+                                snprintf(gSilentPatchLastDiag, sizeof(gSilentPatchLastDiag), "ok(m=%u,cls=%#llx,st=%#llx)",
+                                         (unsigned)silentGadgetMode,
+                                         (unsigned long long)weaponKlass,
+                                         (unsigned long long)storageAddr);
                             } else {
+                                snprintf(gSilentPatchLastDiag, sizeof(gSilentPatchLastDiag), "vtWriteFail");
                                 FFClearSilentVtablePatchLocked(pid);
                             }
                         } else {
                             vtableOK = YES;
+                            snprintf(gSilentPatchLastDiag, sizeof(gSilentPatchLastDiag), "ok(m=%u,cls=%#llx,st=%#llx)",
+                                     (unsigned)silentGadgetMode,
+                                     (unsigned long long)weaponKlass,
+                                     (unsigned long long)storageAddr);
                         }
                     }
                 }
@@ -2549,7 +2589,10 @@ static void *FFSilentBTWorkerMain(void *unused) {
             if (didRefreshPtrs) {
                 FFWorkerPollLiveTriggers(&snap, &liveFiring, &liveSighting);
                 if (liveFiring) {
-                    fireHoldUntilSec = now + 0.200;
+                    fireHoldUntilSec = now + 0.220;
+                    atomic_store(&gSilentWorkerFireUntilMs, (uint64_t)(now * 1000.0) + 240ULL);
+                } else if (liveSighting && (snap.aimTrigger == 2 || snap.aimTrigger >= 3)) {
+                    atomic_store(&gSilentWorkerFireUntilMs, (uint64_t)(now * 1000.0) + 120ULL);
                 }
                 uint64_t p0 = snap.lastAimOff ? FFStripTBI(FFProcReadU64(snap.localPlayer + snap.lastAimOff)) : 0;
                 uint64_t p1 = snap.auxAimOff ? FFStripTBI(FFProcReadU64(snap.localPlayer + snap.auxAimOff)) : 0;
@@ -2564,7 +2607,10 @@ static void *FFSilentBTWorkerMain(void *unused) {
             } else if ((iter & 1U) == 0U && !liveFiring && snap.aimTrigger != 0) {
                 FFWorkerPollLiveTriggers(&snap, &liveFiring, &liveSighting);
                 if (liveFiring) {
-                    fireHoldUntilSec = now + 0.200;
+                    fireHoldUntilSec = now + 0.220;
+                    atomic_store(&gSilentWorkerFireUntilMs, (uint64_t)(now * 1000.0) + 240ULL);
+                } else if (liveSighting && (snap.aimTrigger == 2 || snap.aimTrigger >= 3)) {
+                    atomic_store(&gSilentWorkerFireUntilMs, (uint64_t)(now * 1000.0) + 120ULL);
                 }
             }
 
@@ -2670,6 +2716,7 @@ static void FFClearSilentAimTarget(pid_t pid, uint64_t localPlayer, uint64_t fol
     (void)followCam;
     (void)off;
     FFClearSilentVtablePatchOnly(pid);
+    atomic_store(&gSilentWorkerFireUntilMs, 0ULL);
     pthread_mutex_lock(&gSilentBTLock);
     memset(&gSilentBT, 0, sizeof(gSilentBT));
     atomic_store(&gSilentBTActiveAtomic, false);
@@ -2716,14 +2763,16 @@ static BOOL FFWriteSilentAimTarget(pid_t pid,
     }
 
     double nowSec = FFNowSeconds();
+    uint64_t nowMs = (uint64_t)(nowSec * 1000.0);
     BOOL btCurrentlyActive = atomic_load(&gSilentBTActiveAtomic);
     BOOL vtablePatchActive = atomic_load(&gSilentPatchActiveAtomic);
+    BOOL workerTrigActive = (nowMs < atomic_load(&gSilentWorkerFireUntilMs));
     BOOL triggerActive = NO;
     switch (aimTrigger) {
         case 0: triggerActive = YES; break;
-        case 1: triggerActive = isFiring; break;
-        case 2: triggerActive = isSighting; break;
-        default: triggerActive = (isFiring || isSighting); break;
+        case 1: triggerActive = (isFiring || workerTrigActive); break;
+        case 2: triggerActive = (isSighting || workerTrigActive); break;
+        default: triggerActive = (isFiring || isSighting || workerTrigActive); break;
     }
     if ((aimTrigger == 1 || aimTrigger >= 3) && isFiring) {
         gSilentHoldUntilSec = nowSec + 0.25;
@@ -2939,6 +2988,33 @@ void FFSilentAimPostRenderPulse(const FFGameOffsets *off, BOOL silentEnabled, BO
     FFApplyBulletTrackPoint(snap.localPlayer, snap.weaponPtr, snap.lastAimOff, snap.auxAimOff,
                             snap.weaponMmekOff, snap.mmekAimOff, snap.pointOff,
                             snap.camPos, targetPos, YES, NULL, NULL, NULL);
+    if (snap.canVtableGadget && FFIsUserPtr(snap.weaponPtr)) {
+        FFVec3 delta = FFV3Sub(targetPos, snap.camPos);
+        FFApplySilentVtableQuatPatch(snap.activePID,
+                                     snap.ufBase,
+                                     snap.resetGen,
+                                     snap.weaponPtr,
+                                     snap.silentGadgetMode,
+                                     snap.silentGadgetFn,
+                                     snap.silentGadgetPtrOff,
+                                     snap.silentGadgetVecOff,
+                                     snap.silentGadgetStaticTiRVA,
+                                     snap.staticFieldsOff,
+                                     snap.weaponAimVtableOffset,
+                                     snap.weaponOrigAimFn,
+                                     delta,
+                                     NO);
+    }
+}
+
+BOOL FFGetSilentVtableStatus(char *outReason, size_t outReasonSize) {
+    BOOL act = atomic_load(&gSilentPatchActiveAtomic);
+    if (outReason && outReasonSize > 0) {
+        pthread_mutex_lock(&gSilentPatchLock);
+        strlcpy(outReason, gSilentPatchLastDiag, outReasonSize);
+        pthread_mutex_unlock(&gSilentPatchLock);
+    }
+    return act;
 }
 
 static BOOL FFIsBotPlayerKlass(uint64_t klass, pid_t gamePID, const FFGameOffsets *off) {
