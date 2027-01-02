@@ -2008,7 +2008,7 @@ static BOOL FFWriteAimFocusTarget(uint64_t localPlayer,
         }
     }
 
-    if (durationSec < 0.016f) durationSec = 0.016f;
+    if (durationSec < 0.12f) durationSec = 0.12f;
     if (durationSec > 0.30f) durationSec = 0.30f;
 
     // Write duration + elapsed FIRST so Unity never observes sightActive=1 with an expired timer.
@@ -2413,17 +2413,26 @@ static BOOL FFApplySilentVtableQuatPatch(pid_t pid,
             } else if (curSlotFn == silentGadgetFn) {
                 if (gSilentPatch.active && gSilentPatch.patchedKlass == weaponKlass && gSilentPatch.origVtableFn != 0) {
                     recoveredOrigFn = gSilentPatch.origVtableFn;
-                } else if (weaponOrigAimFn != 0 && FFIsUserPtr(curMethodInfo)) {
+                } else if (FFIsUserPtr(curMethodInfo)) {
                     uint64_t miFn = 0;
-                    if (FFProcReadU64Resilient(curMethodInfo, &miFn) && FFStripTBI(miFn) == weaponOrigAimFn) {
-                        recoveredOrigFn = weaponOrigAimFn;
+                    if (FFProcReadU64Resilient(curMethodInfo, &miFn)) {
+                        miFn = FFStripTBI(miFn);
+                        if (weaponOrigAimFn != 0 && miFn == weaponOrigAimFn) {
+                            recoveredOrigFn = weaponOrigAimFn;
+                        } else if (ufBase != 0 && miFn >= ufBase && miFn < ufBase + 0x20000000ULL &&
+                                   miFn != silentGadgetFn) {
+                            recoveredOrigFn = miFn;
+                        }
                     }
                 }
             } else if (ufBase != 0 && curSlotFn >= ufBase && curSlotFn < ufBase + 0x20000000ULL &&
                        FFIsUserPtr(curMethodInfo)) {
                 uint64_t miFn = 0;
-                if (FFProcReadU64Resilient(curMethodInfo, &miFn) && FFStripTBI(miFn) == curSlotFn) {
-                    recoveredOrigFn = curSlotFn;
+                if (FFProcReadU64Resilient(curMethodInfo, &miFn)) {
+                    miFn = FFStripTBI(miFn);
+                    if (miFn == curSlotFn || (miFn >= ufBase && miFn < ufBase + 0x20000000ULL)) {
+                        recoveredOrigFn = curSlotFn;
+                    }
                 }
             }
             if (recoveredOrigFn) {
@@ -4627,7 +4636,7 @@ BOOL FFSceneReadFrame(const FFTargetProcessInfo *procInfo,
             default: shouldAim = (isFiring || isSighting); break;// Fire + Scope
         }
         if (shouldAim) {
-            float aimDur = isFiring ? 0.020f : 0.028f;
+            float aimDur = isFiring ? 0.18f : 0.22f;
             outScene->aimLocked = FFWriteAimFocusTarget(localPlayer, off, bestAimWorld, aimDur);
         } else {
             FFClearAimFocusTarget(localPlayer, off);

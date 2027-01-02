@@ -431,24 +431,20 @@ static BOOL AstraMergeResolvedOffsets(FFGameOffsets *dst, const FFGameOffsets *s
     ASTRA_MERGE_FN(fnPlayerReloadWeapon);
 #undef ASTRA_MERGE_FN
 
-    if (ufBaseChanged || src->silentGadgetFn != 0) {
-        m.silentGadgetMode = src->silentGadgetMode;
-        m.silentGadgetPtrOff = src->silentGadgetPtrOff;
-        m.silentGadgetVecOff = src->silentGadgetVecOff;
-        m.silentGadgetStaticTiRVA = src->silentGadgetStaticTiRVA;
-    }
-    BOOL invalidateOldVec1 = (m.silentGadgetMode == 1 && m.silentGadgetVecOff >= 0x568U && m.silentGadgetVecOff < 0x5a8U);
-    if (invalidateOldVec1) {
-        m.silentGadgetFn = 0;
-        m.silentGadgetMode = 0;
-        m.silentGadgetVecOff = 0;
-    }
-    if (src->silentGadgetFn != 0 && (ufBaseChanged || m.silentGadgetFn == 0)) {
+    BOOL invalidateSrcVec1 = (src->silentGadgetMode == 1 &&
+                              src->silentGadgetVecOff >= 0x568U && src->silentGadgetVecOff < 0x5a8U);
+    if (src->silentGadgetFn != 0 && !invalidateSrcVec1 &&
+        (ufBaseChanged || m.silentGadgetFn == 0 || m.silentGadgetMode == 1)) {
         m.silentGadgetFn = src->silentGadgetFn;
         m.silentGadgetMode = src->silentGadgetMode;
         m.silentGadgetPtrOff = src->silentGadgetPtrOff;
         m.silentGadgetVecOff = src->silentGadgetVecOff;
         m.silentGadgetStaticTiRVA = src->silentGadgetStaticTiRVA;
+    }
+    if (m.silentGadgetMode == 1 && m.silentGadgetVecOff >= 0x568U && m.silentGadgetVecOff < 0x5a8U) {
+        m.silentGadgetFn = 0;
+        m.silentGadgetMode = 0;
+        m.silentGadgetVecOff = 0;
     }
     if (src->reloadScaleIsFdiv != 0 && (takeCore || m.reloadScaleIsFdiv == 0)) {
         m.reloadScaleIsFdiv = src->reloadScaleIsFdiv;
@@ -1072,8 +1068,9 @@ static void AstraRunGameTickAsync(void) {
                                        gInMatchMetaAttempts < 6 &&
                                        gInMatchStagnantAttempts < 2 &&
                                        (nowMs - gLastInMatchMetaMs) >= 3000);
-            uint64_t retryIntervalMs = (sCombatProbeAttempts < 3) ? 3500ULL : 8000ULL;
-            BOOL needGadgetRetry = (offSnap.silentGadgetFn == 0 && sCombatProbeAttempts < 14);
+            uint64_t retryIntervalMs = (sCombatProbeAttempts < 3) ? 3500ULL : ((sCombatProbeAttempts < 14) ? 6500ULL : 12000ULL);
+            BOOL needGadgetRetry = (offSnap.silentGadgetFn == 0 &&
+                                    (sCombatProbeAttempts < 14 || settingsSnap.silentAimEnabled));
             BOOL wantCombatProbe = ((!offSnap.hasFullCombatTunings ||
                                      offSnap.silentGadgetFn == 0 ||
                                      offSnap.weaponOrigAimFn == 0 ||
@@ -1196,16 +1193,18 @@ static void AstraRunGameTickAsync(void) {
                 if (emptyCnt < 1000) atomic_store(&gInMatchEmptyDrawCount, emptyCnt + 1);
             }
             if (scene.aimLocked && settingsSnap.aimEnabled) {
-                static BOOL sLoggedAimLock = NO;
-                if (!sLoggedAimLock) {
-                    sLoggedAimLock = YES;
+                static pid_t sLoggedAimPID = -1;
+                if (sLoggedAimPID != procSnap.pid) {
+                    sLoggedAimPID = procSnap.pid;
                     AstraEmitLog([NSString stringWithFormat:@"[Aim] Đã khóa mục tiêu camera (bone=%d, mode=%d)",
                                   (int)settingsSnap.aimBone, (int)settingsSnap.aimTrigger]);
                 }
             } else if (scene.silentAimLocked && settingsSnap.silentAimEnabled && !settingsSnap.aimEnabled) {
-                static BOOL sLoggedSilentLock = NO;
-                if (!sLoggedSilentLock) {
-                    sLoggedSilentLock = YES;
+                static pid_t sLoggedSilentPID = -1;
+                static uint8_t sLoggedSilentMode = 255;
+                if (sLoggedSilentPID != procSnap.pid || sLoggedSilentMode != offSnap.silentGadgetMode) {
+                    sLoggedSilentPID = procSnap.pid;
+                    sLoggedSilentMode = offSnap.silentGadgetMode;
                     AstraEmitLog([NSString stringWithFormat:@"[Silent] Bẻ đạn không rung tâm đã kích hoạt (bone=%d, mode=%d, bt=%d)",
                                   (int)settingsSnap.aimBone, (int)offSnap.silentGadgetMode,
                                   (offSnap.playerLastAimInfoOffset && offSnap.aimInfoPointOffset) ? 1 : 0]);
